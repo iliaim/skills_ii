@@ -402,6 +402,7 @@ def test_setup_init_rejects_symlinks_and_preserves_existing_customizations(
     cli_out = json.loads(raw_cli_out)
     assert cli_out["status"] == "ok"
     assert cli_out["providers"]["codex"]["installed"] is True
+    assert cli_out["providers"]["codex"]["configured_binary_found"] is False
     assert "fleet" not in cli_out
     assert json.loads(user_cfg.read_text(encoding="utf-8"))["customNote"] == secret_note
 
@@ -471,10 +472,72 @@ def test_setup_extra_path_provider_can_launch_without_path_changes(
     assert json.loads(output) == {
         "status": "ok",
         "providers": {
-            "codex": {"installed": True},
-            "claude": {"installed": False},
-            "agy": {"installed": False},
+            "codex": {"installed": True, "configured_binary_found": True},
+            "claude": {"installed": False, "configured_binary_found": False},
+            "agy": {"installed": False, "configured_binary_found": False},
         },
     }
     orchestration = (repo_dir / ".agents" / "orchestration.json").read_text(encoding="utf-8")
     assert str(extra_bin) not in orchestration
+
+
+def test_setup_reports_unresolved_legacy_binary_and_preserves_explicit_repair(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    setup_init = _load_module("chief_of_staff_setup_upgrade_test", "setup_init.py")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ordinary_bin = tmp_path / "ordinary-bin"
+    ordinary_bin.mkdir()
+    extra_bin = tmp_path / "private-tools"
+    extra_bin.mkdir()
+    for name in ("codex", "chosen-codex"):
+        launcher = extra_bin / name
+        launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", str(ordinary_bin))
+    monkeypatch.setattr(setup_init, "_default_extra_bin_dirs", lambda: [extra_bin])
+    fleet_path = tmp_path / "fleet.json"
+    legacy = {"enabled": False, "binary": "codex", "workerCap": 9}
+    fleet_path.write_text(json.dumps({"providers": {"codex": legacy}}), encoding="utf-8")
+    args = ["--repo-root", str(repo), "--fleet-config", str(fleet_path)]
+
+    assert setup_init.main(args) == 0
+    output = capsys.readouterr().out
+    assert json.loads(output)["providers"]["codex"] == {
+        "installed": True, "configured_binary_found": False,
+    }
+    fleet = json.loads(fleet_path.read_text(encoding="utf-8"))
+    assert fleet["providers"]["codex"] == legacy
+    assert str(tmp_path) not in output
+
+    # An explicit local repair is retained even when discovery finds another launcher.
+    repaired = dict(legacy, binary=str(extra_bin / "chosen-codex"))
+    fleet["providers"]["codex"] = repaired
+    fleet_path.write_text(json.dumps(fleet), encoding="utf-8")
+    assert setup_init.main(args) == 0
+    output = capsys.readouterr().out
+    assert json.loads(output)["providers"]["codex"]["configured_binary_found"] is True
+    assert json.loads(fleet_path.read_text(encoding="utf-8"))["providers"]["codex"] == repaired
+    assert stat.S_IMODE(fleet_path.stat().st_mode) == 0o600
+    assert str(tmp_path) not in output
+
+
+@pytest.mark.parametrize("providers", [None, {"codex": None}, {"codex": {"binary": []}}, {"codex": {"binary": ""}}])
+def test_setup_reports_malformed_saved_binary_as_not_found(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], providers,
+) -> None:
+    setup_init = _load_module("chief_of_staff_setup_invalid_binary_test", "setup_init.py")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    fleet_path = tmp_path / "fleet.json"
+    fleet_path.write_text(json.dumps({"providers": providers}), encoding="utf-8")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(setup_init, "_default_extra_bin_dirs", lambda: [])
+
+    assert setup_init.main(["--repo-root", str(repo), "--fleet-config", str(fleet_path)]) == 0
+    output = capsys.readouterr().out
+    assert json.loads(output)["providers"]["codex"]["configured_binary_found"] is False
+    assert str(tmp_path) not in output

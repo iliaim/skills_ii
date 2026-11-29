@@ -273,15 +273,16 @@ def main(argv: list[str] | None = None) -> int:
         repo_root=args.repo_root,
         fleet_config_path=args.fleet_config,
     )
-    # Private configuration may contain absolute executable paths, host details,
-    # and custom values that credential-pattern redaction cannot safely hide.
-    public_summary = {
-        "status": summary["status"],
-        "providers": {
-            name: {"installed": info["installed"]}
-            for name, info in summary["providers"].items()
-        },
-    }
+    # Publish local status flags without invoking binaries or exposing configuration.
+    public_summary = {"status": summary["status"], "providers": {}}
+    providers = summary["fleet"].get("providers")
+    for name, info in summary["providers"].items():
+        configured = providers.get(name) if isinstance(providers, dict) else None
+        binary = configured.get("binary") if isinstance(configured, dict) else None
+        public_summary["providers"][name] = {
+            "installed": info["installed"],
+            "configured_binary_found": isinstance(binary, str) and bool(binary) and shutil.which(binary) is not None,
+        }
     sys.stdout.write(json.dumps(public_summary, indent=2) + "\n")
     return 0
 

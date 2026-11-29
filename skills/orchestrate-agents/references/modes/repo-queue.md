@@ -22,7 +22,6 @@ Before ending with pending work, verify a named authorized scheduler/controller 
 2. **Repair delta audit**: On `CHANGES REQUIRED`, send only unmet findings to the maker on the same branch; on re-review, pass:
    `git range-diff <base>..<prior-head> <base>..<head>`
    so the checker verifies the repaired exact revision, relevant criteria, and scope drift. The delta focuses the review; it does not waive regressions or cumulative acceptance.
-3. **Policy trigger**: Run `review.policyCommand` when configured and honor its assurance requirement, including `review.makerChecker`. One exact-revision cold review can satisfy the ordinary and sensitive-path gate together. Add a second reviewer only if policy explicitly requires a distinct assurance check.
 
 ## 4. Exact-SHA merge and 5-point unattended gate
 

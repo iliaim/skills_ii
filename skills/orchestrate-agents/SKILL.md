@@ -56,7 +56,7 @@ For separate-task creation, preserve raw `ready`, `queued/unmonitorable`, `indet
 
 ## 3a. Maker and checker
 
-Verify proportionately. Parent inspection of sufficient objective evidence is enough for ordinary work. Require **one cold read-only review of the exact candidate revision** when the user, project policy (`review.makerChecker` or an applicable `review.policyCommand` result), or consequential risk requires it. An additional reviewer needs a distinct explicit assurance requirement; a policy trigger does not automatically add a second checker when the first already satisfies it.
+Run configured `review.policyCommand` against the candidate in every mode before choosing verification; resolve errors or unclear results before acceptance. Require **one cold read-only review of the exact candidate revision** when the user, project policy (`review.makerChecker` included), or consequential risk requires it. Otherwise verify the objective evidence yourself. Add another reviewer only for a distinct required assurance question.
 
 Dispatch the checker without maker history, reasoning, or desired conclusions. Supply the criteria, exact revision and raw evidence. A checker must not have authored or closely guided the candidate and may not edit or integrate it. Honor every explicitly required pre-implementation or phase gate.
 
