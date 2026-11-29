@@ -1,15 +1,10 @@
 # Advanced delegation
 
-The descendant-creation rules in this annex apply only when an explicitly authorized orchestration
-permits a direct child to create a user-visible descendant. Writable-child resource claims apply to
-every writable attached child; see [the resource-claim field list](#writable-child-resource-claims).
-Only the bounded descendant-delegation rules below are conditional. This annex adds no authority to
-ordinary one-task delegation.
+Load the resource-claim section for contested shared resources or writer coordination that must survive turn boundaries. Load descendant rules only when an explicitly authorized orchestration permits a user-visible descendant. Ordinary native work uses its scoped brief, native identity, and verified isolated checkout; this annex adds no authority or template requirement to that path.
 
 ## Writable-child resource claims
 
-When a child may write, its first message declares a resource claim for every repository or external
-shared resource it may mutate:
+When formal resource admission is required, declare a claim for every repository or external shared resource the child may mutate:
 
 ```text
 resource_id
@@ -23,8 +18,7 @@ conflict_policy
 integration_owner
 ```
 
-Unknown or overlapping write claims keep dispatch held or serialized. These declarations do not imply
-a runtime lock; the parent must report that limitation when no enforcing controller or provider exists.
+Unknown or overlapping write claims keep dispatch held or serialized. Use isolated worktrees for concurrent repository writers and a named integration owner for the combined revision. A timeout or lost route does not release a claim; the named owner must authorize release or transfer after terminal evidence. These declarations do not imply a runtime lock; without an enforcing controller, serialize procedurally and report any material limitation.
 
 ## Bounded descendant-delegation handoff
 

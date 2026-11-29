@@ -9,7 +9,6 @@
       "enum": [
         "route-dispatch-workers",
         "route-orchestrate-agents",
-        "route-delegate-to-thread",
         "contact-unavailable",
         "contact",
         "inspect",

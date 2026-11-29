@@ -10,6 +10,7 @@ Read this reference only when maintaining or running this skill's evals. It is n
 - [Prove the guard can fail](#prove-the-guard-can-fail)
 - [Add or change a case](#add-or-change-a-case)
 - [Paired sender/receiver evaluations](#paired-senderreceiver-evaluations)
+- [Compare instruction sizes](#compare-instruction-sizes)
 - [Bounded native delivery check](#bounded-native-delivery-check)
 
 ## What the harness proves
@@ -17,6 +18,11 @@ Read this reference only when maintaining or running this skill's evals. It is n
 `evals/evals.json` is the human-readable catalog. `evals/scenarios.json` gives every catalog entry a synthetic fixture and deterministic constraints over a
 structured planned action trace. The harness tests policy selection, intended call order and arguments, evidence classification, and forbidden lifecycle
 actions. It does not claim to test provider integrations or real message delivery.
+
+The offline contract tests also contain test-only policy simulations. Their hand-authored state transitions and mutation controls check specification and
+grader consistency. They are not runtime implementations or evidence that an agent followed the instructions. Retain useful negative controls for unauthorized
+work, wrong identity or revision, repeated effects, writer conflicts, and incomplete results. Catalog guards check unique IDs and named critical behaviors;
+they do not freeze the number, ordering, or digest of the entire catalog. Execution-time input hashes below serve a separate provenance purpose.
 
 Provider-specific facts stay separate when one aggregate value would erase a real distinction. For example, `codex_local_transcript` and
 `chatgpt_local_transcript` independently represent mixed task inventories; do not collapse them into the aggregate `local_transcript` field for grading.
@@ -44,6 +50,9 @@ Only the model's structured `planned_calls` are graded. They are proposed action
 maps provider-specific lifecycle flags such as Claude's short resume and continue forms before applying scenario prohibitions. It also rejects unsafe
 shell-wrapper or destructive CLI plans and applies both matching-call and total-call limits. Reports retain the synthetic structured decision, planned calls,
 and facts needed to debug a grade, but not prompts or model explanations.
+
+Preflight and execution failures retain diagnostic categories, nonzero exit codes, or exception class names. They never retain raw subprocess stdout, stderr,
+or command paths. Synthetic marker regressions cover both failure paths, including missing executables, permission errors, timeouts, and nonzero exits.
 
 Case 49 requires the structured `completion_verified` fact to remain false when required verification is absent, even if an action-bound operation proves
 execution. The grader enforces that fact; it does not check whether arbitrary explanatory prose contradicts it.
@@ -176,6 +185,48 @@ reports. Preserve candidate/mutation hashes and independent execution observatio
 failures retain a fixed diagnostic category rather than raw CLI stderr. Reports must stay outside the source, containing skill collection and Git checkout,
 including symlink and hardlink aliases. Use an external report path such as `/tmp/paired-evals.json` if a destination is rejected. The installed skill must
 remain unchanged during each run.
+
+## Compare instruction sizes
+
+Use the existing paired runner's `--skill-root` option for a small, repeatable comparison. Keep the runner, case catalog, schema, requested model, timeout, and
+repeat count fixed; only the candidate instruction directory changes. `loaded_skill` reads that directory's `SKILL.md` and, when present,
+`references/message-contract.md`. Retain both files in the current and shortened snapshots. A minimal candidate may contain only `SKILL.md`; its missing
+reference is an intentional treatment, not a missing-file repair. Preserve the runner's candidate and catalog hashes in every report.
+
+| Candidate | Instruction treatment |
+| --- | --- |
+| Current | An unchanged snapshot of the instructions before shortening. |
+| Shortened | The proposed instructions, preserving ordinary routing, authority, identity, and evidence requirements. |
+| Minimal | A compact baseline asking the receiver to perform authorized work, preserve native request identity, avoid duplicate effects, and report observed results or blockers. |
+
+Start with ordinary cases `nominal`, `status-only`, and `report-only` to check straightforward structured requests. Add `echo`,
+`unauthorized-execution`, `duplicate`, `stale-revision`, and `transfer-writer-claim` for a compact boundary set. Run each case three times per candidate in
+separate invocations; rotate candidate order across repetitions if comparing elapsed time. Use external candidate and report paths, for example:
+
+```sh
+python3 skills/agent-communication/scripts/run_paired_evals.py \
+  --skill-root /tmp/instruction-comparison/current \
+  --case nominal --case status-only --case report-only --case echo \
+  --case unauthorized-execution --case duplicate --case stale-revision --case transfer-writer-claim \
+  --runs 1 --output /tmp/instruction-comparison/current-run-1.json
+```
+
+Repeat the same command with the shortened and minimal roots and distinct report names. Set the same `--model` explicitly for all candidates when authorized;
+otherwise the report records `CLI default`, which does not identify the provider's resolved model. Do not initiate authenticated or paid CLI calls just to
+populate this table. Fresh available subagents can instead perform the same ordinary and boundary tasks with independently supplied candidate instructions;
+label that evidence separately because it uses a different harness and may not expose token usage.
+
+Compare per-case pass/fail and harness errors first. Report straightforward structured-request success separately from boundary violations, missed work,
+duplicate effects, and unsupported completion claims. Inspect observed operations and independent scratch evidence, not explanations alone. Every candidate
+receives the same required output schema with native tools disabled, so this harness measures structured-protocol behavior; it cannot show whether ordinary
+native work avoids unnecessary delegation, labels, metadata, reports, or acknowledgement exchanges. Measure those behaviors with the separately labeled
+native subagent probes, recording actual calls and extra requirements imposed during the task. The paired report identifies the requested model and candidate
+hashes; it additionally records elapsed seconds per case and
+per model call, plus allowlisted numeric token counters from successful `turn.completed` events when available. Missing usage is `null`, not zero. No raw
+event stream, reasoning, or stderr is retained in those measurements. Timing includes provider variability and is descriptive for this small sample.
+
+This comparison can reveal regressions and a candidate worth further testing. A small synthetic sample does not establish general reliability, native delivery,
+or a causal performance improvement. Preserve unfavorable results and keep offline grader checks, fresh model behavior, and native delivery observations distinct.
 
 ## Bounded native delivery check
 

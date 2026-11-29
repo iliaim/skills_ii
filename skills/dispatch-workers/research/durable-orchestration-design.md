@@ -189,6 +189,21 @@ goals retain their existing sandbox and approval policy
 connections, restrict which projects and task IDs they may operate, verify signed external events,
 and keep an audit trail of consequential messages and state transitions.
 
+## Preferred provider creation contract
+
+This is a proposed API design, not a callable tool or normative dispatch prerequisite. A provider could simplify attached coordination by letting creation wait until registration and return an operable `threadId` plus `hostId`. If setup remains asynchronous, one exact resolver could expose:
+
+```text
+wait_thread_creation(clientThreadId) →
+  { status: "ready", threadId, hostId }
+  | { status: "pending" }
+  | { status: "failed" | "expired", code }
+```
+
+The provider would own the handle namespace and bind each handle to one attempt, host, and destination. Failure would be explicit and terminal; a ready result would include host context rather than a bare candidate UUID. The caller would confirm the real identity through the native read before observation. A finite setup schedule would prevent busy-polling.
+
+This proposal needs no extra caller token, event bus, or implied parent-resume mechanism. An ended parent still needs an authorized external observer or normal follow-up. Actual dispatch must feature-detect the live resolver and follow [the current Codex gate](../references/providers/codex.md#automatic-exact-handle-setup-resolution); the illustrative operation above grants no capability.
+
 ## What not to build
 
 - Do not make children message the parent as a simulated hidden callback; visible peer messages are

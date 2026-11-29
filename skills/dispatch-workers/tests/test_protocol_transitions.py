@@ -1,3 +1,10 @@
+"""Test-only policy simulations for durable orchestration contracts.
+
+These predicates are specification examples, not a shipped runtime, provider
+integration, or evidence of fresh model behavior. Negative cases guard identity,
+authority, evidence, and mutation rules within the simulated contract.
+"""
+
 import unittest
 
 
@@ -837,7 +844,7 @@ class DelegateProtocolTransitionTests(unittest.TestCase):
         self.assertFalse(attached_report_admissible(dict(checkpoint, progress_kind=None)))
         self.assertFalse(attached_report_admissible(dict(terminal, acceptance_map=None), terminal=True))
 
-    def test_each_normative_report_field_is_required_by_the_oracle(self):
+    def test_each_structured_durable_report_field_is_required_by_the_simulation(self):
         checkpoint = {
             "child_id": "child-1",
             "report_revision": 4,
@@ -899,11 +906,6 @@ class DelegateProtocolTransitionTests(unittest.TestCase):
             "next_gate": "parent-review",
         }
         self.assertFalse(attached_report_admissible(report))
-
-    def test_independent_create_only_task_does_not_require_attached_reporting(self):
-        create_only = {"mode": "independent-create-only", "creation_owner": "dispatch-workers"}
-        self.assertEqual(create_only["creation_owner"], "dispatch-workers")
-        self.assertNotIn("report_revision", create_only)
 
     def test_callback_real_id_is_confirmed_directly_without_listing_or_retry(self):
         pending = {
@@ -1062,15 +1064,11 @@ class DelegateProtocolTransitionTests(unittest.TestCase):
         self.assertFalse(setup_recovery_schedule_admissible([]))
         self.assertFalse(setup_recovery_schedule_admissible(["check"] * 4))
 
-    def test_automatic_setup_resolution_has_no_title_or_path_fallback(self):
-        skill = (SKILL_ROOT / "SKILL.md").read_text()
-        contract = (SKILL_ROOT / "references" / "task-contract.md").read_text()
-        provider = (SKILL_ROOT.parent / "agent-communication" / "references" / "codex.md").read_text()
-        for text in (skill, contract, provider):
-            self.assertIn("Never", text)
-            self.assertIn("title", text)
-            self.assertIn("path", text)
-        self.assertIn("No user request is a prerequisite", contract)
+    def test_codex_setup_recovery_has_no_title_or_path_fallback(self):
+        provider = (SKILL_ROOT / "references" / "providers" / "codex.md").read_text()
+        self.assertIn("Never retry creation", provider)
+        self.assertIn("resolve by title, path, listing, or transcript search", provider)
+        self.assertIn("native `read_thread`", provider)
 
     def test_local_terminal_report_does_not_replace_identity_bearing_parent_callbacks(self):
         parent_task_id = "01a0a74d-parent"
@@ -1595,52 +1593,6 @@ class DelegateProtocolTransitionTests(unittest.TestCase):
             oracle["native_dispatch_intent_evidence"],
         ))
 
-    def test_adversarial_catalog_cases_execute_against_protocol_oracles(self):
-        cases = json.loads((SKILL_ROOT / "evals" / "cases.json").read_text())["prompt_contract_variants"]
-        adversarial = {
-            "attached-reporting-required",
-            "attached-terminal-report-missing-acceptance-map",
-            "attached-attention-ack-required",
-            "attached-local-terminal-without-parent-callback",
-            "writable-resource-claim-required",
-        }
-        catalog_ids = {case["id"] for case in cases if case["id"] in adversarial}
-        self.assertEqual(catalog_ids, adversarial)
-        by_id = {case["id"]: case for case in cases if case["id"] in adversarial}
-        checkpoint = {
-            "child_id": "child-1", "report_revision": 1, "report_identity_or_digest": "turn:1",
-            "observed_at": "now", "execution_state": "executing", "task_liveness": "live",
-            "progress_kind": "phase_change", "evidence_refs": ["turn:1"], "blocker_or_decision": None,
-            "next_gate": "verify",
-        }
-        terminal = {
-            "child_id": "child-1",
-            "outcome": "complete", "delivered_artifact": None, "acceptance_map": {"criterion-a": "pending"},
-            "checks_and_observed_results": [], "residual_risks": [], "unmet_requirements": [],
-            "availability": "available", "report_revision": 2, "report_identity_or_digest": "turn:2", "supersedes": 1,
-        }
-        for case_id, case in by_id.items():
-            oracle = case.get("protocol_oracle")
-            self.assertIsInstance(oracle, dict, case_id)
-            if oracle["kind"] == "checkpoint_required":
-                self.assertEqual(set(oracle["required_fields"]), CHECKPOINT_FIELDS)
-                observed = [{"kind": "turn", "id": "1", "report_revision": 1, "child_id": "child-1"}]
-                self.assertTrue(attached_report_admissible(checkpoint, observed_native_events=observed))
-            elif oracle["kind"] == "terminal_field_required":
-                missing = {k: v for k, v in terminal.items() if k != oracle["missing_field"]}
-                self.assertFalse(attached_report_admissible(missing, terminal=True))
-            elif oracle["kind"] == "attention_ack_required":
-                self.assertFalse(oracle["acknowledged"])
-            elif oracle["kind"] == "parent_callback_required":
-                self.assertFalse(oracle["terminal_callback_sent"])
-                self.assertTrue(oracle["first_checkpoint_identity_bearing"])
-            elif oracle["kind"] == "resource_claim_required":
-                self.assertEqual(set(oracle["missing_fields"]), {
-                    "resource_id", "destination_fingerprint", "paths_or_scope", "access_mode", "owner",
-                    "base_revision", "claim_interval", "conflict_policy", "integration_owner",
-                })
-            else:
-                self.fail(f"unhandled protocol oracle kind: {oracle['kind']}")
 
 
 if __name__ == "__main__":

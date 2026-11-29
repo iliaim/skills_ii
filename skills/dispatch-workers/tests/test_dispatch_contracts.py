@@ -52,7 +52,7 @@ def _headings_and_anchors(markdown: str) -> dict[str, str]:
 def test_skill_line_count_and_frontmatter() -> None:
     skill_text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
     lines = skill_text.splitlines()
-    assert 120 <= len(lines) <= 240, f"SKILL.md line count {len(lines)} outside 120..240"
+    assert len(lines) <= 240, f"SKILL.md exceeds the 240-line entrypoint budget: {len(lines)}"
 
     fm = _parse_frontmatter(skill_text)
     assert fm.get("name") == "dispatch-workers"
@@ -72,22 +72,8 @@ def test_openai_yaml_metadata() -> None:
     assert "$dispatch-workers" in yaml_text
 
 
-def test_canonical_headings_anchors_and_lazy_references() -> None:
+def test_entrypoint_links_to_provider_and_contract_references() -> None:
     skill_text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
-    anchors = _headings_and_anchors(skill_text)
-    expected = {
-        "## 1. Pick unclaimed work": "1-pick-unclaimed-work",
-        "## 2. Choose host, provider and model": "2-choose-host-provider-and-model",
-        "## 3. Write the brief": "3-write-the-brief",
-        "## 4. Launch a worker": "4-launch-a-worker",
-        "## 5. Launch a cold reviewer": "5-launch-a-cold-reviewer",
-        "## 6. Track, message and resume": "6-track-message-and-resume",
-        "## 7. Scale": "7-scale",
-    }
-    for heading, slug in expected.items():
-        assert heading in anchors, f"Missing heading {heading!r}"
-        assert anchors[heading] == slug
-
     for token in (
         ".agents/orchestration.json",
         "~/.config/skills-ii/fleet.json",

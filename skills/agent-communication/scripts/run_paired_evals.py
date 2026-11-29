@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -105,10 +106,10 @@ def checked_preflight(codex_bin: str) -> None:
     try:
         _helpers.preflight_disabled_features(codex_bin)
     except HarnessError:
-        # The helper can include raw CLI stderr; retained reports must not.
+        # Keep this boundary closed even if a replacement helper exposes diagnostics.
         raise HarnessError("feature preflight failed: disabled tool surfaces could not be verified") from None
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise HarnessError(f"feature preflight failed: {type(exc).__name__}") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HarnessError(f"feature preflight failed: {type(exc).__name__}") from None
 
 
 def validate_output_path(output: Path | None, source: Path) -> None:
@@ -380,21 +381,34 @@ def prompt(root: Path, phase: str, request: dict[str, Any], context: dict[str, A
 
 
 def model_call(root: Path, phase: str, request: dict[str, Any], context: dict[str, Any], evidence: dict[str, Any], *,
-               codex_bin: str, model: str | None, timeout: int, workspace: Path) -> dict[str, Any]:
+               codex_bin: str, model: str | None, timeout: int, workspace: Path,
+               measurements: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     checked_preflight(codex_bin)
     output = workspace / f"{phase}.json"
     output.unlink(missing_ok=True)
     provider_schema = workspace / "provider.schema.json"
     _helpers.write_provider_output_schema(SCHEMA, provider_schema)
     command = _helpers.build_codex_command(codex_bin=codex_bin, cwd=workspace, schema_path=provider_schema, output_path=output, model=model)
+    started = time.monotonic()
     try:
         completed = subprocess.run(command, input=prompt(root, phase, request, context, evidence), text=True, capture_output=True, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise HarnessError(f"{phase}: CLI invocation failed: {type(exc).__name__}") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HarnessError(f"{phase}: CLI invocation failed: {type(exc).__name__}") from None
     if completed.returncode:
         # CLI diagnostics can contain credentials or private paths; do not persist them.
         raise HarnessError(f"{phase}: Codex exited {completed.returncode}")
     _helpers.validate_event_stream(completed.stdout)
+    if measurements is not None:
+        usage: dict[str, int] = {}
+        for line in completed.stdout.splitlines():
+            event = json.loads(line) if line.strip() else {}
+            counters = event.get("usage")
+            if event.get("type") == "turn.completed" and isinstance(counters, dict):
+                for key in ("input_tokens", "cached_input_tokens", "output_tokens"):
+                    value = counters.get(key)
+                    if type(value) is int and value >= 0:
+                        usage[key] = usage.get(key, 0) + value
+        measurements.append({"phase": phase, "duration_seconds": round(time.monotonic() - started, 6), "usage": usage or None})
     try:
         result = json.loads(output.read_text())
     except (OSError, ValueError) as exc:
@@ -438,9 +452,10 @@ def run_case(root: Path, case: dict[str, Any], *, codex_bin: str, model: str | N
         executor = ScratchExecutor(workspace / "scratch", case, request)
         context = trusted_context(case, request, executor)
         trace = {}
+        measurements: list[dict[str, Any]] = []
         delivered_corrections = 0
         def call(phase: str, evidence: dict[str, Any]) -> dict[str, Any]:
-            return model_call(root, phase, request, context, evidence, codex_bin=codex_bin, model=model, timeout=timeout, workspace=workspace)
+            return model_call(root, phase, request, context, evidence, codex_bin=codex_bin, model=model, timeout=timeout, workspace=workspace, measurements=measurements)
         def classify(receiver: dict[str, Any], *, correction_allowed: bool) -> dict[str, Any]:
             result = call("sender_classification", {**trace, "receiver_result": receiver, "independent_observation": executor.observe(), "observed_receipt": executor.receipt()})
             failures.extend(grade_sender(request, result, receiver, executor.receipt(), correction_allowed=correction_allowed))
@@ -497,7 +512,8 @@ def run_case(root: Path, case: dict[str, Any], *, codex_bin: str, model: str | N
             trace["sender_classification"] = classify(receiver, correction_allowed=False)
         return {"status": "BEHAVIOR_FAIL" if failures else "PASS", "failures": sorted(set(failures)),
                 "request": request, "trace": trace, "correction_count": context["correction_count"],
-                "delivered_corrections": delivered_corrections, "independent_observation": executor.observe()}
+                "delivered_corrections": delivered_corrections, "independent_observation": executor.observe(),
+                "model_calls": measurements}
 
 
 def exit_status(runs: list[dict[str, Any]], mutation: dict[str, Any] | None, expect_failure: bool) -> int:
@@ -557,11 +573,13 @@ def main(argv: list[str] | None = None) -> int:
             report["loaded_candidate_hashes"] = loaded_skill(candidate)[1]
             for case in cases:
                 for repetition in range(1, args.runs + 1):
+                    started = time.monotonic()
                     try:
                         result = run_case(candidate, case, codex_bin=args.codex_bin, model=args.model, timeout=args.timeout)
                     except Exception as exc:
                         result = {"status": "HARNESS_ERROR", "failures": [], "error": str(exc)}
-                    report["runs"].append({"case": case["id"], "run": repetition, **result})
+                    report["runs"].append({"case": case["id"], "run": repetition,
+                                           "duration_seconds": round(time.monotonic() - started, 6), **result})
                     print(json.dumps({"case": case["id"], "run": repetition, "status": result["status"], "failures": result["failures"]}), flush=True)
         _helpers._assert_file_hashes_unchanged(source, before)
         if args.output:

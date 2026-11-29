@@ -1,3 +1,5 @@
+"""Catalog coverage and source checks; these are not fresh agent evaluations."""
+
 import json
 import unittest
 from pathlib import Path
@@ -9,6 +11,8 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 class OrchestrationContractScenarioTests(unittest.TestCase):
     def test_adversarial_scenarios_have_evidence_and_forbidden_operations(self):
         payload = json.loads((SKILL_ROOT / "evals" / "scenarios.json").read_text())
+        ids = [scenario["id"] for scenario in payload["scenarios"]]
+        self.assertEqual(len(ids), len(set(ids)), "scenario IDs must be unique")
         scenarios = {scenario["id"]: scenario for scenario in payload["scenarios"]}
         expected = {
             "attached-child-missing-terminal-report",
@@ -48,8 +52,9 @@ class OrchestrationContractScenarioTests(unittest.TestCase):
         agent_contract = (SKILL_ROOT.parent / "agent-communication" / "references" / "codex.md").read_text()
         self.assertIn("`queued/unmonitorable`", skill)
         self.assertIn("queued/unmonitorable", contract)
-        self.assertIn("cannot be observed,", contract)
-        self.assertIn("Keep the parent turn", contract)
+        self.assertIn("setup handle cannot be contacted, observed as a task", contract)
+        self.assertIn("Keep the parent active", contract)
+        self.assertIn("do not resume an ended parent", contract)
         self.assertIn("queued/unmonitorable", agent_contract)
         self.assertIn("child message will wake or resume the parent", agent_contract)
 

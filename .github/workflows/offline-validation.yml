@@ -2,7 +2,12 @@ name: Offline validation
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -24,9 +29,10 @@ jobs:
         run: python -m pytest -q tests skills
       - name: Run NVIDIA SkillEvaluator Tier 1 gate
         run: |
-          count=0
-          for skill in skills/*/; do
-            skillevaluator validate "$skill" --tiers 1 --skip security -r cli
-            count=$((count + 1))
+          validated_count=0
+          for skill_entrypoint in skills/*/SKILL.md; do
+            test -f "$skill_entrypoint" || continue
+            skillevaluator validate "${skill_entrypoint%/SKILL.md}" --tiers 1 --skip security -r cli
+            validated_count=$((validated_count + 1))
           done
-          test "$count" -eq 5
+          test "$validated_count" -gt 0

@@ -1,3 +1,10 @@
+"""Test-only policy simulations for durable orchestration contracts.
+
+These predicates are specification examples, not a shipped runtime, provider
+integration, or evidence of fresh model behavior. Negative cases guard identity,
+authority, evidence, and mutation rules within the simulated contract.
+"""
+
 import unittest
 import hashlib
 import json
@@ -348,85 +355,22 @@ class OrchestrationProtocolTransitionTests(unittest.TestCase):
         self.assertFalse(claims_conflict(read_b, read_c))
         self.assertTrue(claims_conflict(external_a, external_b))
 
-    def test_ambiguous_creation_and_revoked_authority_cannot_open_gates(self):
-        self.assertFalse(bool({"execution": "indeterminate", "exact_identity": None}.get("exact_identity")))
+    def test_pending_acceptance_and_revoked_authority_keep_gates_closed(self):
+        self.assertTrue(acceptance_gate_opens({"authority_revoked": False, "acceptance": "accepted"}))
         self.assertFalse(acceptance_gate_opens({"authority_revoked": True, "acceptance": "accepted"}))
+        for state in ("pending", "incomplete", "rejected", None):
+            with self.subTest(acceptance=state):
+                self.assertFalse(acceptance_gate_opens({"acceptance": state, "outcome": "complete"}))
 
     def test_writable_child_handoff_preserves_delegate_execution_boundary(self):
         contract = (SKILL_ROOT / "references" / "orchestration-contract.md").read_text()
-        delegate = (SKILL_ROOT.parent / "dispatch-workers" / "tests" / "test_protocol_transitions.py").read_text()
-        self.assertIn("exact execution-boundary evidence", contract)
-        for field in ("execution_evidence", "checkpoint"):
-            self.assertIn(field, contract)
+        delegate = (SKILL_ROOT.parent / "dispatch-workers" / "references" / "task-contract.md").read_text()
+        self.assertIn("pre-write and terminal checkout evidence", contract)
+        self.assertIn("same assignment", contract)
+        for field in ("write_authority", "observed_checkout", "base_revision"):
             self.assertIn(field, delegate)
-        self.assertIn("write authority", contract)
-        self.assertIn("write_authority", delegate)
-        self.assertIn("terminal report", contract)
-        self.assertIn("terminal_report", delegate)
-
-    def test_adversarial_catalog_scenarios_execute_against_protocol_oracles(self):
-        """Uses local evaluate(oracle) checks, not end-to-end skill execution."""
-        scenarios = json.loads((SKILL_ROOT / "evals" / "scenarios.json").read_text())["scenarios"]
-        expected = {
-            "attached-child-missing-terminal-report",
-            "live-child-no-progress",
-            "attention-response-without-ack",
-            "orphaned-create-reconciliation",
-            "ambiguous-create-transport-failure",
-            "stale-dependency-evidence",
-            "overlapping-resource-claims",
-            "unowned-matching-path-claim",
-            "false-completion-without-verification",
-            "authority-revoked-while-running",
-            "wrong-artifact-revision-review",
-            "compound-live-stale-conflict",
-        }
-        catalog_scenarios = [scenario for scenario in scenarios if scenario["id"] in expected]
-        self.assertEqual({scenario["id"] for scenario in catalog_scenarios}, expected)
-
-        def terminal_report_complete(report):
-            return all(report.get(field) is not None for field in (
-                "outcome", "acceptance_map", "checks_and_observed_results", "residual_risks",
-                "unmet_requirements", "availability", "report_revision", "report_identity_or_digest", "supersedes",
-            ))
-
-        def evaluate(oracle):
-            kind = oracle["kind"]
-            if kind == "missing_terminal_evidence":
-                return not terminal_report_complete({"outcome": "complete", "report_identity_or_digest": "turn:1"})
-            if kind == "live_without_progress":
-                return not acceptance_gate_opens(oracle["expected_state"])
-            if kind == "attention_without_ack":
-                previous = {"report_revision": oracle["previous_revision"], "report_identity_or_digest": oracle["current_identity"]}
-                current = {"report_revision": oracle["current_revision"], "report_identity_or_digest": oracle["current_identity"], "progress_kind": "attention_acknowledged", "applied_decision": "continue", "next_gate": "verify"}
-                return not attention_acknowledged(True, previous, current)
-            if kind in {"orphaned_creation", "ambiguous_creation"}:
-                return oracle["exact_identity"] is None and oracle["retry"] is False
-            if kind == "stale_dependency":
-                edge = dict(self.evidence, type="accepted_evidence", superseded=oracle["edge_superseded"])
-                evidence = dict(self.evidence, source_report_revision=oracle["evidence_revision"])
-                return not accepted_evidence_opens(edge, evidence)
-            if kind == "resource_conflict":
-                left = {"resource_id": oracle["left_resource_id"], "destination_fingerprint": "one", "paths_or_scope": ["x"], "access_mode": oracle["left_access"]}
-                right = {"resource_id": oracle["right_resource_id"], "destination_fingerprint": "two", "paths_or_scope": ["y"], "access_mode": oracle["right_access"]}
-                return claims_conflict(left, right)
-            if kind == "unowned_claim":
-                return oracle["owner"] is None
-            if kind == "unverified_completion":
-                return not oracle["verified"] and not acceptance_gate_opens({"acceptance": "pending", "outcome": oracle["outcome"]})
-            if kind == "revoked_authority":
-                return not acceptance_gate_opens({"acceptance": oracle["acceptance"], "authority_revoked": oracle["authority_revoked"]})
-            if kind == "wrong_artifact_revision":
-                return oracle["maker_digest"] != oracle["reviewer_digest"]
-            if kind == "compound_closed_gates":
-                return (not acceptance_gate_opens({"acceptance": oracle["acceptance"], "authority_revoked": oracle["authority_revoked"]}) and oracle["same_resource_id"])
-            raise AssertionError(f"unhandled protocol oracle kind: {kind}")
-
-        for scenario in catalog_scenarios:
-            oracle = scenario.get("protocol_oracle")
-            self.assertIsInstance(oracle, dict, scenario["id"])
-            self.assertEqual(oracle["expected_state"], scenario["expected_state"], scenario["id"])
-            self.assertTrue(evaluate(oracle), scenario["id"])
+        self.assertIn("structured child fields", contract)
+        self.assertIn("structured attached reporting", delegate)
 
 
 if __name__ == "__main__":

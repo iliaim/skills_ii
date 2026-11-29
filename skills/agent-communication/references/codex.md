@@ -87,8 +87,7 @@ ordinary-message contract governs permission reuse, changed scope, conflicting e
 If neither a direct exact-ID read nor bounded discovery resolves an exact task, report `contact-unavailable` with the native failure evidence. Do not create,
 fork, resume, or hand off a replacement.
 
-When the only evidence is a `clientThreadId` returned by new-task creation, distinguish the creation state from contact failure: start the automatic
-exact-handle recovery gate in the delegate task contract. There is no supported observation or contact route until a real task UUID is resolved and
+When the only evidence is a `clientThreadId` returned by new-task creation, distinguish the creation state from contact failure: start the [Codex automatic exact-handle gate](../../dispatch-workers/references/providers/codex.md#automatic-exact-handle-setup-resolution). There is no supported observation or contact route until a real task UUID is resolved and
 `read_thread` confirms it. Do not pass the setup handle to task tools, and do not imply that a later child message will wake or resume the parent; parent
 observation still requires an active supported waiter.
 
@@ -205,8 +204,7 @@ persisted and not-an-active-writer rules above apply.
 A `clientThreadId` is never an operable task ID. Do not pass it to task tools, title-match a task, retry creation, or treat a bounded task listing as proof that
 no task exists.
 
-The handle itself is the runtime's setup correlation. Do not create a second caller token. The universal resolution and native-confirmation rules live in [the
-delegate task contract](../../dispatch-workers/references/task-contract.md#automatic-exact-handle-setup-resolution); this section only identifies the local
+The handle itself is the runtime's setup correlation. Do not create a second caller token. The resolution and native-confirmation rules live in [the Codex dispatch reference](../../dispatch-workers/references/providers/codex.md#automatic-exact-handle-setup-resolution); this section only identifies the local
 provider-specific binding source used when the runtime resolver is unavailable.
 
 For every setup-only result, an internal local desktop-state/cache record may be inspected automatically as a narrowly scoped correlation lead when the local
@@ -254,8 +252,7 @@ dispatch. Never invent one from a label. When the current surface exposes the fo
 - `list_agents` can resolve the agent's current state; `wait_agent` waits for a mailbox/status update. A wake-up/status change is not itself the action result:
   inspect the resulting message and evidence.
 
-If state is unknown, inspect the exact agent before choosing. A tool's queue/trigger result is not an ACK, acceptance, execution or completion; use the [message
-contract](message-contract.md#receipt-and-acknack). If an earlier `send_message` already queued this action to an idle agent, inspect the retained send and
+Use the exact returned native agent identity and its parent/runtime context; no persisted-task lookup, label line, digest, or formal report is needed for an ordinary in-turn message. If state is unknown, inspect the exact agent before choosing. A queue/trigger result is not completion; its action-bound native response supplies evidence without a separate ACK exchange. See the [message contract](message-contract.md#receipt-and-acknack) when durable/replay correlation is actually needed. If an earlier `send_message` already queued this action to an idle agent, inspect the retained send and
 latest receiver evidence. With authority to continue that agent, make one `followup_task` a continuation cue to process the already queued action/revision and
 reuse any existing disposition or effects; do not retransmit the work payload as a new assignment. Observe its resulting record. Uncertain execution still
 requires reconciliation before effects are repeated. Without continuation authority or a supported trigger, leave the action pending and report the gap. If

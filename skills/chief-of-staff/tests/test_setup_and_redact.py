@@ -5,6 +5,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -281,7 +282,7 @@ def test_setup_init_rejects_symlinks_and_preserves_existing_customizations(
     assert fleet["observabilityRemoteSinkCommand"] is None
     assert set(fleet["providers"]) == {"codex", "claude", "agy"}
     assert fleet["providers"]["codex"]["enabled"] is True
-    assert fleet["providers"]["codex"]["binary"] == "codex"
+    assert fleet["providers"]["codex"]["binary"] == str(codex_bin.absolute())
     assert isinstance(fleet["providers"]["codex"]["workerCap"], int)
     assert fleet["providers"]["claude"]["enabled"] is False
     assert fleet["providers"]["claude"]["binary"] == "claude"
@@ -289,6 +290,8 @@ def test_setup_init_rejects_symlinks_and_preserves_existing_customizations(
     assert fleet["providers"]["agy"]["binary"] == "agy"
 
     # Customize fleet.json & loosen permissions, customize orchestration.json, then re-run
+    fleet["providers"]["codex"]["binary"] = str(tmp_path / "custom-provider")
+    fleet["providers"]["codex"]["enabled"] = False
     fleet["providers"]["codex"]["workerCap"] = 9
     fleet["observabilityRemoteSinkCommand"] = ["ssh", "desk", "ingest"]
     user_cfg.write_text(json.dumps(fleet, indent=2) + "\n", encoding="utf-8")
@@ -305,6 +308,8 @@ def test_setup_init_rejects_symlinks_and_preserves_existing_customizations(
 
     assert stat.S_IMODE(user_cfg.stat().st_mode) == 0o600
     fleet_after = json.loads(user_cfg.read_text(encoding="utf-8"))
+    assert fleet_after["providers"]["codex"]["binary"] == str(tmp_path / "custom-provider")
+    assert fleet_after["providers"]["codex"]["enabled"] is False
     assert fleet_after["providers"]["codex"]["workerCap"] == 9
     assert fleet_after["observabilityRemoteSinkCommand"] == ["ssh", "desk", "ingest"]
 
@@ -384,7 +389,7 @@ def test_setup_init_rejects_symlinks_and_preserves_existing_customizations(
             extra_bin_dirs=[],
         )
 
-    # CLI test (and verify stdout summary is scrubbed of custom secrets in fleet.json)
+    # CLI output publishes detection status without copying private configuration.
     secret_note = "ghs_" + ("5" * 25)
     fleet_with_secret = dict(fleet_after, customNote=secret_note)
     user_cfg.write_text(json.dumps(fleet_with_secret, indent=2) + "\n", encoding="utf-8")
@@ -393,7 +398,83 @@ def test_setup_init_rejects_symlinks_and_preserves_existing_customizations(
     assert rc == 0
     raw_cli_out = capsys.readouterr().out
     assert secret_note not in raw_cli_out
+    assert str(tmp_path) not in raw_cli_out
     cli_out = json.loads(raw_cli_out)
     assert cli_out["status"] == "ok"
     assert cli_out["providers"]["codex"]["installed"] is True
-    assert cli_out["fleet"]["customNote"] == "[REDACTED_GH_TOKEN]"
+    assert "fleet" not in cli_out
+    assert json.loads(user_cfg.read_text(encoding="utf-8"))["customNote"] == secret_note
+
+
+def test_setup_extra_path_provider_can_launch_without_path_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    setup_init = _load_module("chief_of_staff_setup_init_extra_path_test", "setup_init.py")
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    ordinary_bin = tmp_path / "ordinary-bin"
+    ordinary_bin.mkdir()
+    extra_bin = tmp_path / "private provider tools"
+    extra_bin.mkdir()
+    provider_stub = extra_bin / "codex-real"
+    provider_stub.write_text('#!/bin/sh\nprintf "stub provider %s\\n" "$1"\n', encoding="utf-8")
+    provider_stub.chmod(0o755)
+    provider_entrypoint = extra_bin / "codex"
+    provider_entrypoint.symlink_to(provider_stub)
+    monkeypatch.setenv("PATH", str(ordinary_bin))
+    monkeypatch.setattr(setup_init, "_default_extra_bin_dirs", lambda: [extra_bin])
+    fleet_path = tmp_path / "private-config" / "fleet.json"
+
+    assert setup_init.main(["--repo-root", str(repo_dir), "--fleet-config", str(fleet_path)]) == 0
+    output = capsys.readouterr().out
+    fleet = json.loads(fleet_path.read_text(encoding="utf-8"))
+    codex = fleet["providers"]["codex"]
+    assert codex["enabled"] is True
+    assert codex["binary"] == str(provider_entrypoint.absolute())
+
+    # The stub is absent from PATH. Launch the persisted argv executable exactly
+    # as a dispatcher would, preserving the launcher symlink and spaces.
+    result = subprocess.run(
+        [codex["binary"], "--version"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.stdout == "stub provider --version\n"
+
+    # A provider upgrade may repoint its stable launcher and remove the old
+    # executable. The persisted entrypoint must launch the replacement unchanged.
+    replacement_stub = extra_bin / "codex-next"
+    replacement_stub.write_text('#!/bin/sh\nprintf "replacement provider %s\\n" "$1"\n', encoding="utf-8")
+    replacement_stub.chmod(0o755)
+    provider_entrypoint.unlink()
+    provider_entrypoint.symlink_to(replacement_stub)
+    provider_stub.unlink()
+    upgraded = subprocess.run(
+        [codex["binary"], "--version"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert upgraded.stdout == "replacement provider --version\n"
+    assert os.environ["PATH"] == str(ordinary_bin)
+    assert fleet["providers"]["claude"]["enabled"] is False
+    assert fleet["providers"]["agy"]["enabled"] is False
+    assert stat.S_IMODE(fleet_path.stat().st_mode) == 0o600
+    assert str(tmp_path) not in output
+    assert json.loads(output) == {
+        "status": "ok",
+        "providers": {
+            "codex": {"installed": True},
+            "claude": {"installed": False},
+            "agy": {"installed": False},
+        },
+    }
+    orchestration = (repo_dir / ".agents" / "orchestration.json").read_text(encoding="utf-8")
+    assert str(extra_bin) not in orchestration
