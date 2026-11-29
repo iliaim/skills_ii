@@ -61,6 +61,8 @@ python3 <skill-dir>/scripts/setup_init.py --repo-root <repo>
 - Stores personal host entries (`hosts`), resolved provider executable paths (`codex`, `claude`, `agy`), per-provider `workerCap`, and optional `observabilityRemoteSinkCommand` (`argv` array). Preserve existing user overrides and keep local paths in this private configuration.
 - Written atomically with `0600` file permissions and symlinks refused; never commit `fleet.json`, host credentials, or local machine topology to any repository.
 
+`installed` reports discovery; `configured_binary_found` checks the saved executable locally. To repair an unresolved legacy basename, verify the intended launcher on that host and set only `providers.<name>.binary` to its absolute path in private `fleet.json`. Preserve intentional overrides; verify SSH executables on the remote host.
+
 ## Commands
 
 | Command | Purpose | Primary Script / Reference |

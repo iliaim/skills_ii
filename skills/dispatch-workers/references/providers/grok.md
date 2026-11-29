@@ -19,7 +19,7 @@ When a task requires privileges or consoles unavailable on local worker hosts (e
    - exact steps or target outcome and post-condition verification checks;
    - related issue/PR links; and
    - explicit owner-approval proof if the action falls under owner-reserved authority.
-3. **Re-queuing an existing issue**: Update the issue body with the new instructions, clear any stale outcome labels, and remove then re-add the `grok-bot` queue label so a fresh pickup cycle starts cleanly.
+3. **Re-queuing an existing issue**: Requeue only an authorized new action/revision after prior effects are reconciled and the prior writer is terminal or has released ownership. Missing acknowledgement or outcome labels do not authorize retry. Preserve prior evidence, update the instructions, clear stale outcome labels, and remove/re-add the queue label.
 4. **Outcome-label verification**: Never infer pickup or completion from free-form comment text alone. Confirm the remote runner applied its terminal outcome label (for example `grok-bot-done` vs `grok-bot-blocked`) and verify the linked post-condition before unblocking dependent work.
 
 ## Direct Grok CLI / API dispatch
