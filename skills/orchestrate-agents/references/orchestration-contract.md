@@ -1,14 +1,20 @@
 # Orchestration contract
 
-This is the normative contract for `orchestrate-agents`. Live tool descriptions control current
-operations, fields, backing-kind support, and result shapes. `dispatch-workers` remains the sole
-owner of one-task creation and its child prompt; `agent-communication` remains the sole owner of
-supported exact-ID inspection, waiting, contact, and continuation.
+Load this contract for asynchronous user-visible tasks, durable/cross-turn recovery, machine-consumed dependency gates, or contested shared resources. Ordinary native subagents returning to the same active parent use [the compact main loop](../SKILL.md#start-here), native identity/delivery, and proportionate result evidence. Do not import this contract's formal records into that path unless an explicit project gate requires them.
 
-For ordinary messages to or from existing children, use the
-[agent-communication message contract](../../agent-communication/references/message-contract.md).
-It owns sender/receiver intent, disposition and action correlation; this contract retains graph,
-resource admission, acceptance and integration authority.
+Live tools control current capabilities and result shapes. [Dispatch workers](../../dispatch-workers/SKILL.md) owns one-child creation and prompts; [agent communication](../../agent-communication/SKILL.md) owns supported existing-task inspection and messaging. The [message contract](../../agent-communication/references/message-contract.md) retains identity, authority, and no-retry rules without creating another graph or lifecycle owner.
+
+## Contents
+
+- [Root contract and readiness](#root-contract-and-readiness)
+- [Acceptance-contract and cold-review gates](#acceptance-contract-and-cold-review-gates)
+- [Transcript-local ledger](#transcript-local-ledger)
+- [Resource claims and writer admission](#resource-claims-and-writer-admission)
+- [Creation handoff and adoption](#creation-handoff-and-adoption)
+- [Observation, attention, and correction](#observation-attention-and-correction)
+- [Integration authority](#integration-authority)
+- [Conditional modes](#conditional-modes)
+- [Changed intent and terminal stops](#changed-intent-and-terminal-stops)
 
 ## Root contract and readiness
 
@@ -34,7 +40,7 @@ is open, the destination and writer plan are safe, and all applicable limits per
 conflicting writers in a shared destination. Isolated worktrees may overlap when a named integration
 owner and conflict-resolution gate prevent either result from being treated as integrated early.
 
-Record each dependency edge as an evidence-bound admission record:
+For durable or machine-consumed admission, record each dependency edge as an evidence-bound record:
 
 ```text
 source_child_id
@@ -63,47 +69,20 @@ opens a gate.
 
 ## Acceptance-contract and cold-review gates
 
-When the parent supplies an acceptance contract, read the exact file before dispatch and treat it as run
-authority for cumulative criteria, named checkpoints, stop conditions, and required evidence. Map each
-criterion and checkpoint into the transcript-local ledger. For a contract with T0–T8 or equivalent
-IDs, record every task and candidate criterion separately with its required status, evidence, and
-dependency; a success-criteria summary is not a task ledger. At each named stop checkpoint, re-read
-the fresh diff and evidence before opening the next gate. If the contract requires an independent
-challenger before implementation or after a named phase, dispatch a cold read-only reviewer, or use
-bounded read-only subagents when the result belongs in the current response. The review request must
-include the exact contract path, the candidate or artifact revision, the read-only boundary, the
-checkpoint, and the required disposition. A gate opens only from a report that identifies the exact
-reviewed revision, marks each criterion met, unmet, or unverified, flags changes outside scope, maps
-findings to criteria, lists dispositions, records unresolved blockers, and is bound to
-a native turn/event identity or a SHA-256 report digest. Commentary or status text alone is
-not review evidence.
+Read any supplied acceptance contract before dispatch. Preserve every cumulative criterion, named checkpoint, stop condition, and explicit assurance requirement. Map criterion IDs individually to evidence and dependencies; a broad success summary cannot replace a required task ledger. At a named gate, inspect the fresh diff and evidence before advancing.
 
-Before the first dispatch, resolve the run-specific limits that materially govern:
+Use the [proportionate review rule](../SKILL.md#3a-maker-and-checker): parent evidence for ordinary work, or one exact-revision cold read-only review when the user, project policy (`review.makerChecker` included), or consequential risk requires it. Add another reviewer only for a distinct requirement. Honor explicitly required pre-implementation and phase reviews. A native reviewer may return its evidence directly to the current parent; it does not need a separate task or the structured asynchronous report unless required by the actual consumer.
 
-- active direct children;
-- total direct children;
-- observation calls or waits;
-- corrective continuations per child; and
-- repeated no-progress escalation.
+A required review identifies the exact candidate revision, criteria met/unmet/unverified, grounded findings, scope drift, and unresolved blockers. Bind it to the observed native result, or to authenticated report provenance when consumed across a durable boundary. A digest or an approval-shaped label alone is insufficient.
 
-Active and total child ceilings are positive when dispatch is allowed; observation, correction, and
-no-progress budgets may be zero. Record whether each limit is a user, policy, or tool hard ceiling or
-a coordinator-local operating budget. Never exceed a hard ceiling without revised authority. A local
-budget may be recomputed transparently after material progress when objective, scope, authority,
-cost, and risk are unchanged. Exhaustion otherwise suspends the affected work or returns it
-incomplete. Elapsed time is only an escalation signal unless a named host or controller enforces it.
+Resolve only material run limits before dispatch: native or configured active/total child ceilings, observation/correction bounds, and repeated no-progress stops. Distinguish hard user/policy/tool ceilings from coordinator operating budgets. Never exceed a hard ceiling without revised authority. Recompute an operating budget transparently after material progress only while scope, authority, cost, and risk remain unchanged. Exhaustion otherwise suspends the affected work; time alone is an inspection signal, not an execution control.
 
 ## Transcript-local ledger
 
 Keep one concise row per direct child. This is coordination evidence in the current transcript, not
-a scheduler or durable status database. Always record the logical child, mapped root criterion,
-identity or creation evidence, execution, task liveness, observation health, progress, acceptance,
-availability, blocker or next gate, and evidence reference. Add dependencies, cursor, integration
-route, assurance state, resource claims, or other fields only when they apply.
+a scheduler or durable status database. Record the logical child, root criterion, exact identity/creation evidence, relevant state, result evidence, and blocker/next gate. Add separate liveness, observation health, acceptance, availability, dependency, cursor, integration, assurance, or resource-claim fields only when they affect a decision or recovery. A machine consumer may require the full applicable schema below.
 
-For an ordinary work request, retain the message contract's action/role/disposition fields in this
-same row or its bound checkpoint. Assignment acceptance and the execution evidence for that action
-remain distinct from the result-acceptance dimension below.
+For durable/replayable messages, retain the message contract's action/role/disposition facts in this same record. Native in-turn requests use the native assignment and response identity. Assignment acceptance and actual execution remain distinct from verification of the result.
 
 Keep raw provider evidence separate from derived state:
 
@@ -118,16 +97,12 @@ Keep raw provider evidence separate from derived state:
 | Availability | `not_required`, `pending`, `available`, or `unavailable`. Child acceptance does not prove worktree integration or artifact readability. |
 
 Record meaningful state or evidence changes, not repeated unchanged snapshots. Map every root
-criterion to accepted and, when required, available evidence or to an explicit gap. Require attached
-children to return the checkpoint and terminal-report fields defined by the delegate task contract;
-ordinary commentary, child status, and message delivery do not satisfy those fields.
+criterion to accepted and, when required, available evidence or to an explicit gap. Require the [structured child fields](../../dispatch-workers/references/task-contract.md#attached-child-reporting) only for that reporting mode. Ordinary native results need relevant evidence and blockers. Child status and message delivery never substitute for acceptance evidence.
 
 ## Resource claims and writer admission
 
 The [delegate task contract](../../dispatch-workers/references/task-contract.md) is the sole owner
-of the resource-claim field schema and the child-facing declaration requirement. Before dispatch, the
-parent verifies that each writable child has a complete claim for every repository and external shared
-resource it can mutate. Unknown or conflicting claims hold dispatch. Shared reads may overlap;
+of the resource-claim field schema and the child-facing declaration requirement. For contested resources or durable writer coordination, verify a complete claim for every repository or external shared resource the child may mutate. Ordinary native writing still needs assigned scope, verified checkout identity, isolated concurrent writers, and a named integration owner, without the formal claim template. Unknown or conflicting claims hold dispatch. Shared reads may overlap;
 overlapping writes serialize, including worktrees, branches, generated artifacts, databases,
 deployments, queues, and other shared mutable targets. Isolated worktrees may overlap only with a
 named integration owner and a post-image conflict check. Observation timeout or lost routeability does
@@ -137,59 +112,22 @@ them, the parent must fail closed or serialize procedurally and report that limi
 
 ## Creation handoff and adoption
 
-Managing tasks does not imply authority to create them. Initialize a graph from supplied existing
-exact identities without calling `dispatch-workers` or any creation operation. Preserve each exact
-operable `threadId` and any returned or required `hostId`, register it as `existing`, and use `agent-communication` only for supported
-exact-ID operations. If an exact identity cannot be established, hold that node and surface the
-identity gate; never create a replacement or reconcile by title.
+Managing supplied tasks does not authorize creating new ones. Register existing exact operable identities and required host context, then use supported `agent-communication` operations. An unresolved node stays held; never replace it or match by title.
 
-Only for a node explicitly authorized as new, call `dispatch-workers` in explicit **coordinator
-creation handoff** mode.
-Supply the bounded outcome, parent relationship, root criterion, scope, authority, cumulative child
-acceptance and proof, deliverable, stop conditions, and—when the child may write—the integration
-owner, allowed integration action, and evidence it must return. The child prompt must not contain
-the root's observation mechanics, cursors, wait budget, or ledger.
-For a writable child, preserve the delegate contract's exact execution-boundary evidence, including
-`execution_evidence`: the dispatch mode, starting-state rule, observed checkout, write authority, first checkpoint, and
-terminal report must remain bound to the same project/worktree before integration is considered.
+For an authorized new asynchronous node, call `dispatch-workers` in **coordinator creation handoff** mode with its objective, root criterion, scope, authority, acceptance/proof, deliverable, and stop conditions. A writer also needs its execution context, integration owner, allowed lifecycle action, and required evidence. Keep root observation mechanics and ledger details out of the child prompt. Preserve the child's pre-write and terminal checkout evidence against the same assignment before considering integration.
 
-Before delegating, the parent records a pending-create entry containing `logical_child_key`,
-`contract_digest`, `destination_fingerprint`, and `attempt`. After the create call, it records the raw
-provider result before deriving state and completing registration. A setup-only result immediately
-enters the delegate contract's bounded automatic exact-handle setup-resolution gate. If a turn ends in
-that interval, the next turn repeats the gate for that exact pending entry. No second create,
-title/path match, or bounded-list absence inference is permitted; without a proven exact identity the
-node remains `queued/unmonitorable` and its dependants stay held. Use `indeterminate` only when a
-provider may have created a side effect without an exact reconciliation route.
+Before creation retain `logical_child_key`, `contract_digest`, `destination_fingerprint`, and `attempt`; record the raw response before deriving state. Dispatch applies the selected provider's bounded exact-setup recovery and returns:
 
-Delegate creates once and returns raw and derived creation evidence after the bounded setup-resolution
-gate:
+| Result | Registration and dependency effect |
+|---|---|
+| `ready` | Register the operable native identity and required host; supported observation may begin. |
+| `queued/unmonitorable` | Retain only the non-operable setup correlation after the bounded provider gate; hold this node and its dependants. |
+| `indeterminate` | Preserve uncertain-side-effect evidence and any exact reconciliation route. |
+| `rejected` | Retain proof that no task/setup was created; leave the node undispatched. |
 
-- Ready: register the returned operable identity, including `hostId` when supplied or required;
-  exact-ID operations may begin.
-- Queued/unmonitorable: register only the runtime-owned `clientThreadId` setup handle after the
-  automatic gate is exhausted; it is non-operable and cannot be observed, contacted, or used to
-  unlock a dependant. Do not create a second caller token. On a later exact pending-entry resume,
-  repeat the same bounded gate; otherwise remain suspended without another create
-  call.
-- Indeterminate: retain only returned stable correlation evidence. Reconcile only through a
-  supported exact route.
-- Rejected: retain exact proof, leave the node undispatched, and hold dependants.
+Never retry creation, invent another caller token, infer failure from bounded-list absence, scrape unrelated transcripts, or create a replacement. On a later exact pending-entry resume, repeat only the supported bounded resolution for that entry. Codex `clientThreadId`, native confirmation, and wait details live in [the Codex provider reference](../../dispatch-workers/references/providers/codex.md#automatic-exact-handle-setup-resolution).
 
-Never retry creation, match by title, scrape unrelated transcripts, or construct a replacement.
-
-Absence of a real task ID after the bounded automatic gate is not a root-wide stop. Preserve the raw
-provider result and classify the node as `queued/unmonitorable`; use `indeterminate` only when the
-provider may have created a side effect without an exact reconciliation route. Hold that node and
-its dependants only. The parent may continue independent root work and bounded current-response
-read-only reviews whose dependencies are open. Do not observe or contact a `clientThreadId`, invent
-an ID, retry creation, match by title, scrape transcripts, or create a replacement. Reconcile only
-through the same exact-handle gate when the pending entry is resumed.
-
-If one delegate-owned coordinated child grows into a graph, adopt its exact ID, host, cursor,
-delegated-contract reference, execution evidence, acceptance evidence, and availability evidence.
-Delegate-owned observation then ceases; the root becomes the one observer. Do not recreate or reset
-the child.
+An unresolved child does not stop unrelated ready work. Its setup handle cannot be contacted, observed as a task, or used to open dependencies. When adopting a previously coordinated child, retain its exact ID/host, cursor, contract, execution evidence, acceptance, and availability; end the prior observer's responsibility without recreating the child.
 
 ## Observation, attention, and correction
 
@@ -206,11 +144,7 @@ root's governance:
   within existing authority; surface any human-owned policy, product, credential, destructive, or
   authority decision exactly. One blocked child does not automatically block the root while other
   ready work or root criteria can progress.
-- Require the exact question, authority, blocked scope, and raising report revision in the attention
-  record. After a permitted parent response, hold the child and affected dependants until a later
-  observed checkpoint reports `attention_acknowledged`, the applied decision, and the next gate. A
-  successful message send is not acknowledgement, and the same answer is not resent while awaiting
-  acknowledgement.
+- Require the exact question, authority, blocked scope, and source identity in the attention record. After a permitted response, keep affected dependencies held until later action-bound evidence shows the applied decision and next gate. Structured reporting uses `attention_acknowledged`. A successful send is not acknowledgement, and the same answer is not resent while awaiting it.
 - At terminal execution, retrieve only missing canonical evidence and map every delegated criterion.
   Recompute dependency and cumulative root gates rather than trusting the child's status.
 - For a safely repairable in-scope defect or proof gap, continue the same exact child with only the
@@ -227,9 +161,7 @@ root's governance:
   looping. A proven terminal failure may gain an explicitly authorized successor node; preserve the
   original identity and evidence and never treat the successor as a retry of uncertain creation.
 
-Visible messages are task turns, not hidden callbacks. Notifications, child messages, and heartbeat
-runs do not automatically insert results into or resume an ended parent turn. Keep the parent turn
-active while observing a ready child; an ended parent requires a normal follow-up.
+Keep the parent active while it owns live observation. Bounded waits yield within that active turn; they do not establish restart recovery. Before ending with pending work, explicitly transfer ownership or verify a named authorized external observer with the exact scope/identities, next trigger/check, and terminal stop under [durable modes](advanced-modes.md#optional-durable-modes). Otherwise report observation suspended/incomplete. Notifications, visible messages, a `Waiting:` note, and hypothetical future ticks do not resume an ended parent. Apply [diagnosis-based recovery](../SKILL.md#5-never-stuck); silence never authorizes duplicate delivery or continuation.
 
 ## Integration authority
 

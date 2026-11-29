@@ -1,22 +1,21 @@
 # Mode: `thread-graph`
 
-Operational bridge for `.agents/orchestration.json` (`"mode": "thread-graph"` or `"auto"` without an issue queue), mapping [SKILL.md](../../SKILL.md) and `.agents/orchestration.json` onto [orchestration-contract.md](../orchestration-contract.md) and conditional [advanced-modes.md](../advanced-modes.md).
+Use this mode for supervised asynchronous user-visible tasks, durable/cross-turn recovery, machine-consumed gates, or contested resources. Ordinary native subagents returning to one active parent use [the main skill's compact loop](../../SKILL.md#start-here). A configuration file is not required to select that ordinary path.
 
 ## 1. Sibling delegation & creation routing
 
-- **Single vs graph vs existing**: Keep one attached child in `dispatch-workers` (`coordinated-single`, adopting its exact `threadId`/`hostId`/cursor once if promoted), use `agent-communication` for supplied existing identities, and invoke `dispatch-workers` (`coordinator creation handoff`) only for explicitly authorized new graph nodes; see [Root contract and readiness](../orchestration-contract.md#root-contract-and-readiness) and [Creation handoff and adoption](../orchestration-contract.md#creation-handoff-and-adoption).
-- **Pending-create classification**: Record the pending-create entry before calling creation and store raw provider output first:
-  - `ready` -> hand exact `threadId`/`hostId` observation to `agent-communication`.
-  - `queued/unmonitorable` -> holds only a non-operable `clientThreadId` after the setup-resolution gate; never observe, contact, expect parent wake, retry creation, or unlock dependants; reconcile solely by resuming the exact pending entry.
-  - `indeterminate` / `rejected` -> hold node and dependants without retry creation or title-matching; preserve raw correlation or rejection proof.
+Use [agent communication](../../../agent-communication/SKILL.md) for supplied existing identities. Call [dispatch workers](../../../dispatch-workers/SKILL.md) in `coordinator creation handoff` mode only for authorized new graph nodes. Adopt an existing coordinated child by its exact identity/evidence; never recreate it. The [creation contract](../orchestration-contract.md#creation-handoff-and-adoption) defines pending records and classification. Provider setup/wait mechanics remain in the selected provider reference.
 
-## 2. Dependency gates, writer claims, and `T0–T8` contracts
+Retain raw evidence before deriving `ready`, `queued/unmonitorable`, `indeterminate`, or proven `rejected`. A non-operable setup handle never unlocks observation or dependencies. Hold only the affected node and dependants; continue independent work. Never retry uncertain creation, invent another identity, or resolve by title/path.
 
-- **Dependency edges**: Open `accepted_evidence` (`source_artifact_revision_or_digest: not_applicable`) or `available_artifact` (requiring post-image `readable_path` + `artifact_observation_id`) only from backed `source_report_identity_or_digest` provenance; see [Root contract and readiness](../orchestration-contract.md#root-contract-and-readiness) and [Resource claims and writer admission](../orchestration-contract.md#resource-claims-and-writer-admission).
-- **`T0–T8` & cold review**: When an acceptance contract specifies `T0–T8` or named stop checkpoints, track every criterion individually in the transcript-local ledger and require revision-bound cold review reports; see [Acceptance-contract and cold-review gates](../orchestration-contract.md#acceptance-contract-and-cold-review-gates) and [Transcript-local ledger](../orchestration-contract.md#transcript-local-ledger).
+## 2. Dependency gates, writer claims, and explicit contracts
 
-## 3. Attention, `Waiting:` / `Decide:`, and integration stops
+Use `accepted_evidence` for a verified result and `available_artifact` when the dependant needs readable or integrated work. Formal gates preserve exact report provenance and, for artifact gates, exact post-image revision/readability under [root readiness](../orchestration-contract.md#root-contract-and-readiness). A report digest alone does not authenticate its issuer.
 
-- **Observation & pauses**: Keep the parent turn active for bounded live-turn batches, or record `Waiting: <who> | ends when <condition> | re-check <UTC>` between turns/authorized heartbeats (see [SKILL.md#5-never-stuck](../../SKILL.md#5-never-stuck)).
-- **Escalations & acks**: Surface owner-reserved blockers via `Decide:` under [SKILL.md#2-decision-rights](../../SKILL.md#2-decision-rights), and enforce `attention_acknowledged`, bounded same-child corrections, and no-progress / changed-intent stops per [Observation, attention, and correction](../orchestration-contract.md#observation-attention-and-correction) and [Changed intent and terminal stops](../orchestration-contract.md#changed-intent-and-terminal-stops).
-- **Integration boundary**: Child acceptance never grants integration authority; execute or report `accepted-but-not-integrated` strictly under [Integration authority](../orchestration-contract.md#integration-authority).
+Honor a supplied contract's criterion IDs (including `T0–T8` when present), named stops, and exact-review requirements. Do not infer a new cold-review gate merely from a numbered criterion. Keep applicable evidence in the [existing ledger](../orchestration-contract.md#transcript-local-ledger); apply [resource admission](../orchestration-contract.md#resource-claims-and-writer-admission) for contested or durably coordinated writers.
+
+## 3. Attention, waits, decisions, and integration
+
+Keep the parent active for supported bounded observation. End with pending work only after explicit ownership transfer or verification of a named authorized external observer; a `Waiting:` note alone does not provide one. Follow [observation and correction](../orchestration-contract.md#observation-attention-and-correction) and [diagnosis-based recovery](../../SKILL.md#5-never-stuck).
+
+Resolve attention within existing authority or escalate the exact owner decision under [decision rights](../../SKILL.md#2-decision-rights). Observe application of the answer before opening affected gates; accepted/uncertain delivery is never a reason to send another nudge. Integrate only under the [named lifecycle authority](../orchestration-contract.md#integration-authority); otherwise report `accepted-but-not-integrated` with the next gate.

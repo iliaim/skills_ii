@@ -1,6 +1,6 @@
 # Claude Code sessions (recipient)
 
-Read this reference when the recipient is a Claude Code session: to find, read, message or continue it, or to start a new one on explicit request. Routes are
+Read this reference when the recipient is a Claude Code session: to find, read, message or continue it, or to open an explicitly requested interactive session with no assigned work. Routes are
 keyed by the recipient; the sender can be any runtime that fits the route it uses. Installed Claude CLI and Desktop worker versions can differ; inspect the
 exact executable's current `--help` and tolerate missing JSON fields.
 
@@ -141,9 +141,9 @@ session.
 
 ## Start a new session
 
-Only on explicit request. Start a new interactive session or explicitly requested background session (`--bg`) using the current CLI contract. Never start a
-working session in bypass-permissions mode. Do not add `--worktree`, `--cloud`, or a chosen session ID unless the user and owning workflow require them. This
-rule concerns creating a working session; it does not prohibit the short-lived, human-approved relay sender above.
+Only an explicit request to **open an interactive Claude session with no assigned work** belongs here. Use the installed CLI's supported interactive entry point. Do not assign work, choose a background/headless mode, or turn the empty session into a reviewer through this exception. An assigned worker, background task (`--bg` or `-p`), or reviewer goes through [dispatch-workers](../../dispatch-workers/SKILL.md), including its authority, checkout, capacity, and review gates.
+
+Never open a working session in bypass-permissions mode or add `--worktree`, `--cloud`, or a chosen session ID without the owning workflow's authority. The short-lived, human-approved CLI relay above remains transport for one message to an existing owner; it is not worker creation and must not perform the recipient's assigned work.
 
 ## Lifecycle and cost
 

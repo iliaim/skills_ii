@@ -9,12 +9,22 @@ Choose the skill for the work and ownership needed now; the skills are not a req
 | Coordinate multiple streams, `/setup` & `/briefing` | [chief-of-staff](skills/chief-of-staff/SKILL.md) | Act as the headed executive coordinator across repositories and orchestrators; triage attention without implementing code inline. |
 | Coordinate a repository queue or task graph | [orchestrate-agents](skills/orchestrate-agents/SKILL.md) | Own dispatch ordering, concurrency bounds, maker-checker convergence, and integration across `repo-queue` and `thread-graph` modes. |
 | Launch one worker, cold reviewer, or fork | [dispatch-workers](skills/dispatch-workers/SKILL.md) | Launch, review, or resume one scoped worker or cold read-only reviewer across Tier-1 native tools and Tier-2 CLI/SSH hosts (or route explicit history forks). |
-| Inspect, contact or continue an existing task | [agent-communication](skills/agent-communication/SKILL.md) | Resolve the exact identity; observe, contact or continue through supported provider routes (and start a new Claude session only on explicit request). |
+| Inspect, contact or continue an existing task | [agent-communication](skills/agent-communication/SKILL.md) | Resolve the exact identity; observe, contact or continue through supported provider routes. An explicit request to open an unassigned interactive Claude session is also supported. |
 | Investigate a named session and question | [agent-session-investigation](skills/agent-session-investigation/SKILL.md) | Inspect session artifacts read-only and metadata-first; do not contact a live session or mutate state. |
 
 Use each linked entrypoint for its detailed rules. `chief-of-staff` delegates multi-task scopes to `orchestrate-agents` and bounded single slices to `dispatch-workers`, while `orchestrate-agents` composes `dispatch-workers` for authorized new children with `agent-communication` for existing tasks and `agent-session-investigation` for stalled-session forensics. For an internal subtask whose result belongs in the current response, use an available subagent instead of creating a user-visible task.
 
 The skills require the provider capabilities described in their references. Live tool descriptions control supported operations; the Python tests simulate contracts and do not establish real provider delivery.
+
+### Ordinary native work
+
+For a bounded subtask returning to the current active parent, use the ordinary native path in
+`dispatch-workers`: give the objective, scope and authority, relevant context, and expected result/evidence.
+Use native task identity and completion delivery; report meaningful blockers and the verified result.
+Fleet setup, durable ledgers, and structured checkpoint/digest reports are conditional on remote placement,
+asynchronous tasks, shared-resource coordination, or dependency/acceptance gates that need them.
+Existing explicit user or project requirements still apply. Keep the parent active while it owns observation;
+work across turns needs a named, verified observer rather than an assumed wake-up.
 
 For message reliability, distinguish transport delivery, receiver receipt, `accepted|held|refused`
 disposition, observed execution and verified completion. See the
@@ -37,15 +47,19 @@ On live-task surfaces that expose them, `send_message` does not start an idle su
    ```
 
    - **Committed repo contract** (`.agents/orchestration.json` + optional `.agents/orchestration-overlay.md`): stores `mode` (`"auto"`, `"repo-queue"`, or `"thread-graph"`), `runtime.commandPrefix`, `tracker` / `review` / `merge` `argv` command arrays (`shell=False` only), and repository escalation rules. Read only from a trusted base checkout.
-   - **Private user fleet** (`~/.config/skills-ii/fleet.json`, mode `0600`): stores personal local/SSH host topology, detected CLI binaries (`codex`, `claude`, `agy`), per-provider `workerCap`, and optional `observabilityRemoteSinkCommand`. Never commit `fleet.json`.
+   - **Private user fleet** (`~/.config/skills-ii/fleet.json`, mode `0600`): stores personal local/SSH host topology, resolved CLI executable paths (`codex`, `claude`, `agy`), per-provider `workerCap`, and optional `observabilityRemoteSinkCommand`. Existing user overrides are preserved. Never commit `fleet.json`.
 
-2. **Executive digest (`/briefing [--live]`)**:
+2. **Executive digest (`/briefing`)**:
    - `/briefing` renders a secret-scrubbed, XSS-safe `0600` self-contained static HTML snapshot (`briefing_board.py --snapshot ...`) with zero network listeners.
-   - `/briefing --live` starts an opt-in `127.0.0.1` `GET`-only SSE cockpit protected by a random capability token written to a `0600` bootstrap URL file (`--live-bootstrap-file`), never passing tokens on the CLI argv.
+   - **Experimental server API:** `/briefing --live` starts a `127.0.0.1` `GET`-only server protected by a one-time bootstrap URL file (`--live-bootstrap-file`, mode `0600`). The CLI reads `--state-json` once at startup; it does not watch the file. Subsequent updates require an embedding application's in-process `publish_state()` calls. This repository supplies no provider-to-briefing update bridge. Keep bootstrap tokens out of CLI arguments and logs.
+
+The Chief tool hook is a supplementary guard for recognized operations, not a filesystem sandbox.
+Use provider-native restrictions for a hard execution boundary. Hook installation does not install a
+scheduler or wake a coordinator; see [observer setup](skills/chief-of-staff/references/wake-hooks.md).
 
 ## Installation and migration
 
-Install all five sibling skill directories together to preserve their relative references. These are
+Install the sibling skill directories together to preserve their relative references. These are
 instructions and local helper scripts; installation does not start a background daemon, queue consumer,
 or unattended watcher on its own. Changes here do not automatically update external repositories that vendor copies of these skills.
 
@@ -69,8 +83,8 @@ python3 -m venv .venv
 python -m pip install -r requirements-dev.txt
 python -m pytest -q tests skills
 python skills/agent-communication/scripts/run_behavioral_evals.py --list
-for skill in skills/*/; do
-  skillevaluator validate "$skill" --tiers 1 --skip security -r cli
+for skill_entrypoint in skills/*/SKILL.md; do
+  skillevaluator validate "${skill_entrypoint%/SKILL.md}" --tiers 1 --skip security -r cli
 done
 ```
 

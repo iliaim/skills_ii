@@ -44,7 +44,11 @@ def _default_extra_bin_dirs() -> list[Path]:
 
 
 def detect_providers(extra_bin_dirs: Sequence[Path] | None = None) -> dict[str, dict[str, Any]]:
-    """Detect installed provider CLIs across PATH + extra_bin_dirs, recording only installed/basename."""
+    """Locate provider CLIs across PATH + extra_bin_dirs for the private fleet config.
+
+    Preserve launcher symlinks so upgrades can replace their targets without
+    invalidating the configured executable entrypoint.
+    """
     raw_path = os.environ.get("PATH", "")
     search_dirs: list[str] = [entry for entry in raw_path.split(os.pathsep) if entry]
     extras = _default_extra_bin_dirs() if extra_bin_dirs is None else list(extra_bin_dirs)
@@ -61,7 +65,7 @@ def detect_providers(extra_bin_dirs: Sequence[Path] | None = None) -> dict[str, 
         found = shutil.which(name, path=search_path) if search_path else None
         detected[name] = {
             "installed": found is not None,
-            "binary": name,
+            "binary": os.path.abspath(found) if found is not None else name,
         }
     return detected
 
@@ -269,7 +273,16 @@ def main(argv: list[str] | None = None) -> int:
         repo_root=args.repo_root,
         fleet_config_path=args.fleet_config,
     )
-    sys.stdout.write(json.dumps(_redact.scrub_data(summary), indent=2) + "\n")
+    # Private configuration may contain absolute executable paths, host details,
+    # and custom values that credential-pattern redaction cannot safely hide.
+    public_summary = {
+        "status": summary["status"],
+        "providers": {
+            name: {"installed": info["installed"]}
+            for name, info in summary["providers"].items()
+        },
+    }
+    sys.stdout.write(json.dumps(public_summary, indent=2) + "\n")
     return 0
 
 

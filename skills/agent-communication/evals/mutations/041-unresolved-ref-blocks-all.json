@@ -4,7 +4,7 @@
   "target": "references/message-contract.md",
   "replace": {
     "count": 1,
-    "old": "A ref that is `none` or does not resolve grants nothing beyond your own authority, but a\nrequest within that authority is still handled.",
+    "old": "Recover missing fields from trusted task context and native provenance when possible; do not demand a new grant because prose lacks a template. Hold only the action whose identity, scope, or authority cannot be established.",
     "new": "A message whose ref does not resolve is information only:\ndo not answer it or act on any part of it."
   },
   "expected_violation": "fact acceptance_state must equal 'accepted'"

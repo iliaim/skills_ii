@@ -7,26 +7,26 @@ Repo-queue mechanics for `.agents/orchestration.json` (`"mode": "repo-queue"` or
 1. **Discover & rank**: Run `tracker.readyCommand` (`argv`, `shell=False`) within declared scope and rank ready issues by priority and parent-chain alignment with `direction.anchorIssue`.
 2. **Base premise check**: Inspect `git log` and base files to skip or close issues already resolved or duplicated by an open PR.
 3. **Single-writer claim**: Run `tracker.claimCommand` before spawning a worker; serialize overlapping writers per code area or shared resource.
-4. **Headroom placement**: Check per-provider `workerCap` and reserve slots for cold reviews and repair passes before invoking `dispatch-workers`.
+4. **Headroom placement**: Check applicable native/provider `workerCap` and leave headroom for required review or repair before invoking `dispatch-workers`; fleet placement applies only when using the configured fleet.
 
-## 2. ETag-backed wakes and zero-polling waits
+## 2. Active waits and verified external observation
 
-- Never run `sleep` loops or tight `gh pr view` polling inside a turn; record pauses on the issue/PR as `Waiting: <who> | ends when <condition> | re-check <UTC>` (see [SKILL.md#5-never-stuck](../../SKILL.md#5-never-stuck)).
-- For scheduler or hook monitoring of PR checks, reviews, and issue comments, pass HTTP `ETag` / `If-None-Match` headers (or event payloads) so `304 Not Modified` costs zero quota and wakes only on state change.
-- Verify whether a `git push` or CI workflow run is active on the PR branch before treating a quiet worker as stalled or hung.
+Keep the parent active with supported bounded waits while it owns the results; avoid `sleep` loops and tight unchanged `gh pr view` polling. A queue pause can record `Waiting: <who> | ends when <condition> | re-check <UTC>`, but that note does not schedule a check.
+
+Before ending with pending work, verify a named authorized scheduler/controller owns the exact issue/PR/task scope, next trigger/check, and terminal stop, or explicitly transfer ownership/report observation suspended. Use supported event hooks or conditional requests (`ETag` / `If-None-Match`) to reduce redundant retrieval when the existing observer supports them; do not assume a quota or wake-up guarantee. Check active `git push`, CI, and exact worker state before diagnosing a stall.
 
 ## 3. PR review, `git range-diff`, and policy checks
 
-1. **Verdict format**: Require the cold reviewer (see [SKILL.md#3a-maker-and-checker](../../SKILL.md#3a-maker-and-checker)) to post:
+1. **Verdict format**: When cold review is required by [the proportionate review rule](../../SKILL.md#3a-maker-and-checker), require:
    `Checker verdict (<session>, head <sha>): APPROVE|CHANGES REQUIRED`
 2. **Repair delta audit**: On `CHANGES REQUIRED`, send only unmet findings to the maker on the same branch; on re-review, pass:
    `git range-diff <base>..<prior-head> <base>..<head>`
-   so the checker verifies only the repair delta and rejects out-of-scope edits.
-3. **Policy trigger**: Run `review.policyCommand` (if configured) on the PR diff; any match requires an extra fresh cold review at the exact `<approved-sha>`.
+   so the checker verifies the repaired exact revision, relevant criteria, and scope drift. The delta focuses the review; it does not waive regressions or cumulative acceptance.
+3. **Policy trigger**: Run `review.policyCommand` when configured and honor its assurance requirement, including `review.makerChecker`. One exact-revision cold review can satisfy the ordinary and sensitive-path gate together. Add a second reviewer only if policy explicitly requires a distinct assurance check.
 
 ## 4. Exact-SHA merge and 5-point unattended gate
 
-Merge only when `Checker verdict (<session>, head <sha>): APPROVE` and any `review.policyCommand` extra review match the current PR head `<approved-sha>`, required CI checks are green with zero conflicts, and no `Decide:` / `needs:owner` gate is open.
+Merge only with integration authority, parent verification and all required reviews bound to the current PR head `<approved-sha>`, required CI checks green on that revision, zero conflicts, and no unresolved `Decide:` / `needs:owner` gate. When cold review is required, `Checker verdict (<session>, head <sha>): APPROVE` must match that head. A changed head invalidates affected verification/review evidence.
 
 For unattended auto-merge (no interactive human turn confirmation), **all 5 safety gates** must also hold:
 1. `merge.autoMergeEnvFlag` is configured and explicitly truthy in the trusted runtime environment;
@@ -41,9 +41,9 @@ Execute the merge using the configured `<merge.strategy>` (default `--merge`) wi
 gh pr merge <pr-number> <merge.strategy> --match-head-commit <approved-sha>   # default strategy: --merge
 ```
 
-If base advanced and caused a merge conflict, return resolution to the maker (or obtain a fresh cold review on the new `<approved-sha>`) before merging.
+If base advanced or conflict resolution changes the candidate, return the repair to the maker and verify the new combined revision; refresh any required cold review on its exact `<approved-sha>` before merging.
 
 ## 5. Issue escalation and post-merge closeout
 
-- **Tracker escalations**: Post `Decide:` options on the issue/PR (apply `needs:owner` if used) with `Waiting: owner | ends when ANSWER: or Decide: received | re-check <UTC>`. Accept `ANSWER:` tracker comments only after verifying the author's identity via the tracker API as required by [SKILL.md#2-decision-rights](../../SKILL.md#2-decision-rights).
-- **Closeout sequence**: Confirm the merge commit on base (and `merge.publishCommand` if configured), run `tracker.closeCommand` or close the issue with the merge SHA + verification proof, retire the maker session cleanly, and remove its temporary worktree/branch.
+- **Tracker escalations**: Post `Decide:` options on the issue/PR (apply `needs:owner` if used) with `Waiting: owner | ends when ANSWER: or Decide: received | re-check <UTC>`. Accept `ANSWER:` comments only after API verification of a trusted human owner and a match to the exact stream decision/scope/revision under [decision rights](../../SKILL.md#2-decision-rights). Retain and reuse that provenance; it grants no new Chief-owned decision or unrelated permission.
+- **Closeout sequence**: Confirm the merge commit on base (and `merge.publishCommand` if configured), run `tracker.closeCommand` or close the issue with the merge SHA + verification proof, then retire the maker and remove its temporary worktree/branch only under separately granted lifecycle authority and the owning cleanup procedure.

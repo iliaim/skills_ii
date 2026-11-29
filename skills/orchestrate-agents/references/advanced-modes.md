@@ -7,9 +7,7 @@ steps to an ordinary bounded graph.
 
 The parent validates every child against its delegated criteria and remains the acceptance owner.
 Ordinary work needs no additional checker when the parent can directly verify sufficient objective
-evidence. Add a cold, read-only checker when user or project policy requires one or when independent
-review materially improves confidence—for example consequential security, permission, destructive,
-integration, deployment, rollback, shared-state, or evidence-ambiguity risk.
+evidence. Require one cold, read-only review of the exact candidate revision when user or project policy (including `review.makerChecker`) requires it or consequential security, permission, destructive, integration, deployment, shared-state, or evidence-ambiguity risk needs independent review. Add another reviewer only for a distinct assurance requirement; do not stack reviewers merely because a policy trigger and risk both apply.
 
 Use an authorized subagent when the review can return in the current response. A separate
 user-visible checker task still requires explicit task-creation authority. Give the checker the
@@ -20,8 +18,7 @@ acceptance.
 When checker acceptance is required, risky dependants and integration remain closed until its
 revision-bound evidence passes. The checker must identify the exact artifact path and artifact
 revision/digest it reviewed; evidence for another revision, a pre-image, or a matching title/path is
-rejected. A supported finding returns to the same maker as a bounded in-scope correction; changed
-reviewed evidence requires a fresh checker of the exact postimage. For a maker–checker disagreement,
+rejected. A supported finding returns to the same maker as a bounded in-scope correction; changed reviewed evidence requires a fresh review of the exact postimage. Reuse an independent reviewer when policy permits; a new revision does not by itself require another reviewer. For a maker–checker disagreement,
 obtain at most one focused evidence response and reassessment within the run's bounds. The parent
 resolves from the objective criteria, not votes; unresolved material conflict goes to a pre-authorized
 adjudicator or the user.
@@ -73,11 +70,9 @@ scheduler, authority grant, callback, or durable runtime.
 
 ## Optional durable modes
 
-Skill-only orchestration coordinates while the parent turn remains active. Match any durability
-promise to a real mechanism before dispatch:
+Skill-only orchestration coordinates while the parent turn remains active. Match any durability promise to a real mechanism before dispatch. Before ending the parent, name the authorized external observer, verify its registered scope and exact task identities, next trigger/check, and terminal stop. A schedule mentioned in prose is not a verified observer:
 
-- **Live-turn:** waits and reads operate only while the coordinator turn is active. If it ends,
-  report observation suspended or ownership transferred.
+- **Live-turn:** waits and reads operate only while the coordinator turn is active. Keep it active while it owns outstanding results. If it ends without a verified external observer, report observation suspended/incomplete or an explicit ownership transfer.
 - **Same-thread heartbeat:** requires explicit authorization of cadence, registered scope, bounded
   actions, and a terminal stop. It is periodic polling, not immediate delivery or restart-safe
   orchestration, and never operates on queued or indeterminate identities. Retain the automation

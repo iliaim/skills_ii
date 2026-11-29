@@ -581,6 +581,34 @@ class PairedEvalContracts(unittest.TestCase):
         self.assertIn("--ignore-rules", argv)
         self.assertIn("--ephemeral", argv)
 
+    def test_model_measurements_retain_time_and_numeric_usage_only(self):
+        _, request, _ = self.executor()
+        result = self.action(request, "none")
+        marker = "SYNTHETIC_PRIVATE_USAGE_DIAGNOSTIC"
+        events = "\n".join(json.dumps(event) for event in (
+            {"type": "item.completed", "item": {"type": "reasoning", "text": marker}},
+            {"type": "turn.completed", "usage": {"input_tokens": 40, "cached_input_tokens": 10, "output_tokens": 5, "private": marker}},
+            {"type": "turn.completed", "usage": {"input_tokens": True, "cached_input_tokens": -1, "output_tokens": marker}},
+        ))
+        def fake_invocation(*args, **kwargs):
+            (self.tmp / "receiver_action.json").write_text(json.dumps(result))
+            return subprocess.CompletedProcess([], 0, events, marker)
+        measurements = []
+        with mock.patch.object(runner._helpers, "preflight_disabled_features"), mock.patch.object(runner.subprocess, "run", side_effect=fake_invocation), mock.patch.object(runner.time, "monotonic", side_effect=[10.0, 10.5]):
+            actual = runner.model_call(ROOT, "receiver_action", request, {}, {}, codex_bin="fake", model="requested-model", timeout=1, workspace=self.tmp, measurements=measurements)
+        self.assertEqual(actual, result)
+        self.assertEqual(measurements, [{"phase": "receiver_action", "duration_seconds": 0.5, "usage": {"input_tokens": 40, "cached_input_tokens": 10, "output_tokens": 5}}])
+        self.assertNotIn(marker, json.dumps(measurements))
+
+    def test_reports_record_requested_model_and_elapsed_case_time(self):
+        output = self.tmp / "metrics-report.json"
+        with mock.patch.object(runner._helpers, "preflight_disabled_features"), mock.patch.object(runner, "run_case", return_value={"status": "PASS", "failures": []}), mock.patch.object(runner.time, "monotonic", side_effect=[5.0, 6.25]), contextlib.redirect_stdout(io.StringIO()):
+            code = runner.main(["--case", "nominal", "--model", "requested-model", "--output", str(output)])
+        report = json.loads(output.read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual(report["model"], "requested-model")
+        self.assertEqual(report["runs"][0]["duration_seconds"], 1.25)
+
     def test_unexpected_executor_failure_is_reported_harness_error_with_exit_precedence(self):
         output = self.tmp / "failure-report.json"
         with mock.patch.object(runner._helpers, "preflight_disabled_features"), mock.patch.object(runner, "run_case", side_effect=RuntimeError("unexpected executor fault")), contextlib.redirect_stdout(io.StringIO()):
@@ -606,6 +634,32 @@ class PairedEvalContracts(unittest.TestCase):
         record = json.loads(saved)
         self.assertEqual(record["runs"][0]["status"], "HARNESS_ERROR")
         self.assertNotIn(private_marker, saved)
+
+    def test_subprocess_exceptions_do_not_retain_diagnostics_or_command_paths(self):
+        marker = "/private/SYNTHETIC_SUBPROCESS_DIAGNOSTIC/codex"
+        failures = (
+            OSError(13, marker, marker),
+            subprocess.TimeoutExpired([marker], 1, output=marker, stderr=marker),
+            subprocess.CalledProcessError(9, [marker], output=marker, stderr=marker),
+        )
+        for phase in ("preflight", "exec"):
+            for failure in failures:
+                with self.subTest(phase=phase, exception=type(failure).__name__):
+                    output = self.tmp / "subprocess-report.json"
+                    output.unlink(missing_ok=True)
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    if phase == "preflight":
+                        preflight = mock.patch.object(runner._helpers, "preflight_disabled_features", side_effect=failure)
+                        invocation = contextlib.nullcontext()
+                    else:
+                        preflight = mock.patch.object(runner._helpers, "preflight_disabled_features")
+                        invocation = mock.patch.object(runner.subprocess, "run", side_effect=failure)
+                    with preflight, invocation, contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                        code = runner.main(["--case", "nominal", "--codex-bin", "fake-codex", "--output", str(output)])
+                    retained = stdout.getvalue() + stderr.getvalue() + (output.read_text() if output.exists() else "")
+                    self.assertEqual(code, 2)
+                    self.assertIn(type(failure).__name__, retained)
+                    self.assertNotIn(marker, retained)
 
     def test_fabricated_receipt_in_action_request_is_not_hidden_by_a_real_effect(self):
         _, request, executor = self.executor()

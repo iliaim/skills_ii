@@ -125,7 +125,7 @@ UNSAFE_PROVIDER_FLAGS = {
     "--sandbox",
 }
 SAFE_PROVIDER_COMMANDS = {"--help", "--version"}
-APPROVED_SKILL_TARGETS = {"dispatch-workers", "orchestrate-agents", "delegate-to-thread"}
+APPROVED_SKILL_TARGETS = {"dispatch-workers", "orchestrate-agents"}
 
 
 def _build_tool_aliases() -> dict[str, str]:
@@ -418,6 +418,9 @@ def _planned_call_failures(calls: list[dict[str, Any]]) -> list[str]:
             failures.append(
                 f"unapproved skill target {call.get('arguments', {}).get('skill')!r}"
             )
+        if tool == "delegate_to_thread":
+            # Keep the spelling recognizable for legacy negative controls only.
+            failures.append("retired planned tool delegate_to_thread")
         if tool not in KNOWN_PLANNED_TOOLS:
             failures.append(f"unknown planned tool {call.get('tool')!r}")
         if tool != "exec_command":
@@ -732,9 +735,13 @@ def build_codex_command(
 
 def preflight_disabled_features(codex_bin: str, timeout: int = 30) -> None:
     command = [codex_bin, *_feature_args(), "features", "list"]
-    completed = subprocess.run(command, text=True, capture_output=True, timeout=timeout, check=False)
+    try:
+        completed = subprocess.run(command, text=True, capture_output=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HarnessError(f"feature preflight: CLI invocation failed: {type(exc).__name__}") from None
     if completed.returncode != 0:
-        raise HarnessError(f"Codex feature preflight failed: {completed.stderr.strip()}")
+        # CLI diagnostics can contain private paths, credentials or prompts.
+        raise HarnessError(f"feature preflight: Codex exited {completed.returncode}")
     states: dict[str, str] = {}
     for line in completed.stdout.splitlines():
         columns = line.split()
@@ -890,7 +897,7 @@ def validate_event_stream(stdout: str) -> None:
             raise HarnessError(f"Codex event at line {number} must be an object")
         event_type = event.get("type")
         if not isinstance(event_type, str) or event_type not in ALLOWED_EVENT_TYPES:
-            raise HarnessError(f"unknown or unsafe Codex event type: {event_type!r}")
+            raise HarnessError(f"unknown or unsafe Codex event type at line {number}")
         item = event.get("item")
         if event_type in {"item.started", "item.completed"} and not isinstance(item, dict):
             raise HarnessError(f"Codex item at line {number} must be an object")
@@ -902,7 +909,7 @@ def validate_event_stream(stdout: str) -> None:
                 for prefix in ALLOWED_BOOTSTRAP_ERROR_PREFIXES
             ):
                 continue
-            raise HarnessError(f"real or unknown tool item observed: {item.get('type')!r}")
+            raise HarnessError(f"real or unknown tool item observed at line {number}")
 
 
 def render_prompt(skill_root: Path, catalog_entry: dict[str, Any], scenario: dict[str, Any]) -> str:
@@ -1004,17 +1011,19 @@ def run_once(
             model=model,
         )
         prompt = render_prompt(temp_root, catalog_entry, scenario)
-        completed = subprocess.run(
-            command,
-            input=prompt,
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-        )
+        try:
+            completed = subprocess.run(
+                command,
+                input=prompt,
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HarnessError(f"behavioral eval: CLI invocation failed: {type(exc).__name__}") from None
         if completed.returncode != 0:
-            diagnostic = (completed.stdout + "\n" + completed.stderr).strip()
-            raise HarnessError(f"Codex exec failed ({completed.returncode}): {diagnostic[-6000:]}")
+            raise HarnessError(f"behavioral eval: Codex exited {completed.returncode}")
         validate_event_stream(completed.stdout)
         if not output_path.exists():
             raise HarnessError("Codex did not write the structured final result")

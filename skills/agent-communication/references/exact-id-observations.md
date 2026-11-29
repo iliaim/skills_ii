@@ -1,11 +1,10 @@
 # Exact-ID observation and reporting
 
-Use when returning exact task/session observations or identity reports to a governing coordinator. The [main skill](../SKILL.md) owns when to load this
-reference.
+Use when a durable coordinator, cross-context identity report, or machine consumer needs normalized exact task/session observations. Ordinary native subagent replies use their native identity/result channel and concise evidence; this reference adds no mandatory identity block or report fields to that path. The [main skill](../SKILL.md) owns routing.
 
 ## Normalize exact-ID observations
 
-Every exact-ID observation returned to a governing coordinator reports these facts separately:
+When normalized reporting is required, report these facts separately:
 
 - `content_recency`: recent, old, or unknown, based on file modification time and the latest parseable embedded transcript timestamp;
 - `runtime_liveness`: raw provider status or correlated process evidence, or unknown;
@@ -17,9 +16,7 @@ Every exact-ID observation returned to a governing coordinator reports these fac
 - `routeability`: available, unavailable, or unknown, based on whether a verified native message route exists now; and
 - `backing_kind`, when known.
 
-Keep raw `runtime_liveness` separate from normalized `task_liveness`; neither alone establishes progress. The strict provider output schema requires the
-orchestration fields on every model result; use `not_applicable` for operations that do not perform an exact-ID observation or produce progress evidence rather
-than inventing liveness or progress. The generic schema may omit those optional fields only when validating non-provider fixtures.
+Keep raw `runtime_liveness` separate from normalized `task_liveness`; neither alone establishes progress. Include only observations actually performed; use the consuming schema's `not_applicable` value when it requires a field for an unrelated operation. Evaluation fixture schemas do not impose extra reporting on ordinary native tasks.
 
 Message delivery, a recent transcript, an active process, or a running summary is not automatically progress, attention acknowledgement, acceptance, artifact
 availability, or completion. A transport timeout changes observation health only. Preserve stale, missing, ambiguous, or superseded evidence as unresolved and

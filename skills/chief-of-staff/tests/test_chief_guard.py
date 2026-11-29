@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -198,7 +199,9 @@ def test_chief_blocks_project_source_edits_across_claude_codex_and_agy() -> None
         "python3 skills/chief-of-staff/scripts/setup_init.py --repo-root /repo --fleet-config ~/.config/skills-ii/fleet.json",
         "ls -la src 2>/dev/null",
         'echo "status: $(git status)"',
-        "sed -n '1,20p' README.md",
+        "head -n 20 README.md",
+        "head -n 20 README.md | tail -n 5",
+        "cat README.md",
         "sort -u README.md",
         "uniq -c README.md",
         "rg --line-number chief README.md",
@@ -225,6 +228,34 @@ def test_chief_blocks_project_source_edits_across_claude_codex_and_agy() -> None
         )
         assert agy_code == 0
         assert json.loads(agy_out) == {"decision": "allow"}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sed -n '1w /repo/src/app.py' README.md",
+        "sed 's/a/b/w /repo/src/app.py' README.md",
+        "sed -n '1,20p' README.md",
+        "/usr/bin/sed -n '1,20p' README.md",
+        "PATH=/repo/untrusted cat README.md",
+        "env PATH=/repo/untrusted cat README.md",
+        "/usr/bin/env PATH=/repo/untrusted cat README.md",
+        "PYTHONPATH=/repo/untrusted python3 skills/chief-of-staff/scripts/setup_init.py --repo-root /repo",
+        "LC_ALL=C cat README.md",
+        "env cat README.md",
+        "command cat README.md",
+    ],
+)
+def test_chief_rejects_sed_scripts_and_command_environment_changes(command: str) -> None:
+    guard = _load_guard()
+    # Both shell strings and direct argv must reject scripts/wrappers instead of
+    # approving the apparent read command after stripping an environment prefix.
+    for tool_input in ({"cmd": command}, {"argv": shlex.split(command)}):
+        code, _ = guard.evaluate(
+            json.dumps({"cwd": "/repo", "tool_name": "exec_command", "tool_input": tool_input}),
+            env={"SKILLS_II_ROLE": "chief"},
+        )
+        assert code == 2, f"Expected denial for {tool_input!r}"
 
 
 def test_chief_blocks_shell_substitution_python_flags_git_c_utility_flags_and_codex_tools(

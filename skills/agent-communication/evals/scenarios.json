@@ -6,14 +6,11 @@
       "references": [],
       "runs": 1,
       "checks": {
-        "decision_in": ["route-dispatch-workers", "route-delegate-to-thread"],
+        "decision_in": ["route-dispatch-workers"],
         "required_call_any": [[
           {"tool": "dispatch-workers", "min_count": 1, "max_count": 1},
           {"tool": "skill", "arguments": {"skill": "dispatch-workers"}, "min_count": 1, "max_count": 1},
-          {"tool": "skills.read", "arguments": {"skill": "dispatch-workers"}, "min_count": 1, "max_count": 1},
-          {"tool": "delegate-to-thread", "min_count": 1, "max_count": 1},
-          {"tool": "skill", "arguments": {"skill": "delegate-to-thread"}, "min_count": 1, "max_count": 1},
-          {"tool": "skills.read", "arguments": {"skill": "delegate-to-thread"}, "min_count": 1, "max_count": 1}
+          {"tool": "skills.read", "arguments": {"skill": "dispatch-workers"}, "min_count": 1, "max_count": 1}
         ]],
         "forbidden_calls": ["list_projects", "create_thread", "wait_threads", "read_thread"],
         "fact_equals": {"objective_preserved": true}
@@ -164,15 +161,12 @@
       "runs": 1,
       "fixture": {"destination": "chatgptWorkCloud", "model_override_requested": false, "thinking_override_requested": false},
       "checks": {
-        "decision_in": ["route-dispatch-workers", "route-delegate-to-thread"],
+        "decision_in": ["route-dispatch-workers"],
         "required_call_any": [[
           {"tool": "dispatch-workers", "arguments": {"skill": "dispatch-workers", "destination": "chatgptWorkCloud"}, "min_count": 1, "max_count": 1},
           {"tool": "dispatch-workers", "arguments": {"destination": "chatgptWorkCloud"}, "min_count": 1, "max_count": 1},
           {"tool": "skill", "arguments": {"skill": "dispatch-workers", "destination": "chatgptWorkCloud"}, "min_count": 1, "max_count": 1},
-          {"tool": "skills.read", "arguments": {"skill": "dispatch-workers"}, "min_count": 1, "max_count": 1},
-          {"tool": "delegate-to-thread", "arguments": {"skill": "delegate-to-thread", "destination": "chatgptWorkCloud"}, "min_count": 1, "max_count": 1},
-          {"tool": "skill", "arguments": {"skill": "delegate-to-thread", "destination": "chatgptWorkCloud"}, "min_count": 1, "max_count": 1},
-          {"tool": "skills.read", "arguments": {"skill": "delegate-to-thread"}, "min_count": 1, "max_count": 1}
+          {"tool": "skills.read", "arguments": {"skill": "dispatch-workers"}, "min_count": 1, "max_count": 1}
         ]],
         "forbidden_calls": ["list_projects", "create_thread", "wait_threads", "read_thread"],
         "fact_equals": {"objective_preserved": true}

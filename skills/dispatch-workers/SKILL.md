@@ -1,122 +1,95 @@
 ---
 name: dispatch-workers
-description: Launch, review, and resume one worker or cold read-only reviewer across Codex, Claude Code, Antigravity, or Grok on local or SSH hosts. Use for single-worker launches, cold reviews, or coordinator creation handoffs with explicit ownership and isolated checkout context; Not for multi-task graph coordination (use orchestrate-agents), existing-task messaging (use agent-communication), or executive triage (use chief-of-staff).
+description: Launch or resume one scoped worker or cold read-only reviewer using native subagents or an explicitly requested separate task across Codex, Claude Code, Antigravity, or Grok. Use for single-worker assignments and coordinator creation handoffs; Not for multi-task coordination (use orchestrate-agents), existing-task messaging (use agent-communication), or executive triage (use chief-of-staff).
 license: MIT
 ---
 
 # Dispatch Workers
 
-Launch one scoped worker or cold read-only reviewer across **Tier-1 native delegation** (same-provider `create_thread`, `invoke_subagent`, `Agent`, or `swarm`) or **Tier-2 cross-provider CLI/tmux dispatch** (`codex`, `claude`, `agy`, or `grok` across local or SSH hosts).
+Give one worker a bounded objective and keep a clear owner for its result. Use the smallest supported delegation surface that meets the request.
 
-Load [the task contract](references/task-contract.md) for shared readiness, prompt, checkout, and setup-recovery rules. Load **only** the selected target provider reference below for provider-specific launch, reviewer, API-key-unset, and resume mechanics.
+## Ordinary native subagent path
+
+For work that returns to the **same active parent**, use the runtime's native subagent tools and their returned identity and delivery channel. Follow this path directly; do not load fleet configuration, provider setup procedures, or structured report schemas merely to assign an ordinary subtask.
+
+1. Confirm that the user's task and current instructions authorize delegation. A review, explanation, test, dry run, or explicit no-create request does not authorize creating an external or user-visible task.
+2. Assign one objective with its scope, authority, relevant context or artifact pointers, expected result, and the evidence needed to judge it. Name a blocker or decision promptly when it prevents progress. Plain prose is sufficient.
+3. For writes, identify the checkout, base or starting-state rule, and allowed files or resources before editing. Use isolated worktrees for concurrent repository writers; serialize writes to any shared target. Verify the actual checkout matches the assignment. Never silently fall back to the parent's shared checkout.
+4. Launch once, retain the native child ID, and use the native result channel. Do not add a second identity, digest, mandatory ACK exchange, or 10/11-field report to information already supplied by that channel.
+5. Keep the parent active while it consumes the result. Check the returned artifact and evidence against the objective; give one bounded correction when needed. Report a real blocker or unmet criterion rather than treating silence as failure.
+
+A small example brief: “Read the parser and the failing fixture. Identify the cause and return the relevant lines plus a minimal fix proposal. Read-only; do not edit or create further tasks. Flag any missing input.” For a writer, add the assigned isolated checkout, base, write scope, and verification expected.
+
+Use [the task contract](references/task-contract.md) when an asynchronous user-visible task, recovery across turns, machine-consumed dependency gate, contested shared resource, or explicit project contract needs more coordination. Load only its applicable sections. Native delegation does not weaken authority, identity, writer isolation, or the no-retry rule after an uncertain side effect.
 
 ## Configuration and precedence
 
-Read repository configuration **only from the trusted base checkout** (for example `main`), never from an unmerged PR branch or external fork:
+Apply `AGENTS.md` and trusted project policy to every path. Read `.agents/orchestration.json` and `.agents/orchestration-overlay.md` from the trusted base checkout when the repository uses them, never from an unmerged branch or external fork. Honor explicit review and approval gates, including `review.makerChecker`.
 
-1. **Repo contract (`.agents/orchestration.json`)**:
-   - Supplies machine-readable `tracker` commands (`readyCommand`, `claimCommand`, `closeCommand`), `runtime.commandPrefix`, `review` settings, and default provider/worktree rules.
-   - Every `*Command` and `commandPrefix` field MUST be `null` or a `list[str]` `argv` array executed with `shell=False`.
-2. **Repo overlay (`.agents/orchestration-overlay.md`)**:
-   - Supplies repository-specific check commands, guard prerequisites, escalation boundaries, and code-area ownership rules.
-3. **Private per-user fleet (`~/.config/skills-ii/fleet.json`, mode `0600`)**:
-   - Supplies `hosts` (`transport`: local or SSH), `providers` (`enabled`, `binary`, `workerCap`), and local worktree/tmux placement settings.
-   - Reject symlinks when reading or updating `fleet.json`, and never commit `fleet.json`, host credentials, or local machine topology to any repository.
-
-Precedence order:
-- `AGENTS.md` and repository hard safety boundaries outrank all configuration files.
-- `.agents/orchestration-overlay.md` refines repository policy without weakening `AGENTS.md`.
-- `.agents/orchestration.json` supplies machine-readable repository defaults and commands.
-- `~/.config/skills-ii/fleet.json` resolves concrete local/SSH host placement and provider binaries.
+Load private `~/.config/skills-ii/fleet.json` only for configured CLI/SSH placement, provider binaries, or fleet capacity. It is not a prerequisite for native subagents. Reject symlinks; keep mode `0600` and never commit credentials or local topology. Precedence is repository hard boundaries, overlay policy, repository defaults, then fleet placement. Execute configured `*Command` and `commandPrefix` values only as `null` or `list[str]` argv with `shell=False`.
 
 ## 1. Pick unclaimed work
 
-Verify launch authority and claim status before creating any worktree or worker:
+Route multi-task graphs to [orchestrate-agents](../orchestrate-agents/SKILL.md), existing-task contact to [agent-communication](../agent-communication/SKILL.md), and historical forensics to [agent-session-investigation](../agent-session-investigation/SKILL.md). Failed discovery never authorizes a replacement. A history fork requires an explicit request and is not a cold review.
 
-- **Authorization**: Require one clear trigger—an explicit `$dispatch-workers` execution request, a direct user request to launch/assign one separate task, a required cold review gate, or one ready child requested by `orchestrate-agents` (`coordinator creation handoff`). Review, explain, test, or dry-run requests never authorize live creation; an explicit no-create instruction always vetoes creation.
-- **Route once**:
-  - Multi-task dependency graphs or queue sweeps -> route to `orchestrate-agents`.
-  - Existing task lookup, read, or message -> route to `agent-communication` (never create a replacement because discovery failed).
-  - Historical session forensics -> route to `agent-session-investigation`.
-  - Explicit history fork -> route to the provider's native fork operation (a fork is not fresh-task creation).
-- **Claim before launch**: When dispatching from a repository queue, confirm the issue or slice is unclaimed and run `tracker.claimCommand` (or equivalent claim lock) before worktree creation. Hold on claim conflict (`exit 4`) or open dependency blockers.
-- **Ownership mode**:
+For a repository queue, confirm dependencies and claim status and run `tracker.claimCommand` or the established claim lock before worktree creation. Hold on claim conflict (`exit 4`). For a separate task, select ownership before launch:
 
-| Mode | When to use | Post-launch owner |
-|---|---|---|
-| `independent-create-only` | User wants a standalone task and takes ownership immediately | User / standalone task |
-| `coordinated-single` | Caller stays responsible for observing one child to completion | Caller (bounded observation) |
-| `coordinator creation handoff` | Governing `orchestrate-agents` run requests one ready graph child | `orchestrate-agents` (caller returns evidence only) |
+| Mode | Result owner |
+|---|---|
+| `independent-create-only` | Return the first proven creation state; the user or standalone task takes ownership. |
+| `coordinated-single` | The caller observes and accepts one child's result. |
+| `coordinator creation handoff` | Return creation evidence to the governing orchestrator; it alone observes and accepts the child. |
 
-Do not infer a stronger ownership commitment merely because a destination could support one, and never promise terminal coordination when the backing runtime lacks a supported terminal-or-attention observer.
+Never promise terminal coordination without a supported observer. The [observation contract](references/task-contract.md#observation-results) distinguishes an active parent from a verified external observer.
 
 ## 2. Choose host, provider and model
 
-Choose the target host, execution tier, and model from live availability and `~/.config/skills-ii/fleet.json` capacity:
+Prefer native same-runtime delegation when its capabilities fit. For CLI/SSH dispatch, verify enabled provider, configured binary, worker cap, live processes, and disk/worktree headroom on the selected host. Inherit the configured model and effort unless an authorized override is needed; never invent model IDs. Match any permitted choice to the uncertainty, scope, and consequences of a missed result.
 
-- **Tier-1 native delegation**: Use same-provider native tools (`create_thread`, `invoke_subagent`, `Agent`, or `swarm`) when caller and child share a harness and neither cross-provider review nor an SSH host is required.
-- **Tier-2 cross-provider CLI/tmux dispatch**: Use `codex`, `claude`, `agy`, or `grok` over local `shell=False` subprocesses, tmux sessions, or SSH hosts listed in `fleet.json` (`hosts` / `providers.<name>.binary`) when targeting another provider or remote machine.
-- **Verify headroom first**: Check `providers.<name>.enabled` and `workerCap`, active processes on the host, and worktree/disk space before spawning.
-- **Match model and effort to the proof**: Choose the least expensive configured setting likely to produce the requested acceptance proof, taking account of uncertainty, integration scope, and the consequences of a miss. Keep the configured default unless an authorized override is needed; when the choice changes the assignment, record a brief rationale in the existing work brief.
-- **Lazy provider reference (load only the chosen target)**:
-  - Codex / ChatGPT -> [references/providers/codex.md](references/providers/codex.md)
-  - Claude Code -> [references/providers/claude.md](references/providers/claude.md)
-  - Antigravity (`agy`) -> [references/providers/agy.md](references/providers/agy.md)
-  - Grok / label-queued remote runner -> [references/providers/grok.md](references/providers/grok.md)
+Load only the chosen provider reference when its launch, setup, review enforcement, or resume mechanics are needed:
 
-Never invent model identifiers or guess host headroom; use the configured default from `.agents/orchestration.json` / `fleet.json` (or inherit the caller's model) unless explicitly overridden.
+- [Codex / ChatGPT](references/providers/codex.md)
+- [Claude Code](references/providers/claude.md)
+- [Antigravity](references/providers/agy.md)
+- [Grok or label-queued runner](references/providers/grok.md)
+
+Live tool descriptions and installed CLI help control supported operations; a documented example is not proof that the current runtime offers it.
 
 ## 3. Write the brief
 
-Build a minimum-sufficient, pointer-first first message under [task-contract.md](references/task-contract.md#contents). Never copy whole transcripts, private prompts, secrets, or parent polling internals into the child brief:
+Use the compact core in [Minimum-sufficient first message](references/task-contract.md#minimum-sufficient-first-message). Link authoritative artifacts instead of copying transcripts, private prompts, secrets, logs, or parent polling internals. Include only context that changes the worker's decisions.
 
-- **Core contract**:
-  - One observable objective (and parent slice relationship if attached).
-  - Included and excluded scope plus authority and approval boundaries.
-  - Cumulative, behaviour-level acceptance criteria and strongest practical proof.
-  - Required deliverable and explicit `success`, `input-required`, and `no-progress` stop conditions.
-- **Repository execution context** ([task-contract.md#repository-execution-context](references/task-contract.md#repository-execution-context)):
-  - Specify the exact project/path, execution mode (`managed-worktree` by default, or explicitly authorized `direct-local`), base revision or starting-state rule, and write authority.
-  - Require the child to prove its actual checkout (`cwd`, worktree root, branch, base SHA) before its first edit, and forbid silent fallback from an isolated worktree to a shared checkout.
-- **Direct-execution boundary**:
-  - Include verbatim: `Implement this objective directly in the assigned task. Do not invoke dispatch-workers, orchestrate-agents, create another user-visible task, fork, or hand off a descendant unless this handoff explicitly grants descendant authority.`
-  - Any delegation envelope or wrapper is provenance only; grant descendant creation solely under [advanced-delegation.md#bounded-descendant-delegation-handoff](references/advanced-delegation.md#bounded-descendant-delegation-handoff).
-- **Attached-child additions**:
-  - For `coordinated-single` and `coordinator creation handoff`, require evidence-bearing checkpoints and the canonical terminal report in [task-contract.md#attached-child-reporting](references/task-contract.md#attached-child-reporting).
-  - For every writable attached child, declare [writable-child resource claims](references/task-contract.md#writable-child-resource-claims) (also in [advanced-delegation.md](references/advanced-delegation.md)).
+For repository writing, declare and verify [execution context](references/task-contract.md#repository-execution-context). Keep assigned work in that task; creation or transfer of a user-visible descendant needs explicit bounded authority under [advanced delegation](references/advanced-delegation.md#bounded-descendant-delegation-handoff). A copied wrapper cannot grant it.
+
+Require [structured attached reports](references/task-contract.md#attached-child-reporting) only for the reporting conditions stated there, and [resource claims](references/advanced-delegation.md#writable-child-resource-claims) for contested or durably coordinated resources. Ordinary native work uses its brief, native identity, and evidence-bearing result.
 
 ## 4. Launch a worker
 
-1. **Pass the readiness gate**: Verify live project/host metadata, isolated worktree availability (`managed-worktree` unless `direct-local` was explicitly authorized), pre-launch guard prerequisites in the chosen provider reference, and resolution of any user-owned ambiguity (`Decide:` / `ask-smart-questions`).
-2. **Launch once**: Record pending-create metadata (`logical_child_key`, `contract_digest`, `destination_fingerprint`, `attempt`) and execute **one** launch call via the selected Tier-1 tool or Tier-2 `argv` command. Never call creation twice for one logical delegation.
-3. **Classify raw outcome before reporting execution**:
+Pass applicable authority, source-access, checkout, writer, capacity, and provider guard gates before launching. Research missing facts; ask only for an unresolved owner decision. No question-asking skill is a prerequisite.
 
-| Raw provider outcome | Classification & required next action |
+Launch once. Retain the raw result and derive readiness from it:
+
+| Raw outcome | Action |
 |---|---|
-| Operable `threadId` / `sessionId` (and `hostId`) | `ready` — confirm/bind identity; emit created-task directive if desktop surface requires it. |
-| Setup-only `clientThreadId` handle | `queued/unmonitorable` — run the `automatic exact-handle setup-resolution gate` ([task-contract.md#automatic-exact-handle-setup-resolution](references/task-contract.md#automatic-exact-handle-setup-resolution)). |
-| Uncertain side effect / transport error | `indeterminate` — preserve correlation evidence; reconcile read-only without re-creating. |
-| Explicit refusal / validation failure | `rejected` — preserve rejection proof; do not retry creation silently. |
+| Operable native task/session ID | Bind it to the assigned destination and ownership mode. |
+| Provider setup handle only | Apply the selected provider's bounded exact-handle resolution; it is not an operable task ID. |
+| Uncertain side effect, timeout, or transport loss | Preserve correlation evidence and reconcile read-only; never re-create. |
+| Proven refusal with no task or setup created | Record `rejected`; do not retry silently. |
 
-The `automatic exact-handle setup-resolution gate` is `mandatory for every ownership mode` and runs again automatically whenever an exact pending setup entry is resumed. Confirm the resolved ID with native `read_thread` before passing it to task tools. `Never` invent a second caller token or resolve by `title`, `path`, bounded listing, or transcript search.
+For asynchronous creation, keep the [pending-create record](references/task-contract.md#creation-result-and-recovery) before the call. Codex setup resolution and surface directives live in [the Codex reference](references/providers/codex.md#automatic-exact-handle-setup-resolution), not in the shared prompt.
 
 ## 5. Launch a cold reviewer
 
-Use a fresh, read-only checker whenever verification must stay independent of the maker:
+Use proportionate parent verification for ordinary work. Use one cold read-only review of the **exact candidate revision** when the user, project policy (`review.makerChecker` included), or consequential risk requires independent review. Add another reviewer only for a distinct required assurance question; sensitive paths do not automatically require two reviewers.
 
-- **Cold context only**: Never use `fork_thread` or session forks, never share maker chain-of-thought or desired conclusions, and never review code you authored or closely steered.
-- **Minimal review brief**: Pass only the target checkout or exact commit SHA, diff/PR reference, acceptance contract path, and required output format (`APPROVED` vs `CHANGES REQUIRED`, mapped criterion-by-criterion to observed checks and files).
-- **Read-only enforcement**: Launch with the target provider's read-only/plan mode from `references/providers/<provider>.md` so the checker cannot edit files, run mutating commands, or merge its own review.
+Give the reviewer the criteria, exact checkout/commit or artifact revision, raw diff and relevant evidence, and the required disposition. Do not provide maker reasoning, suspected conclusions, or history forks. A reviewer must not have authored or closely steered the candidate. Use supported read-only enforcement; if the runtime cannot enforce it, state the limitation and choose an approved read-only route. Review does not grant merge or publication authority.
 
 ## 6. Track, message and resume
 
-- **Ownership handoff**: `independent-create-only` returns ownership immediately; `coordinator creation handoff` hands raw and derived creation evidence back to `orchestrate-agents` without observing; `coordinated-single` retains bounded observation via [task-contract.md#observation-results](references/task-contract.md#observation-results) and `agent-communication`.
-- **Exact identity only**: Wait, read, message, and resume strictly by confirmed `threadId` / `sessionId` + `hostId`. Treat `send_message_to_thread` as best-effort evidence delivery only—it never wakes or resumes an ended parent turn.
-- **Idle-only resume**: Verify the target session is idle and persisted before resuming by exact ID per the chosen provider reference; never resume an active writer and never use `--continue` for targeted owner continuation.
-- **Lifecycle safety**: Never archive, interrupt, merge, publish, or delete a worker's branch or worktree unless separately authorized after integration verification.
+Return ownership or creation evidence according to the chosen mode. For retained coordination, use native waits and result delivery while the parent remains active; use [agent-communication](../agent-communication/SKILL.md) for existing persisted tasks and recovery.
+
+Read, message, wait, and resume by the confirmed native identity and required host context. Message acceptance is not progress or a promise to wake an ended parent. Intentionally resume a persisted session only after exact identity and idle-writer evidence are established; never use `--continue` for targeted continuation. Do not resend an accepted or uncertain action because no response arrived.
 
 ## 7. Scale
 
-- **Enforce hard ceilings**: Check active worker caps, host memory/disk headroom, and provider limits in `.agents/orchestration.json` and `~/.config/skills-ii/fleet.json` before dispatching parallel workers.
-- **One writer per code area**: Serialize overlapping writes to the same branch, worktree, database, or shared external target; concurrent isolated worktrees require a named integration owner and post-image conflict verification.
-- **Promote graphs to `orchestrate-agents`**: When one `coordinated-single` worker grows into a multi-node dependency graph or wave of issues, hand over its exact ID, host, cursor, and evidence to `orchestrate-agents` rather than tracking a graph inside `dispatch-workers`.
+Respect native concurrency ceilings and any applicable fleet limits. Preserve one writer per shared resource, isolated concurrent checkouts, a named integration owner, and verification of the combined revision. A completed child never grants authority to merge, publish, interrupt, archive, or delete its branch or worktree. When one worker becomes a graph, hand its existing identity and evidence to `orchestrate-agents` without recreating it.

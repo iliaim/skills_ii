@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Portable XSS-safe /briefing HTML snapshot writer and localhost-only SSE cockpit server."""
+"""Portable /briefing HTML snapshots and an experimental localhost-only SSE server.
+
+The CLI loads state once at startup. Live updates require an in-process call to
+LiveBriefingServer.publish_state(); no file watching or provider bridge is included.
+"""
 from __future__ import annotations
 
 import argparse
@@ -306,7 +310,7 @@ class _BriefingRequestHandler(http.server.BaseHTTPRequestHandler):
 
 
 class LiveBriefingServer(http.server.ThreadingHTTPServer):
-    """Hardened localhost-only ThreadingHTTPServer serving /briefing HTML and SSE."""
+    """Experimental localhost HTML/SSE server updated only through publish_state()."""
 
     daemon_threads = True
     allow_reuse_address = True
@@ -551,13 +555,17 @@ def _load_state_json(path: Path) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Write a portable 0600 /briefing HTML snapshot and/or serve a live localhost SSE cockpit."
+        description="Write a portable 0600 /briefing HTML snapshot, with an opt-in experimental localhost SSE server.",
+        epilog=(
+            "Live mode loads --state-json once at startup. Updates require in-process "
+            "LiveBriefingServer.publish_state(); no file watching or provider bridge is included."
+        ),
     )
     parser.add_argument(
         "--state-json",
         type=Path,
         default=None,
-        help="Path to JSON state object file (symlinks refused).",
+        help="Path to JSON state object loaded once at startup (symlinks refused).",
     )
     parser.add_argument(
         "--snapshot",
@@ -569,7 +577,7 @@ def main(argv: list[str] | None = None) -> int:
         "--live-bootstrap-file",
         type=Path,
         default=None,
-        help="Start live localhost SSE cockpit and write one-time 0600 auth URL here.",
+        help="Start experimental localhost SSE server and write one-time 0600 auth URL here.",
     )
     parser.add_argument(
         "--max-sse-clients",

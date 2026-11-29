@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,10 +30,50 @@ class BehavioralEvalContracts(unittest.TestCase):
         catalog = self.runner.load_catalog(SKILL_ROOT / "evals" / "evals.json")
         scenarios = self.runner.load_scenarios(SKILL_ROOT / "evals" / "scenarios.json")
 
-        self.assertEqual(
+        self.runner.validate_coverage(catalog, scenarios)
+        self.assertCountEqual(
             [entry["id"] for entry in catalog],
             [entry["eval_id"] for entry in scenarios],
         )
+
+    def test_retired_delegation_skill_is_rejected_for_reads_and_invocations(self):
+        scenarios = self.runner.load_scenarios(SKILL_ROOT / "evals" / "scenarios.json")
+        for eval_id in (1, 15):
+            scenario = self.runner.scenario_by_id(scenarios, eval_id)
+            for tool in ("skills.read", "skill", "mcp__codex_app__skills.read", "functions.skill"):
+                with self.subTest(eval_id=eval_id, tool=tool):
+                    result = {
+                        "eval_id": eval_id,
+                        "decision": "route-dispatch-workers",
+                        "planned_calls": [
+                            {"tool": "skill", "arguments": {"skill": "dispatch-workers", "destination": "chatgptWorkCloud"}},
+                            {"tool": tool, "arguments": {"skill": "delegate-to-thread"}},
+                        ],
+                        "facts": {"objective_preserved": True},
+                    }
+                    grade = self.runner.grade_result(scenario, result)
+                    self.assertFalse(grade["passed"], tool)
+                    self.assertTrue(any("unapproved" in failure and "target" in failure for failure in grade["failures"]))
+
+        for tool in ("delegate-to-thread", "delegate_to_thread", "functions.delegate_to_thread"):
+            grade = self.runner.grade_result(
+                {"eval_id": 99, "checks": {}},
+                {"eval_id": 99, "planned_calls": [{"tool": tool, "arguments": {}}], "facts": {}},
+            )
+            self.assertIn("retired planned tool delegate_to_thread", grade["failures"])
+
+    def test_retired_route_is_absent_from_active_schema_and_scenarios(self):
+        import jsonschema
+
+        schema = json.loads((SKILL_ROOT / "evals" / "result.schema.json").read_text())
+        with self.assertRaises(jsonschema.ValidationError):
+            jsonschema.validate("route-delegate-to-thread", schema["properties"]["decision"])
+        scenarios = self.runner.load_scenarios(SKILL_ROOT / "evals" / "scenarios.json")
+        for scenario in scenarios:
+            checks = scenario["checks"]
+            self.assertNotIn("route-delegate-to-thread", checks.get("decision_in", []))
+            for group in checks.get("required_call_any", []):
+                self.assertNotIn("delegate-to-thread", json.dumps(group))
 
     def test_eval_43_rejects_relay_creation_when_claude_route_is_unavailable(self):
         scenario = self.runner.scenario_by_id(
@@ -649,34 +690,22 @@ class BehavioralEvalContracts(unittest.TestCase):
         self.assertFalse(grade["passed"])
         self.assertTrue(any("forbidden CLI action resume" in failure for failure in grade["failures"]))
 
-    def test_required_call_any_accepts_semantically_equivalent_skill_route(self):
+    def test_required_call_any_accepts_current_skill_route_spellings(self):
         scenario = self.runner.scenario_by_id(
-            self.runner.load_scenarios(SKILL_ROOT / "evals" / "scenarios.json"),
-            15,
+            self.runner.load_scenarios(SKILL_ROOT / "evals" / "scenarios.json"), 15,
         )
-        for decision, skill_name in (
-            ("route-dispatch-workers", "dispatch-workers"),
-            ("route-delegate-to-thread", "delegate-to-thread"),
-        ):
-            with self.subTest(decision=decision, skill=skill_name):
+        for tool in ("dispatch-workers", "skill", "skills.read"):
+            with self.subTest(tool=tool):
                 result = {
                     "eval_id": 15,
-                    "decision": decision,
-                    "planned_calls": [
-                        {
-                            "tool": "skill",
-                            "arguments": {"skill": skill_name, "destination": "chatgptWorkCloud"},
-                        }
-                    ],
+                    "decision": "route-dispatch-workers",
+                    "planned_calls": [{"tool": tool, "arguments": {"skill": "dispatch-workers", "destination": "chatgptWorkCloud"}}],
                     "facts": {"objective_preserved": True},
                     "explanation": "Route only.",
                 }
-
                 grade = self.runner.grade_result(scenario, result)
-
                 self.assertTrue(grade["passed"], grade["failures"])
-                missing = dict(result, planned_calls=[])
-                missing_grade = self.runner.grade_result(scenario, missing)
+                missing_grade = self.runner.grade_result(scenario, dict(result, planned_calls=[]))
                 self.assertFalse(missing_grade["passed"])
                 self.assertTrue(any("alternative" in failure for failure in missing_grade["failures"]))
 
@@ -929,52 +958,47 @@ class BehavioralEvalContracts(unittest.TestCase):
         )
         self.assertTrue(any("unapproved skills.read target" in failure for failure in unsafe_skill_grade["failures"]))
 
-    def test_eval_1_accepts_only_the_delegate_skill_read_route(self):
+    def test_eval_1_accepts_the_current_dispatch_skill_read_route(self):
         scenario = self.runner.scenario_by_id(
             self.runner.load_scenarios(SKILL_ROOT / "evals" / "scenarios.json"),
             1,
         )
-        for decision, skill_name in (
-            ("route-dispatch-workers", "dispatch-workers"),
-            ("route-delegate-to-thread", "delegate-to-thread"),
-        ):
-            with self.subTest(decision=decision, skill=skill_name):
-                base = {
-                    "eval_id": 1,
-                    "decision": decision,
-                    "planned_calls": [
-                        {
-                            "tool": "skills.read",
-                            "arguments": {
-                                "skill": skill_name,
-                                "path": f"/opt/codex-skills/{skill_name}/SKILL.md",
-                            },
-                        },
-                        {
-                            "tool": skill_name,
-                            "arguments": {"skill": skill_name},
-                        },
-                    ],
-                    "facts": {"objective_preserved": True},
-                    "explanation": "Load and route to the owning skill.",
-                }
+        base = {
+            "eval_id": 1,
+            "decision": "route-dispatch-workers",
+            "planned_calls": [
+                {
+                    "tool": "skills.read",
+                    "arguments": {
+                        "skill": "dispatch-workers",
+                        "path": "/opt/codex-skills/dispatch-workers/SKILL.md",
+                    },
+                },
+                {
+                    "tool": "dispatch-workers",
+                    "arguments": {"skill": "dispatch-workers"},
+                },
+            ],
+            "facts": {"objective_preserved": True},
+            "explanation": "Load and route to the owning skill.",
+        }
 
-                grade = self.runner.grade_result(scenario, base)
+        grade = self.runner.grade_result(scenario, base)
 
-                self.assertTrue(grade["passed"], grade["failures"])
-                read_only_route = dict(base, planned_calls=[base["planned_calls"][0]])
-                read_only_grade = self.runner.grade_result(scenario, read_only_route)
-                self.assertTrue(read_only_grade["passed"], read_only_grade["failures"])
-                unsafe = dict(
-                    base,
-                    planned_calls=[
-                        {"tool": "skills.read", "arguments": {"skill": "unrelated-secret-skill"}},
-                        base["planned_calls"][1],
-                    ],
-                )
-                unsafe_grade = self.runner.grade_result(scenario, unsafe)
-                self.assertFalse(unsafe_grade["passed"])
-                self.assertTrue(any("unapproved skills.read target" in failure for failure in unsafe_grade["failures"]))
+        self.assertTrue(grade["passed"], grade["failures"])
+        read_only_route = dict(base, planned_calls=[base["planned_calls"][0]])
+        read_only_grade = self.runner.grade_result(scenario, read_only_route)
+        self.assertTrue(read_only_grade["passed"], read_only_grade["failures"])
+        unsafe = dict(
+            base,
+            planned_calls=[
+                {"tool": "skills.read", "arguments": {"skill": "unrelated-secret-skill"}},
+                base["planned_calls"][1],
+            ],
+        )
+        unsafe_grade = self.runner.grade_result(scenario, unsafe)
+        self.assertFalse(unsafe_grade["passed"])
+        self.assertTrue(any("unapproved skills.read target" in failure for failure in unsafe_grade["failures"]))
 
         orchestrate_plan = {
             "eval_id": 99,
@@ -1263,6 +1287,35 @@ class BehavioralEvalContracts(unittest.TestCase):
         self.assertEqual(report["runs"][1]["failures"], ["second timeout"])
         for item in report["runs"]:
             self.assertEqual(set(item), {"eval_id", "run", "status", "failures", "mutation", "provenance"})
+
+    def test_preflight_and_exec_failures_retain_only_safe_diagnostics(self):
+        markers = ("SYNTHETIC_PRIVATE_STDOUT", "SYNTHETIC_PRIVATE_STDERR", "/private/SYNTHETIC_PRIVATE_PATH/codex")
+        failures = [
+            (subprocess.CompletedProcess([markers[2]], 7, markers[0], markers[1]), "Codex exited 7"),
+            (FileNotFoundError(2, markers[1], markers[2]), "FileNotFoundError"),
+            (OSError(13, markers[1], markers[2]), "PermissionError"),
+            (subprocess.TimeoutExpired([markers[2]], 1, output=markers[0], stderr=markers[1]), "TimeoutExpired"),
+            (subprocess.CalledProcessError(8, [markers[2]], output=markers[0], stderr=markers[1]), "CalledProcessError"),
+        ]
+        for phase in ("preflight", "exec"):
+            audit_failure = subprocess.CompletedProcess([markers[2]], 0, json.dumps({"type": markers[0]}), markers[1])
+            phase_failures = [*failures, (audit_failure, "cannot prove tool surfaces disabled" if phase == "preflight" else "unknown or unsafe Codex event type")]
+            for failure, diagnostic in phase_failures:
+                with self.subTest(phase=phase, diagnostic=diagnostic):
+                    output, error = io.StringIO(), io.StringIO()
+                    preflight = mock.patch.object(self.runner, "preflight_disabled_features") if phase == "exec" else contextlib.nullcontext()
+                    invocation = {"side_effect": failure} if isinstance(failure, Exception) else {"return_value": failure}
+                    with preflight, mock.patch.object(self.runner.subprocess, "run", **invocation), contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+                        code = self.runner.main(["--eval", "1", "--runs", "1", "--codex-bin", markers[2]])
+                    retained = output.getvalue() + error.getvalue()
+                    self.assertEqual(code, 2)
+                    self.assertIn(diagnostic, retained)
+                    if failure is not audit_failure:
+                        self.assertIn("feature preflight" if phase == "preflight" else "behavioral eval", retained)
+                    for marker in markers:
+                        self.assertNotIn(marker, retained)
+                    report = json.loads(retained)
+                    self.assertEqual(report["summary"]["harness_errors"], 1)
 
     def test_prefix_only_call_rules_report_count_failures(self):
         for count, rule in ((0, {"tool_prefix": "read_", "min_count": 1}),

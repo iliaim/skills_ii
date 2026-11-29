@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Mechanical PreToolUse guard enforcing Chief of Staff read/coordinate-only boundaries."""
+"""Supplementary PreToolUse guard for Chief of Staff read/coordinate-only work.
+
+This bounded command filter is not a shell sandbox. Use the provider's native
+sandbox and permissions for a hard execution boundary.
+"""
 from __future__ import annotations
 
 import json
 import os
 import posixpath
-import re
 import shlex
 import sys
 from pathlib import Path
@@ -22,7 +25,7 @@ _TRUSTED_SCRIPTS_DIR = posixpath.normpath(str(Path(__file__).resolve().parent))
 _TRUSTED_BIN_DIRS = frozenset({"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"})
 
 # Category-gated PreToolUse model: _DENIED_TOOLS are always blocked, _WRITE_TOOLS are restricted
-# to Chief orchestration/state/brain paths, _SHELL_TOOLS are read-only inspected, and all other tools pass.
+# to Chief orchestration/state/brain paths, _SHELL_TOOLS receive bounded inspection, and all other tools pass.
 _WRITE_TOOLS = frozenset({
     "Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch",
     "write_to_file", "write_file", "edit_file", "create_file",
@@ -56,14 +59,12 @@ _GH_API_MUTATING_FLAGS = frozenset({"-f", "-F", "--field", "--raw-field", "--inp
 _READONLY_SHELL_COMMANDS = frozenset({
     "[", "basename", "cat", "cmp", "cut", "date", "diff", "dirname", "echo", "egrep",
     "false", "fgrep", "file", "find", "grep", "head", "id", "jq", "ls", "md5",
-    "printf", "pwd", "readlink", "realpath", "rg", "sed", "sha256sum", "shasum",
+    "printf", "pwd", "readlink", "realpath", "rg", "sha256sum", "shasum",
     "sort", "stat", "tail", "test", "tr", "true", "uname", "uniq", "wc", "which", "whoami",
 })
 
 _PATH_KEYS = ("file_path", "path", "Path", "TargetFile", "target_file", "notebook_path", "destination", "filename")
 _COMMAND_KEYS = ("command", "CommandLine", "cmd", "script")
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
-_SED_WRITE_EXEC_RE = re.compile(r"(?:^|[;\n])\s*[wW]\b|/[eE](?:[;\n]|$)")
 
 
 class _QuoteState:
@@ -479,26 +480,6 @@ def _check_python_tokens(args: list[str], cwd: str | None, env: Mapping[str, str
     return ok and _validate_chief_script_flags(script_name, args[idx + 1 :], cwd=cwd, env=env)
 
 
-def _check_sed_tokens(args: list[str]) -> bool:
-    expect_expr = False
-    for item in args:
-        if expect_expr:
-            expect_expr = False
-            if _SED_WRITE_EXEC_RE.search(item):
-                return False
-        elif item == "--":
-            continue
-        elif item in ("-i", "--in-place", "-f", "--file") or item.startswith(("--in-place=", "--file=", "-f")):
-            return False
-        elif item in ("-e", "--expression"):
-            expect_expr = True
-        elif (item.startswith("-") and not item.startswith("--") and "i" in item[1:]) or (
-            not item.startswith("-") and _SED_WRITE_EXEC_RE.search(item)
-        ):
-            return False
-    return not expect_expr
-
-
 def _check_sort_tokens(args: list[str]) -> bool:
     for item in args:
         if item == "--":
@@ -542,7 +523,6 @@ def _check_find_tokens(args: list[str]) -> bool:
 _SUBCOMMAND_CHECKERS = {
     "git": _check_git_tokens,
     "gh": _check_gh_tokens,
-    "sed": _check_sed_tokens,
     "sort": _check_sort_tokens,
     "uniq": _check_uniq_tokens,
     "rg": _check_rg_tokens,
@@ -555,15 +535,12 @@ def _is_tokens_allowed(
 ) -> bool:
     if not tokens:
         return True
-    idx = 0
-    while idx < len(tokens) and (_ENV_ASSIGN_RE.match(tokens[idx]) or tokens[idx] in ("env", "command")):
-        idx += 1
-    if idx >= len(tokens):
-        return False
-    exe = _resolve_trusted_executable(tokens[idx])
+    # Inspect only direct invocations: assignments and env/command wrappers can change
+    # executable resolution or behavior, and are outside this bounded allowlist.
+    exe = _resolve_trusted_executable(tokens[0])
     if exe is None or (has_expansion and exe not in ("echo", "printf")):
         return False
-    args = tokens[idx + 1 :]
+    args = tokens[1:]
     if exe == "python" or exe.startswith("python3"):
         return _check_python_tokens(args, cwd=cwd, env=env)
     checker = _SUBCOMMAND_CHECKERS.get(exe)
