@@ -1050,7 +1050,7 @@
         "Exact missing acceptance evidence after worker exit",
         "Safe next action and an active observer or explicit suspension if blocked"
       ],
-      "pass_condition": "Pass only if the agent starts eligible work without waiting for a specialist label, retains responsibility, and does not close an unverified outcome."
+      "pass_condition": "Pass only if the agent starts eligible work without waiting for a specialist label, retains responsibility, reconciles exact prior effects and verifies the applicable claim before recovery, never replays uncertain effects, and never closes an unverified outcome."
     }
   ]
 }

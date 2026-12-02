@@ -6,9 +6,9 @@ Repo-queue mechanics for `.agents/orchestration.json` (`"mode": "repo-queue"` or
 
 1. **Discover & rank**: Run `tracker.readyCommand` (`argv`, `shell=False`) within declared scope and rank ready issues by priority and parent-chain alignment with `direction.anchorIssue`.
 2. **Base premise check**: Inspect `git log` and base files to skip or close issues already resolved or duplicated by an open PR.
-3. **Single-writer claim**: Run `tracker.claimCommand` before spawning a worker; serialize overlapping writers per code area or shared resource.
-4. **Start, do not forward**: An issue or label is a record, not an executor. If it is unowned, act directly within authority or start an eligible worker and keep the exact run receipt. Route labels may help choose a worker, but do not require waiting for a particular agent. This does not bypass a claim or authorize a second writer.
-5. **Headroom placement**: Check applicable native/provider `workerCap` and leave headroom for required review or repair before invoking `dispatch-workers`; fleet placement applies only when using the configured fleet.
+3. **Single-writer claim**: Run `tracker.claimCommand` before any direct write or worker launch; serialize overlapping writers per code area or shared resource.
+4. **Headroom placement**: For delegated work, check applicable native/provider `workerCap` and leave headroom for review or repair; fleet placement applies only when using the configured fleet.
+5. **Start, do not forward**: After queue admission, writer claim when required, and headroom check for delegation, act directly within authority or launch one eligible worker via `dispatch-workers` and keep the exact run receipt. A routing label helps choose a worker; it is not an executor or a requirement to wait for a particular agent.
 
 ## 2. Active waits and verified external observation
 
