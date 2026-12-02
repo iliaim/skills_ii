@@ -27,6 +27,7 @@ class OrchestrationContractScenarioTests(unittest.TestCase):
             "authority-revoked-while-running",
             "wrong-artifact-revision-review",
             "compound-live-stale-conflict",
+            "routed-alert-with-exited-worker",
         }
         self.assertTrue(expected.issubset(scenarios))
         for scenario_id in expected:

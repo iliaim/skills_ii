@@ -81,7 +81,7 @@ Check retained attempts first. An accepted or indeterminate send with no acknowl
 
 Before contacting a persisted owner, inspect the newest relevant turn and its actual gap. Observe active work unless a material correction, relevant new context, explicit attention request, or authorized handoff requires a message. After one message, wait for new action-bound evidence before another message about that action; a materially new safety condition may justify immediate escalation within existing authority.
 
-Use the [message contract](references/message-contract.md) for bounded payloads, receipt/disposition, and uncertain-send reconciliation. A transport acceptance does not establish receiver action. For native subagents, use the live queue/trigger distinction, including [Codex current-task routes](references/codex.md#current-task-subagents); never import that trigger behavior into persisted queues.
+Use the [message contract](references/message-contract.md) for bounded payloads, receipt/disposition, and uncertain-send reconciliation. A transport acceptance does not establish receiver action. A queue label, advisory handoff, or generic ACK does not transfer responsibility. Return the evidence to the accountable caller so it can verify that a real worker took the exact outcome or continue the work through its authorized recovery path. For native subagents, use the live queue/trigger distinction, including [Codex current-task routes](references/codex.md#current-task-subagents); never import that trigger behavior into persisted queues.
 
 ## Keep communication separate from lifecycle control
 
