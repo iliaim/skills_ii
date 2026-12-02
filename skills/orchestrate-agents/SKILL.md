@@ -29,12 +29,12 @@ Run a concise reconciliation pass, then continue useful work or a supported boun
 1. Identify ready slices within the declared outcome; honor dependency and claim gates.
 2. Inspect current base/artifact state so resolved or duplicate work is not dispatched.
 3. Assign distinct scopes within live native limits or configured fleet capacity. Use isolated worktrees for concurrent repository writers and serialize writes to shared resources.
-4. Launch authorized ready children through `dispatch-workers`, retaining their exact native IDs.
+4. Do ready work directly when practical; otherwise launch authorized ready children through `dispatch-workers` and retain their exact native IDs. A routing label or notification is not proof that a worker started.
 5. Check returned artifacts and evidence against the criteria; release only the dependencies they actually satisfy.
 6. Diagnose blockers and observation gaps before contacting or continuing a worker.
 7. Resolve routine choices within existing authority and escalate only unresolved owner decisions.
 
-Keep the parent active while it owns outstanding results. Use native waits rather than `sleep` polling or repeated unchanged transcript reads. End a turn with pending work only after explicit ownership transfer, or when a **named authorized external observer** is verified to own the exact tasks, next trigger/check, and terminal stop. Otherwise report observation suspended/incomplete and its next gate. A future tick, `Waiting:` note, notification, or worker message is not proof that an ended parent will resume.
+Keep the parent active while it owns outstanding results. Use native waits rather than `sleep` polling or repeated unchanged transcript reads. End a turn with pending work only when an authorized successor has demonstrably taken responsibility for the exact outcome, or a **named authorized external observer** is verified to own the exact tasks, next trigger/check, and terminal stop. The initiating agent remains accountable until then; a sent request, generic ACK, or queue label is not a transfer. Otherwise report observation suspended/incomplete and its next gate. A future tick, `Waiting:` note, notification, or worker message is not proof that an ended parent will resume.
 
 ## 2. Decision rights
 
@@ -82,6 +82,7 @@ Diagnose from exact task state, retained sends, live process/CI evidence, and th
 | A send was accepted or its effect is uncertain, but acknowledgement is missing | Reconcile read-only using the same identity/action. Do not nudge, reword, switch routes, or resume merely to obtain a response. |
 | The transport proves the request was not sent | Correct that technical cause and use one authorized route; a refusal is not a technical failure to route around. |
 | An explicit blocker needs input | Resolve facts within scope or surface the matched owner decision; send one authorized answer and observe its application. |
+| A worker exited but required evidence is missing | Keep the outcome unfinished even on exit zero. Before any direct finish, resume, or replacement, reconcile exact prior effects and verify the applicable claim/writer ownership. Do not replay uncertain side effects. Then use the applicable recovery route below or finish authorized work directly. |
 | An exact persisted session is idle with unfinished work | Continue it only with intentional continuation authority and reconciled prior effects; idle status alone grants neither. Native in-turn triggers follow their live runtime contract. |
 | Evidence identifies a loop, defect, or failed check | Send a materially different bounded correction when authorized; use read-only investigation if the cause remains unclear. Interruption needs separate authority. |
 | A failed/abandoned task needs a successor | Require proven terminal state or authorized owner release, safe writer transfer, and explicit successor authority. Preserve identity and effects; never replace uncertain creation. |
