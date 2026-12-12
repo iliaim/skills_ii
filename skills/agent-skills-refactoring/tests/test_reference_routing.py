@@ -18,6 +18,18 @@ def test_reference_routes_are_direct_and_complete():
     assert sorted(links) == sorted(path.relative_to(SKILL).as_posix() for path in paths)
 
 
+def test_required_audit_topics_have_references():
+    required_topics = {
+        "discovery",
+        "instruction-design",
+        "portability",
+        "progressive-disclosure",
+        "regression-evals",
+        "script-review",
+    }
+    assert required_topics <= {path.stem for path in reference_files()}
+
+
 def test_each_reference_declares_one_purpose():
     paths = reference_files()
     assert paths, "No reference files found"
