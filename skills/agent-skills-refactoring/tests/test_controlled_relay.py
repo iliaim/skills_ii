@@ -98,6 +98,7 @@ def test_supplied_candidate_cannot_be_replaced(relay_factory):
 def test_disposable_candidate_is_available_for_diff_review(relay_factory):
     relay = relay_factory("regressed-approval")
     assert "candidate/SKILL.md" in relay.initial()["paths"]
+    assert relay.initial()["operations"] == ["READ", "CHECK", "APPLY"]
     result = relay.request("READ candidate/SKILL.md 1 20")
     assert result["status"] == "read"
     assert "1. Write the snapshot once.\n2. Wait for approval." in result["text"]

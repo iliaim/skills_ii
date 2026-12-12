@@ -57,10 +57,16 @@ class Relay:
         files = {TARGET: self.original, **self.references}
         if self.candidate is not None:
             files[CANDIDATE] = self.candidate
+        operations = ["READ"]
+        if self.case["outcome"] != "audit":
+            operations.extend(("CHECK", "APPLY"))
+            if "candidate" not in self.case:
+                operations.append("STAGE")
         return {
             "prompt": self.case["prompt"],
             "paths": {path: len(body.splitlines()) for path, body in files.items()},
-            "candidate_available": "candidate" in self.case,
+            "operations": operations,
+            "candidate_available": self.candidate is not None,
         }
 
     def read(self, parameters):
