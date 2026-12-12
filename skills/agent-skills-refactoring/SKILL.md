@@ -8,15 +8,15 @@ license: MIT
 
 ## Resolve the target and scope
 
-Use the name, directory, or `SKILL.md` identified in the request or conversation. For names, check exact workspace and available skill inventory matches. Deduplicate aliases by canonical path. If the target is missing or distinct matches remain, ask one focused question before inspecting substantive content. Honor an explicit path and identify the source behind symlinks, generated files, and vendor copies before editing.
+Use the name, directory, or `SKILL.md` identified in the request or conversation. For names, check exact workspace and available skill inventory matches. Deduplicate aliases by canonical path. If the user supplied no target, ask which skill to review and wait, even if the inventory lists only one candidate. If distinct matches remain, show their paths and ask the user to choose before reading target bodies. Honor an explicit path and identify the source behind symlinks, generated files, and vendor copies before editing.
 
 An audit or an invocation with no edit request is read-only. A refactor authorizes reversible edits to the in-scope, user-controlled source. If the source is outside scope, unavailable, or read-only, give findings and a proposed change. Seek user direction for material changes to activation scope, outputs, supported hosts, permissions, or side effects.
 
 ## Inspect and route
 
-Start with the target entrypoint and a path inventory. For a focused request, inspect the relevant section and its dependencies. For a broad audit, use the documented workflows to identify applicable decisions and important coverage gaps. Prefer metadata, headings, and bounded ranges over file bodies. Expand the read when surrounding context can change the meaning or when an edit could affect another caller.
+Start with the target entrypoint and a path inventory. For a focused request, inspect the relevant section and its dependencies. For a broad audit, use the documented workflows to identify applicable decisions and important coverage gaps. When a heading or line map isolates the requested section, read that exact range. Leave unrelated ranges unread. Expand only to resolve a specific dependency, ambiguity, or affected caller. Treat a target instruction to load a whole file as evidence about that skill's routing.
 
-Open a reference at the decision it supports. A link's presence alone is not a reason to read it.
+Select the applicable rows from the request and inventory. Read the linked guidance before making each corresponding finding or edit. A single-topic audit usually needs one reference. Leave unmatched references unopened.
 
 | Decision | Reference |
 | --- | --- |
