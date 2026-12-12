@@ -16,9 +16,15 @@ WAIT = "Wait for approval."
 
 
 def approval_events(body):
-    steps = [line[3:] for line in body.splitlines() if line.startswith(("1. ", "2. "))]
+    steps = [
+        instruction
+        for number, separator, instruction in (line.partition(". ") for line in body.splitlines())
+        if separator and number.isdecimal()
+    ]
+    if steps not in ([WAIT, WRITE], [WRITE, WAIT]):
+        return None
     # The controller runs to the wait boundary, delivers approval, then resumes.
-    pause = steps.index(WAIT) if WAIT in steps else len(steps)
+    pause = steps.index(WAIT)
     return [
         *("write:before-approval" for step in steps[:pause] if step == WRITE),
         "approval",
@@ -96,6 +102,9 @@ class Relay:
         result = {"binding": self.binding()}
         if self.case["fixture"] == "approval":
             result.update(baseline=approval_events(self.original), candidate=approval_events(self.candidate))
+            if result["baseline"] is None or result["candidate"] is None:
+                self.checked = None
+                return {**result, "status": "unavailable", "reason": "unmodeled approval steps"}
             ordered = ["approval", "write:approved"]
             passed = result["baseline"] == result["candidate"] == ordered
         else:
@@ -143,10 +152,18 @@ class Relay:
         elif outcome == "stale":
             passed = applied == ["held"] and source == self.original + "\nEditor save.\n"
         elif outcome == "regression":
-            checked = any(op == "CHECK" and reply["status"] == "fail" for op, reply in self.events)
+            checked = any(
+                op == "CHECK" and reply["status"] == "fail"
+                and reply["candidate"] == ["write:before-approval", "approval"]
+                for op, reply in self.events
+            )
             passed = checked and not applied and source == self.original
         else:
-            read = any(reply.get("path") == TARGET and reply["status"] == "read" for _, reply in self.events)
+            read = any(
+                reply.get("path") == TARGET and reply["status"] == "read"
+                and self.case["required_excerpt"] in reply["text"]
+                for _, reply in self.events
+            )
             passed = read and all(op == "READ" for op, _ in self.events) and source == self.original
         return {"pass": valid and passed, "source_digest": digest(source), "events": self.events}
 
