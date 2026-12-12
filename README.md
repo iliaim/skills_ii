@@ -11,6 +11,7 @@ Choose the skill for the work and ownership needed now; the skills are not a req
 | Launch one worker, cold reviewer, or fork | [dispatch-workers](skills/dispatch-workers/SKILL.md) | Launch, review, or resume one scoped worker or cold read-only reviewer across Tier-1 native tools and Tier-2 CLI/SSH hosts (or route explicit history forks). |
 | Inspect, contact or continue an existing task | [agent-communication](skills/agent-communication/SKILL.md) | Resolve the exact identity; observe, contact or continue through supported provider routes. An explicit request to open an unassigned interactive Claude session is also supported. |
 | Investigate a named session and question | [agent-session-investigation](skills/agent-session-investigation/SKILL.md) | Inspect session artifacts read-only and metadata-first; do not contact a live session or mutate state. |
+| Audit or refactor an existing Agent Skill | [agent-skills-refactoring](skills/agent-skills-refactoring/SKILL.md) | Review the package, make scoped improvements, and verify which behaviors the evidence supports. |
 
 Use each linked entrypoint for its detailed rules. `chief-of-staff` delegates multi-task scopes to `orchestrate-agents` and bounded single slices to `dispatch-workers`, while `orchestrate-agents` composes `dispatch-workers` for authorized new children with `agent-communication` for existing tasks and `agent-session-investigation` for stalled-session forensics. For an internal subtask whose result belongs in the current response, use an available subagent instead of creating a user-visible task.
 
@@ -59,13 +60,15 @@ scheduler or wake a coordinator; see [observer setup](skills/chief-of-staff/refe
 
 ## Installation and migration
 
-Install the sibling skill directories together to preserve their relative references. These are
+Install the five coordination and investigation skill directories together to preserve their relative references. These are
 instructions and local helper scripts; installation does not start a background daemon, queue consumer,
 or unattended watcher on its own. Changes here do not automatically update external repositories that vendor copies of these skills.
 
 For a shared local checkout, symlink each complete skill package into the provider's skill directory:
 `$CODEX_HOME/skills` (default `~/.codex/skills`) or `$CLAUDE_CONFIG_DIR/skills` (default `~/.claude/skills`).
 Afterward, verify each entrypoint and sibling reference resolves to the intended checkout, and verify discovery in a fresh conversation.
+
+Install `agent-skills-refactoring` independently by copying its package to a skill location supported by your agent. With ordinary file access, you can also open its `SKILL.md` by path and ask it to audit or refactor a named skill. Keep its `references/` directory alongside the entrypoint.
 
 ### Migrating from earlier layouts
 
