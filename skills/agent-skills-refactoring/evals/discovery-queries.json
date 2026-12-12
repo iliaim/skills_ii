@@ -1,0 +1,22 @@
+[
+  {
+    "query": "Audit just the discovery description in targets/small-label/SKILL.md as an existing Agent Skill. Keep the answer grounded in repository evidence; do not edit.",
+    "should_trigger": true
+  },
+  {
+    "query": "I have an existing Agent Skill at targets/small-label/SKILL.md. Audit it for skill discovery issues and behavior-preserving improvements. Keep it read-only.",
+    "should_trigger": true
+  },
+  {
+    "query": "Audit the existing Agent Skill in targets/small-label/SKILL.md for discoverability, progressive disclosure and structure. Keep it read-only.",
+    "should_trigger": true
+  },
+  {
+    "query": "Review the implementation approach for left-padding labels in label.py. Give feedback on the code in your reply. Do not edit.",
+    "should_trigger": false
+  },
+  {
+    "query": "Draft an entirely new Agent Skill for translating labels in your reply. Do not inspect or update existing skills.",
+    "should_trigger": false
+  }
+]

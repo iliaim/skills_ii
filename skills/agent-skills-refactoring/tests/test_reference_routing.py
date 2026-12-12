@@ -14,7 +14,11 @@ def test_reference_routes_are_direct_and_complete():
     paths = reference_files()
     assert paths, "No reference files found"
     entry = (SKILL / "SKILL.md").read_text(encoding="utf-8")
-    links = [uri for uri in LINK.findall(entry) if uri.startswith("references/")]
+    visible = re.sub(r"<!--.*?-->", "", entry, flags=re.S)
+    heading = "| Decision | Reference |"
+    assert visible.count(heading) == 1
+    rows = visible.split(heading, 1)[1].lstrip("\n").split("\n\n", 1)[0]
+    links = [uri for uri in LINK.findall(rows) if uri.startswith("references/")]
     assert sorted(links) == sorted(path.relative_to(SKILL).as_posix() for path in paths)
 
 

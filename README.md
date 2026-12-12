@@ -68,7 +68,7 @@ For a shared local checkout, symlink each complete skill package into the provid
 `$CODEX_HOME/skills` (default `~/.codex/skills`) or `$CLAUDE_CONFIG_DIR/skills` (default `~/.claude/skills`).
 Afterward, verify each entrypoint and sibling reference resolves to the intended checkout, and verify discovery in a fresh conversation.
 
-Install `agent-skills-refactoring` independently by copying its package to a skill location supported by your agent. With ordinary file access, you can also open its `SKILL.md` by path and ask it to audit or refactor a named skill. Keep its `references/` directory alongside the entrypoint.
+Install `agent-skills-refactoring` independently. Place `SKILL.md`, `references/`, and `LICENSE` together in a folder named `agent-skills-refactoring` in your host's skill directory. With ordinary file access, you can also open its `SKILL.md` by path and ask it to audit or refactor a named skill.
 
 ### Migrating from earlier layouts
 
@@ -86,9 +86,11 @@ python3 -m venv .venv
 python -m pip install -r requirements-dev.txt
 python -m pytest -q tests skills
 python skills/agent-communication/scripts/run_behavioral_evals.py --list
-for skill_entrypoint in skills/*/SKILL.md; do
-  skillevaluator validate "${skill_entrypoint%/SKILL.md}" --tiers 1 --skip security -r cli
-done
+(
+  for skill_entrypoint in skills/*/SKILL.md; do
+    skillevaluator validate "${skill_entrypoint%/SKILL.md}" --tiers 1 --skip security -r cli || exit 1
+  done
+)
 ```
 
 Dependency installation needs package-source access. Both `pytest` and the `skillevaluator` Tier 1 static gate run without LLM credentials or API spend (`--skip security` omits only the optional `SkillSpector` wheel whose `yara-python` C extension lacks Python 3.14 wheels, while schema, PII, license, Bandit code-risk, Gitleaks secret detection, dead-link integrity, unicode smuggling, quality scoring, script lint, and harness checks all execute). Root-level `unittest discover` does not collect this suite; use the `pytest` command above. GitHub Actions runs both suites with read-only repository permissions.
