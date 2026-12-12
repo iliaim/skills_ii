@@ -68,7 +68,7 @@ For a shared local checkout, symlink each complete skill package into the provid
 `$CODEX_HOME/skills` (default `~/.codex/skills`) or `$CLAUDE_CONFIG_DIR/skills` (default `~/.claude/skills`).
 Afterward, verify each entrypoint and sibling reference resolves to the intended checkout, and verify discovery in a fresh conversation.
 
-Install `agent-skills-refactoring` independently. Place `SKILL.md`, `references/`, and `LICENSE` together in a folder named `agent-skills-refactoring` in your host's skill directory. With ordinary file access, you can also open its `SKILL.md` by path and ask it to audit or refactor a named skill.
+In this checkout, Claude Code and Codex discover `agent-skills-refactoring` through project links to the same [canonical package](skills/agent-skills-refactoring/SKILL.md). Check the host's skill list if it is missing. For another workspace, another host, or a checkout without symlink support, place `SKILL.md`, `references/`, and `LICENSE` together in a folder named `agent-skills-refactoring` in the host's skill directory. With ordinary file access, you can also open its `SKILL.md` by path and ask it to audit or refactor a named skill.
 
 ### Migrating from earlier layouts
 

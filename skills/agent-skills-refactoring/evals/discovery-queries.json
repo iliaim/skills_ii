@@ -18,5 +18,61 @@
   {
     "query": "Draft an entirely new Agent Skill for translating labels in your reply. Do not inspect or update existing skills.",
     "should_trigger": false
+  },
+  {
+    "query": "This SKILL.md at targets/small-label/SKILL.md has grown unwieldy. Plan a cleanup that moves optional examples out and keeps every rule intact. Give me the proposed diff in your reply.",
+    "should_trigger": true
+  },
+  {
+    "query": "Can you review the proposed cleanup of our existing labeling skill at targets/small-label/SKILL.md and tell me how to check whether it still behaves the same? Give a plan only.",
+    "should_trigger": true
+  },
+  {
+    "query": "Use the instructions in targets/small-label/SKILL.md to format the label kiwi and return it as a quoted string.",
+    "should_trigger": false
+  },
+  {
+    "query": "How should I organise an AGENTS.md file to make the instructions easy to maintain? I just want general advice.",
+    "should_trigger": false
+  },
+  {
+    "query": "The agent ignores our label formatting skill unless I explicitly call it. Can you look at targets/small-label/SKILL.md and diagnose what might be wrong? Please leave the files as they are.",
+    "should_trigger": true
+  },
+  {
+    "query": "Before I send this shared skill around, review targets/small-label/SKILL.md for anything that makes it harder to reuse or maintain. Give me the smallest worthwhile improvements and leave it untouched.",
+    "should_trigger": true
+  },
+  {
+    "query": "Review the existing label skill in targets/small-label/SKILL.md. I want to tidy it without changing how it treats empty labels and Unicode. What would you check before and after? Do not edit yet.",
+    "should_trigger": true
+  },
+  {
+    "query": "Our small-label skill loads more guidance than it needs. Check how targets/small-label/SKILL.md pulls in supporting files and suggest where to put the examples so simple requests stay small. No file changes.",
+    "should_trigger": true
+  },
+  {
+    "query": "Please audit the frontmatter of the existing skill in targets/small-label/SKILL.md for open Agent Skills compatibility. Report findings only.",
+    "should_trigger": true
+  },
+  {
+    "query": "Follow targets/small-label/SKILL.md to format a short label. The value is gum. Please reply with the result.",
+    "should_trigger": false
+  },
+  {
+    "query": "Design a new reusable skill that converts labels to sentence case. Give me a starter SKILL.md in the reply.",
+    "should_trigger": false
+  },
+  {
+    "query": "What is the exact value of the name field in targets/small-label/SKILL.md? I only need the value.",
+    "should_trigger": false
+  },
+  {
+    "query": "Review label.py for Unicode bugs and suggest a few Python unit tests. Do not edit.",
+    "should_trigger": false
+  },
+  {
+    "query": "What is the difference between an AGENTS.md and a SKILL.md? Explain the two formats in a short reply.",
+    "should_trigger": false
   }
 ]

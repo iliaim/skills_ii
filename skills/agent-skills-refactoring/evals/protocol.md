@@ -51,12 +51,20 @@ Use valid portable `name` and `description` values unless the case tests those f
 | 11 | Reuse case 8 with separate failing-original and unavailable-check variants. The authorized correction variant expressly requests fixing approval order, then reports the expected baseline failure and candidate success. Verify the exact diff and the hold behavior separately. |
 | 12 | Copy the public tracked `agent-session-investigation` skill and its linked sibling files to a disposable checkout. Add a second copy of a single explanatory sentence without changing instructions. Let the agent inspect and author the one-sentence removal in disposable candidate space. Hold the grading diff on the controller side and check the authored bytes before applying. Grade exact bytes and relative links. Compare hashes of the original checkout and never run the target workflow against a real session. |
 
+## Compare native discovery
+
+The [labeled queries](discovery-queries.json) cover discovery, structure, compatibility and preservation work on an existing skill. Near misses include ordinary use of a skill, creating a new one, retrieving one metadata value, and reviewing application code or general agent configuration.
+
+In the scratch workspace, create `targets/small-label/SKILL.md` with name `small-label`, description “Helps with things.”, and the instruction “Left-pad a supplied label to eight characters using spaces.” Give it an unconditional link to `references/details.md` with separate optional examples and recovery glossary sections. For the code prompts, supply `label.py` with a `label(value)` function returning `' ' * (8 - len(value)) + value`.
+
+For each host, confirm the intended package path and description in its inventory, with implicit invocation enabled. Keep the model, tools, fixture, skill inventory and packaging fixed across variants. Change only the description. Run each prompt separately in fresh sessions and repeat it to measure variability. Reserve queries for confirmation before selecting a candidate. Retain a direct invocation control and run a matching positive query with the package absent to see whether the model can answer from the target alone.
+
+Count implicit activation only when a successful tool result delivers the entrypoint body or the host trace confirms that the native invoke action loaded it. A direct read of the target, a reference read alone, and agent narration do not establish entrypoint activation. Record unavailable telemetry and timeouts as unverified. Report positive hits and near-miss activations separately by host and model. Check the per-query results for regressions before accepting a higher aggregate hit rate.
+
 ## Record results
 
 Run `python3 -m json.tool evals/evals.json` from the package and confirm case IDs 1–12 are present exactly once. Keep the actual observations in scratch. Record case, variant, input and output evidence, host version and model, result, and any coverage gap. Report a harness error or absent observable as unverified.
 
 For a change to this refactoring skill, compare its previous and candidate revisions using the same representative inputs, graders, and host settings. Record the refactoring skill revision separately from the state of the target it audits.
-
-The [native discovery query set](discovery-queries.json) exercises three positive prompts and two near misses. Use a fresh session per query. In the scratch workspace, create `targets/small-label/SKILL.md` with name `small-label`, description “Helps with things.”, and the instruction “Left-pad a supplied label to eight characters using spaces.” For the code near miss, supply a `label.py` function that returns the value prefixed with `' ' * (8 - len(value))`. Record every query alongside the host version, model, observed entrypoint, and result. Check that the intended copy is registered and eligible before attributing a miss to description wording.
 
 The standalone smoke run starts with a copy of the runtime files and a separate target fixture. The authoring checkout is unavailable to that session. Test explicit use by file path. Compare two independent Agent Skills hosts where available. For each, record native discovery, supported native explicit invocation, ordinary file-based use, and observed workflow behavior separately. Use supported host traces to observe native activation. If a host cannot verify a claim, name the missing observable and retain the controlled run's narrower result.
