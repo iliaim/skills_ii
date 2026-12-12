@@ -1,6 +1,6 @@
 ---
 name: agent-skills-refactoring
-description: Audits existing Agent Skills and refactors their instructions, references, and scripts while preserving behavior. Use to fix skill discovery, reduce unnecessary reads, improve a skill's structure, or verify a skill refactor.
+description: Use when asked to audit or refactor an existing Agent Skill or its SKILL.md. Diagnose why it does not trigger, review its instructions and reference routing, or verify that proposed changes preserve behavior.
 license: MIT
 ---
 
