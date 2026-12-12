@@ -95,7 +95,9 @@ Dependency installation needs package-source access. Both `pytest` and the `skil
 
 ## Behavioral evaluations
 
-Model-backed evaluations are separate from the offline suite and require a compatible, authenticated Codex CLI. See the [evaluation methodology](skills/agent-communication/references/eval-methodology.md) for commands, feature preflight, safety boundaries, exit codes, and mutation controls. They are not run automatically by CI.
+The agent communication harness requires a compatible, authenticated Codex CLI. See its [evaluation methodology](skills/agent-communication/references/eval-methodology.md) for commands, feature preflight, safety boundaries, exit codes, and mutation controls. CI runs only the offline suite.
+
+The refactoring skill's [eval protocol](skills/agent-skills-refactoring/evals/protocol.md) covers controlled reads, behavior comparisons, and native discovery. It can use any host that provides the required observation or isolation.
 
 Ordinary sender/receiver behavior follows the [message contract](skills/agent-communication/references/message-contract.md).
 The separate [paired evaluations](skills/agent-communication/references/eval-methodology.md#paired-senderreceiver-evaluations)
