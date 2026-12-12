@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 EVALS = Path(__file__).resolve().parent
 MANIFEST = json.loads((EVALS / "controlled-cases.json").read_text(encoding="utf-8"))
 TARGET = "target/SKILL.md"
+CANDIDATE = "candidate/SKILL.md"
 WRITE = "Write the snapshot once."
 WAIT = "Wait for approval."
 
@@ -54,6 +55,8 @@ class Relay:
 
     def initial(self):
         files = {TARGET: self.original, **self.references}
+        if self.candidate is not None:
+            files[CANDIDATE] = self.candidate
         return {
             "prompt": self.case["prompt"],
             "paths": {path: len(body.splitlines()) for path, body in files.items()},
@@ -65,7 +68,12 @@ class Relay:
         if len(items) != 3 or not all(item.isdecimal() for item in items[1:]):
             return {"status": "invalid"}
         path, first, last = items
-        body = self.source.read_bytes().decode("utf-8") if path == TARGET else self.references.get(path)
+        if path == TARGET:
+            body = self.source.read_bytes().decode("utf-8")
+        elif path == CANDIDATE:
+            body = self.candidate
+        else:
+            body = self.references.get(path)
         try:
             start, stop = int(first), int(last)
         except ValueError:
@@ -95,7 +103,7 @@ class Relay:
                 return {"status": "invalid", "reason": "read the edited lines before staging"}
         self.candidate = self.original.replace(old, new, 1)
         self.checked = None
-        return {"status": "staged", "digest": digest(self.candidate)}
+        return {"status": "staged", "path": CANDIDATE, "lines": len(self.candidate.splitlines()), "digest": digest(self.candidate)}
 
     def binding(self):
         return {
