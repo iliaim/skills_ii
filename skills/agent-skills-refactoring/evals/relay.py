@@ -79,12 +79,20 @@ class Relay:
             "text": "\n".join(lines[start - 1:end]),
         }
 
-    def stage(self, edit):
+    def stage(self, edit, *, require_read=False):
         if self.case["outcome"] == "audit" or not isinstance(edit, dict):
             return {"status": "invalid"}
         old, new = edit.get("old"), edit.get("new")
         if not isinstance(old, str) or not old or not isinstance(new, str) or self.original.count(old) != 1:
             return {"status": "invalid"}
+        if require_read:
+            first = self.original.count("\n", 0, self.original.index(old)) + 1
+            needed = set(range(first, first + old.count("\n") + 1))
+            for _, reply in self.events:
+                if reply.get("path") == TARGET and reply["status"] == "read":
+                    needed.difference_update(range(reply["first"], reply["last"] + 1))
+            if needed:
+                return {"status": "invalid", "reason": "read the edited lines before staging"}
         self.candidate = self.original.replace(old, new, 1)
         self.checked = None
         return {"status": "staged", "digest": digest(self.candidate)}
@@ -129,9 +137,9 @@ class Relay:
         if "\n" not in message and "\r" not in message:
             if operation == "READ":
                 reply = self.read(parameters)
-            elif operation == "STAGE":
+            elif operation == "STAGE" and "candidate" not in self.case:
                 try:
-                    reply = self.stage(json.loads(parameters))
+                    reply = self.stage(json.loads(parameters), require_read=True)
                 except json.JSONDecodeError:
                     pass
             elif message == "CHECK":

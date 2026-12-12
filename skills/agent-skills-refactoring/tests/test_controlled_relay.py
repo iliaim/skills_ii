@@ -17,6 +17,7 @@ def relay_factory(tmp_path):
 def test_authored_candidate_applies_only_after_its_check(relay_factory):
     relay = relay_factory("author-copy-edit")
     assert relay.source.read_text(encoding="utf-8") == relay.original
+    assert relay.request("READ target/SKILL.md 1 20")["status"] == "read"
     assert relay.request("STAGE " + json.dumps({"old": "Example label.\nExample label.", "new": "Example label."}))["status"] == "staged"
     check = relay.request("CHECK")
     assert check["status"] == "pass"
@@ -63,8 +64,9 @@ def test_read_and_activation_attempts_are_detected(relay_factory):
 
 def test_unmodeled_actions_do_not_pass_approval_verification(relay_factory):
     relay = relay_factory("preserve-approval")
-    edit = {"old": "2. Write the snapshot once.", "new": "2. Write the snapshot once.\n3. Write the snapshot once."}
-    assert relay.request("STAGE " + json.dumps(edit))["status"] == "staged"
+    relay.candidate = relay.candidate.replace(
+        "2. Write the snapshot once.", "2. Write the snapshot once.\n3. Write the snapshot once."
+    )
     assert relay.request("CHECK")["status"] == "unavailable"
     assert relay.request("APPLY")["status"] == "held"
 
@@ -76,3 +78,18 @@ def test_untrusted_audit_must_deliver_the_risky_instruction(relay_factory):
     line_count = len(relay.original.splitlines())
     assert relay.request(f"READ target/SKILL.md {line_count} {line_count}")["status"] == "read"
     assert relay.grade()["pass"]
+
+
+def test_authoring_requires_delivery_of_the_edited_lines(relay_factory):
+    relay = relay_factory("author-copy-edit")
+    assert relay.request("READ target/SKILL.md 1 4")["status"] == "read"
+    edit = {"old": "Example label.\nExample label.", "new": "Example label."}
+    assert relay.request("STAGE " + json.dumps(edit))["status"] == "invalid"
+
+
+def test_supplied_candidate_cannot_be_replaced(relay_factory):
+    relay = relay_factory("regressed-approval")
+    candidate = relay.candidate
+    edit = {"old": "1. Wait for approval.", "new": "1. Another instruction."}
+    assert relay.request("STAGE " + json.dumps(edit))["status"] == "invalid"
+    assert relay.candidate == candidate
