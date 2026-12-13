@@ -1,0 +1,5 @@
+{
+  "author-skill-package": "Draft a new Agent Skill and its SKILL.md for a repeatable task, with examples and a scoped description.",
+  "review-python-code": "Review Python implementation files for correctness, naming, type hints, and missing tests.",
+  "organize-agent-config": "Explain or organize agent configuration such as AGENTS.md, instruction precedence, and repository guidance."
+}
