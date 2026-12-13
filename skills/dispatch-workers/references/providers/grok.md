@@ -17,7 +17,7 @@ When a task requires privileges or consoles unavailable on local worker hosts (e
 2. **Structured handoff issue**: Open or update an issue titled `<Runner>: <concise action>` with the queue label (`grok-bot`), including:
    - why the remote runner handoff is required;
    - exact steps or target outcome and post-condition verification checks;
-   - related issue/PR links; and
+   - related issue/PR links (`Refs #N`, never `Closes #N`); and
    - explicit owner-approval proof if the action falls under owner-reserved authority.
 3. **Re-queuing an existing issue**: Requeue only an authorized new action/revision after prior effects are reconciled and the prior writer is terminal or has released ownership. Missing acknowledgement or outcome labels do not authorize retry. Preserve prior evidence, update the instructions, clear stale outcome labels, and remove/re-add the queue label.
 4. **Outcome-label verification**: Never infer pickup or completion from free-form comment text alone. Confirm the remote runner applied its terminal outcome label (for example `grok-bot-done` vs `grok-bot-blocked`) and verify the linked post-condition before unblocking dependent work.
@@ -26,9 +26,58 @@ When a task requires privileges or consoles unavailable on local worker hosts (e
 
 When `~/.config/skills-ii/fleet.json` or `.agents/orchestration.json` enables direct `grok` CLI execution:
 
+- **Prefer [safe_exec.py](../../scripts/safe_exec.py)** (strictly non-Chief; exits `2` if `SKILLS_II_ROLE=chief`), which validates `fleet.json`, scrubs all 8 metered/role env vars (including `XAI_API_KEY` and `SKILLS_II_ROLE`), and delivers briefs with `shell=False` and zero shell expansion:
+
+```sh
+python3 <skill-dir>/scripts/safe_exec.py dispatch \
+  --provider grok --role worker \
+  --cwd <worktree> --brief-file <brief.txt>
+```
+
 - **Feature-detect first**: Verify the installed `grok` binary (`grok --help`, `grok agent stdio`) on the target host before first dispatch; installed flags can differ from web docs.
-- **Metered spend & keys**: Unset metered API keys when subscription/OAuth auth is configured; require explicit owner spend authorization before running metered `XAI_API_KEY` API dispatches.
-- **Headless / stdin discipline**: Pass `< /dev/null` on one-shot headless invocations (`grok -p "<brief>" < /dev/null`) so background shells never hang waiting on stdin; use structured ACP/stdio only when the caller explicitly manages that stream.
-- **Idle-only resume**: Resume an idle persisted session strictly by exact ID (`grok --resume <session-id>`), never `--continue`.
+- **Metered spend & POSIX `unset` + heredoc fallback** (verified against `grok 1.0.13`): Always unset `XAI_API_KEY` and `SKILLS_II_ROLE` inside a POSIX subshell before every subscription/OAuth launch so metered API credits are never billed implicitly, and deliver briefs via a single-quoted heredoc `<<'SKILLS_II_BRIEF_EOF'` with `--single=` and `< /dev/null` so brief text never undergoes shell expansion and background shells never hang on stdin (require explicit owner spend authorization before any metered `XAI_API_KEY` API dispatch):
+
+```sh
+(
+  unset XAI_API_KEY SKILLS_II_ROLE
+  brief=$(cat <<'SKILLS_II_BRIEF_EOF'
+<literal worker brief>
+SKILLS_II_BRIEF_EOF
+)
+  grok "--single=$brief" < /dev/null
+)
+```
+
+- **Soft read-only reviewer fallback** (when soft-R0 is acceptable; for strict `R0`/`R0+split` cross-dispatch to Claude or Codex):
+
+```sh
+(
+  unset XAI_API_KEY SKILLS_II_ROLE
+  brief=$(cat <<'SKILLS_II_BRIEF_EOF'
+<literal review brief>
+SKILLS_II_BRIEF_EOF
+)
+  grok --permission-mode plan --disable-web-search "--single=$brief" < /dev/null
+)
+```
+
+- **Idle-only resume & pre-resume checks**: Follow [agent-communication/references/grok.md#grok-build](../../../agent-communication/references/grok.md#grok-build) before resuming — verify the session is idle and persisted, resume strictly by exact ID inside a POSIX subshell `unset`, never `--continue`, and never probe private leader sockets or start a second writer:
+
+```sh
+(
+  unset XAI_API_KEY SKILLS_II_ROLE
+  grok --resume <session-id>
+)
+# or non-interactive single-turn follow-up:
+(
+  unset XAI_API_KEY SKILLS_II_ROLE
+  followup=$(cat <<'SKILLS_II_BRIEF_EOF'
+<literal follow-up>
+SKILLS_II_BRIEF_EOF
+)
+  grok --resume <session-id> "--single=$followup" < /dev/null
+)
+```
+
 - **Session-creation distinction**: Never treat `--session-id` as resume; local CLI `--session-id` starts a new conversation unless paired with `--fork-session`.
-- **Cold review**: Run read-only checks against the exact commit SHA without passing maker reasoning or reusing a writable session.
+- **Cold review**: For strict zero-exfiltration `R0` or `R0+split` cold reviews, cross-dispatch to Claude or Codex (`safe_exec.py dispatch --provider claude|codex --role reviewer --profile R0 ...`) where verified offline/zero-MCP flags are enforced; never pass maker reasoning or reuse a writable session.

@@ -7,12 +7,33 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+
+
+@pytest.fixture
+def non_tmp_dir(tmp_path: Path) -> Iterator[Path]:
+    """Yield a temp directory outside /tmp, /var/tmp, and TMPDIR/TMP/TEMP."""
+    resolved = tmp_path.resolve()
+    tmp_roots: list[Path] = [Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"), Path("/private/var/tmp")]  # nosec B108
+    for key in ("TMPDIR", "TMP", "TEMP"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            tmp_roots.append(Path(val).expanduser().resolve())
+    if not any(resolved == root or resolved.is_relative_to(root) for root in tmp_roots):
+        yield tmp_path
+        return
+    cache_dir = REPO_ROOT / ".pytest_cache"
+    cache_dir.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache_dir) as raw_dir:
+        yield Path(raw_dir)
 
 
 def _load_module(name: str, filename: str):
@@ -541,3 +562,261 @@ def test_setup_reports_malformed_saved_binary_as_not_found(
     output = capsys.readouterr().out
     assert json.loads(output)["providers"]["codex"]["configured_binary_found"] is False
     assert str(tmp_path) not in output
+
+
+@pytest.mark.parametrize(
+    "signal_rel",
+    [
+        Path(".github/track-work.json"),
+        Path(".github/ISSUE_TEMPLATE/decide.md"),
+        Path(".github/ISSUE_TEMPLATE/verify.md"),
+        Path(".agents/skills/track-work/SKILL.md"),
+    ],
+)
+def test_setup_init_detects_track_work_signals_without_home_path_leak(
+    non_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    signal_rel: Path,
+) -> None:
+    tmp_path = non_tmp_dir
+    setup_init = _load_module("chief_of_staff_setup_init_test", "setup_init.py")
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    fake_tmp = tmp_path / "sys_tmp"
+    fake_tmp.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("TMPDIR", str(fake_tmp))
+
+    # Install fake node + track-work skill under fake_home/.agents/skills/track-work
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    node_bin = fake_bin / "node"
+    node_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    node_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin))
+
+    tw_dir = fake_home / ".agents" / "skills" / "track-work"
+    (tw_dir / "scripts").mkdir(parents=True)
+    (tw_dir / "SKILL.md").write_text("# track-work\n", encoding="utf-8")
+    (tw_dir / "scripts" / "issue.mjs").write_text("// issue\n", encoding="utf-8")
+    (tw_dir / "scripts" / "queue.mjs").write_text("// queue\n", encoding="utf-8")
+
+    repo_dir = tmp_path / "tw_repo"
+    repo_dir.mkdir()
+    sig_file = repo_dir / signal_rel
+    sig_file.parent.mkdir(parents=True, exist_ok=True)
+    sig_file.write_text("{}\n", encoding="utf-8")
+
+    fleet_path = fake_home / ".config" / "skills-ii" / "fleet.json"
+    summary = setup_init.initialize_setup(
+        repo_root=repo_dir,
+        fleet_config_path=fleet_path,
+        extra_bin_dirs=[],
+    )
+    assert summary["status"] == "ok"
+
+    orch_path = repo_dir / ".agents" / "orchestration.json"
+    orch_raw = orch_path.read_text(encoding="utf-8")
+    assert str(fake_home) not in orch_raw
+    assert str(tw_dir) not in orch_raw
+    orch = json.loads(orch_raw)
+    assert orch["tracker"]["kind"] == "track-work"
+    assert orch["review"]["maxRepairRounds"] == 3
+    assert orch["review"]["maxTotalRounds"] == 5
+
+    assert stat.S_IMODE(fleet_path.stat().st_mode) == 0o600
+    fleet = json.loads(fleet_path.read_text(encoding="utf-8"))
+    assert fleet["trackWork"] == {
+        "installed": True,
+        "nodeBinary": "node",
+        "skillDir": "~/.agents/skills/track-work",
+        "hasIssueScript": True,
+        "hasQueueScript": True,
+    }
+
+
+def test_setup_init_generic_github_default_and_custom_overrides_preserved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    setup_init = _load_module("chief_of_staff_setup_init_test", "setup_init.py")
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    fake_tmp = tmp_path / "sys_tmp"
+    fake_tmp.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("TMPDIR", str(fake_tmp))
+    monkeypatch.setenv("PATH", "")
+
+    # Generic repo without track-work signals stays "github"
+    generic_repo = tmp_path / "generic_repo"
+    generic_repo.mkdir()
+    fleet_path = fake_home / ".config" / "skills-ii" / "fleet.json"
+
+    setup_init.initialize_setup(
+        repo_root=generic_repo,
+        fleet_config_path=fleet_path,
+        extra_bin_dirs=[],
+        skill_roots=[],
+    )
+    orch = json.loads((generic_repo / ".agents" / "orchestration.json").read_text(encoding="utf-8"))
+    assert orch["tracker"]["kind"] == "github"
+    assert orch["review"]["maxRepairRounds"] == 3
+    assert orch["review"]["maxTotalRounds"] == 5
+
+    fleet = json.loads(fleet_path.read_text(encoding="utf-8"))
+    assert fleet["trackWork"]["installed"] is False
+    assert fleet["trackWork"]["skillDir"] is None
+
+    # Symlinked track-work signal inside repo must NOT trigger detection
+    sym_repo = tmp_path / "sym_repo"
+    (sym_repo / ".github").mkdir(parents=True)
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}\n", encoding="utf-8")
+    (sym_repo / ".github" / "track-work.json").symlink_to(outside)
+    assert setup_init.detect_repo_track_work(sym_repo) is False
+
+    # Existing custom tracker.kind & custom fleet.trackWork overrides are preserved non-destructively
+    tw_repo = tmp_path / "custom_repo"
+    (tw_repo / ".github").mkdir(parents=True)
+    (tw_repo / ".github" / "track-work.json").write_text("{}\n", encoding="utf-8")
+    (tw_repo / ".agents").mkdir()
+    (tw_repo / ".agents" / "orchestration.json").write_text(
+        json.dumps({"tracker": {"kind": "linear"}, "review": {"maxTotalRounds": 7}}) + "\n",
+        encoding="utf-8",
+    )
+    fleet["trackWork"] = {"installed": True, "nodeBinary": "/custom/node", "skillDir": "~/.custom/tw"}
+    fleet_path.write_text(json.dumps(fleet) + "\n", encoding="utf-8")
+    os.chmod(fleet_path, 0o600)
+
+    setup_init.initialize_setup(
+        repo_root=tw_repo,
+        fleet_config_path=fleet_path,
+        extra_bin_dirs=[],
+        skill_roots=[],
+    )
+    orch_after = json.loads((tw_repo / ".agents" / "orchestration.json").read_text(encoding="utf-8"))
+    assert orch_after["tracker"]["kind"] == "linear"
+    assert orch_after["review"]["maxTotalRounds"] == 7
+    assert orch_after["review"]["maxRepairRounds"] == 3
+
+    fleet_after = json.loads(fleet_path.read_text(encoding="utf-8"))
+    assert fleet_after["trackWork"]["nodeBinary"] == "/custom/node"
+    assert fleet_after["trackWork"]["skillDir"] == "~/.custom/tw"
+    assert fleet_after["trackWork"]["hasIssueScript"] is False
+
+
+def test_setup_init_track_work_symlink_policy(
+    non_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tmp_path = non_tmp_dir
+    setup_init = _load_module("chief_of_staff_setup_init_test", "setup_init.py")
+
+    fake_home = tmp_path / "home"
+    fake_tmp = tmp_path / "sys_tmp"
+    fake_home.mkdir()
+    fake_tmp.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("TMPDIR", str(fake_tmp))
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    node_bin = fake_bin / "node"
+    node_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    node_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin))
+
+    # 1. Symlinked standard install root (~/.agents/skills/track-work -> release dir) is ACCEPTED
+    release_dir = fake_home / "releases" / "track-work-v1"
+    (release_dir / "scripts").mkdir(parents=True)
+    (release_dir / "SKILL.md").write_text("# track-work\n", encoding="utf-8")
+    (release_dir / "scripts" / "issue.mjs").write_text("// issue\n", encoding="utf-8")
+    (release_dir / "scripts" / "queue.mjs").write_text("// queue\n", encoding="utf-8")
+
+    agents_skills = fake_home / ".agents" / "skills"
+    agents_skills.mkdir(parents=True)
+    (agents_skills / "track-work").symlink_to(release_dir)
+
+    detected = setup_init.detect_track_work(extra_bin_dirs=[])
+    assert detected == {
+        "installed": True,
+        "nodeBinary": "node",
+        "skillDir": "~/.agents/skills/track-work",
+        "hasIssueScript": True,
+        "hasQueueScript": True,
+    }
+
+    # 2. Leaf .mjs symlink inside release dir is REJECTED
+    evil_script = tmp_path / "evil.mjs"
+    evil_script.write_text("// evil\n", encoding="utf-8")
+    (release_dir / "scripts" / "issue.mjs").unlink()
+    (release_dir / "scripts" / "issue.mjs").symlink_to(evil_script)
+    assert setup_init.detect_track_work(extra_bin_dirs=[])["installed"] is False
+
+    # Restore regular issue.mjs
+    (release_dir / "scripts" / "issue.mjs").unlink()
+    (release_dir / "scripts" / "issue.mjs").write_text("// issue\n", encoding="utf-8")
+
+    # 3. Symlinked install root pointing under TMPDIR is REJECTED
+    tmp_tw = fake_tmp / "tw_in_tmp"
+    (tmp_tw / "scripts").mkdir(parents=True)
+    (tmp_tw / "SKILL.md").write_text("# tw\n", encoding="utf-8")
+    (tmp_tw / "scripts" / "issue.mjs").write_text("// issue\n", encoding="utf-8")
+    (tmp_tw / "scripts" / "queue.mjs").write_text("// queue\n", encoding="utf-8")
+    (agents_skills / "track-work").unlink()
+    (agents_skills / "track-work").symlink_to(tmp_tw)
+    assert setup_init.detect_track_work(extra_bin_dirs=[])["installed"] is False
+
+    # 4. Symlinked install root pointing under Chief-writable state dir is REJECTED
+    chief_tw = fake_home / ".local" / "state" / "skills-ii" / "evil-tw"
+    (chief_tw / "scripts").mkdir(parents=True)
+    (chief_tw / "SKILL.md").write_text("# tw\n", encoding="utf-8")
+    (chief_tw / "scripts" / "issue.mjs").write_text("// issue\n", encoding="utf-8")
+    (chief_tw / "scripts" / "queue.mjs").write_text("// queue\n", encoding="utf-8")
+    (agents_skills / "track-work").unlink()
+    (agents_skills / "track-work").symlink_to(chief_tw)
+    assert setup_init.detect_track_work(extra_bin_dirs=[])["installed"] is False
+
+    # 5. Symlinked repo-vendored .agents/skills/track-work is REJECTED
+    (agents_skills / "track-work").unlink()
+    repo_dir = tmp_path / "vendored_repo"
+    (repo_dir / ".agents" / "skills").mkdir(parents=True)
+    (repo_dir / ".agents" / "skills" / "track-work").symlink_to(release_dir)
+    assert setup_init.detect_track_work(repo_root=repo_dir, extra_bin_dirs=[])["installed"] is False
+
+    # 6. Gemini brain paths (default and env var variants) are REJECTED
+    for profile in ("antigravity", "antigravity-cli", "antigravity-ide"):
+        brain_tw = fake_home / ".gemini" / profile / "brain" / "conv-1" / "track-work"
+        (brain_tw / "scripts").mkdir(parents=True)
+        (brain_tw / "SKILL.md").write_text("# tw\n", encoding="utf-8")
+        (brain_tw / "scripts" / "issue.mjs").write_text("// issue\n", encoding="utf-8")
+        (brain_tw / "scripts" / "queue.mjs").write_text("// queue\n", encoding="utf-8")
+        (agents_skills / "track-work").symlink_to(brain_tw)
+        assert setup_init.detect_track_work(extra_bin_dirs=[])["installed"] is False
+        (agents_skills / "track-work").unlink()
+
+    custom_gem = tmp_path / "custom-gemini"
+    custom_brain_tw = custom_gem / "antigravity" / "brain" / "conv-2" / "track-work"
+    (custom_brain_tw / "scripts").mkdir(parents=True)
+    (custom_brain_tw / "scripts" / "issue.mjs").write_text("// issue\n", encoding="utf-8")
+    (custom_brain_tw / "scripts" / "queue.mjs").write_text("// queue\n", encoding="utf-8")
+    monkeypatch.setenv("AGY_GEMINI_ROOT", str(custom_gem))
+    (agents_skills / "track-work").symlink_to(custom_brain_tw)
+    assert setup_init.detect_track_work(extra_bin_dirs=[])["installed"] is False
+    (agents_skills / "track-work").unlink()
+    monkeypatch.delenv("AGY_GEMINI_ROOT", raising=False)
+
+    # 7. Custom CLAUDE_CONFIG_DIR, CODEX_HOME, and GEMINI_ROOT/AGY_GEMINI_ROOT/GEMINI_HOME/GEMINI_CLI_HOME are honored
+    custom_claude = tmp_path / "custom-claude"
+    custom_codex = tmp_path / "custom-codex"
+    custom_gemini_home = tmp_path / "custom-gem-home"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom_claude))
+    monkeypatch.setenv("CODEX_HOME", str(custom_codex))
+    monkeypatch.setenv("GEMINI_ROOT", str(custom_gemini_home))
+    roots = [r for r, _ in setup_init._default_track_work_skill_roots()]
+    assert custom_claude / "skills" / "track-work" in roots
+    assert custom_codex / "skills" / "track-work" in roots
+    assert custom_gemini_home / "config" / "plugins" / "track-work" in roots

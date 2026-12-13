@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "skills-ii",
+  "description": "Six portable Agent Skills: five coordinated multi-agent workflow skills (executive coordination, orchestration, dispatch, communication, and session forensics) plus standalone agent-skills-refactoring.",
+  "owner": {
+    "name": "Ilia Imerlishvili",
+    "url": "https://github.com/iliaim"
+  },
+  "plugins": [
+    {
+      "name": "skills-ii",
+      "version": "1.0.0",
+      "source": "./",
+      "description": "Six portable Agent Skills: five coordinated multi-agent workflow skills (executive coordination, orchestration, dispatch, communication, and session forensics) plus standalone agent-skills-refactoring.",
+      "author": {
+        "name": "Ilia Imerlishvili",
+        "url": "https://github.com/iliaim"
+      },
+      "homepage": "https://github.com/iliaim/skills_ii",
+      "repository": "https://github.com/iliaim/skills_ii",
+      "license": "MIT",
+      "keywords": [
+        "agents",
+        "orchestration",
+        "chief-of-staff",
+        "dispatch",
+        "multi-agent",
+        "session-investigation",
+        "skill-refactoring"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,351 @@
+{
+  "schema_version": 1,
+  "skills_ii_skills": [
+    "agent-communication",
+    "agent-session-investigation",
+    "chief-of-staff",
+    "dispatch-workers",
+    "orchestrate-agents"
+  ],
+  "external_boundary_skills": [
+    "ask-smart-questions",
+    "track-work"
+  ],
+  "cases": [
+    {
+      "id": "cos-01",
+      "category": "skills_ii",
+      "expected_skill": "chief-of-staff",
+      "confused_with": [
+        "orchestrate-agents",
+        "dispatch-workers"
+      ],
+      "prompt": "Run /setup from this executive session to configure .agents/orchestration.json, the repository overlay, and our fleet defaults across repos.",
+      "rationale": "/setup and executive session configuration belong to chief-of-staff."
+    },
+    {
+      "id": "cos-02",
+      "category": "skills_ii",
+      "expected_skill": "chief-of-staff",
+      "confused_with": [
+        "orchestrate-agents",
+        "agent-communication"
+      ],
+      "prompt": "Give me a /briefing across our three active repositories and open orchestrator streams, highlighting which decisions need my input right now.",
+      "rationale": "/briefing and cross-repository human-turn triage belong to chief-of-staff."
+    },
+    {
+      "id": "cos-03",
+      "category": "skills_ii",
+      "expected_skill": "chief-of-staff",
+      "confused_with": [
+        "orchestrate-agents",
+        "dispatch-workers"
+      ],
+      "prompt": "Act as my headed executive coordinator across the api and web streams, triage the open Decide: items for this turn, and delegate any implementation without editing source code inline.",
+      "rationale": "Headed executive coordination and human-turn Decide: triage belong to chief-of-staff."
+    },
+    {
+      "id": "cos-04",
+      "category": "skills_ii",
+      "expected_skill": "chief-of-staff",
+      "confused_with": [
+        "dispatch-workers",
+        "track-work"
+      ],
+      "prompt": "From the Chief of Staff session, update .agents/orchestration-overlay.md with the new release freeze rules and summarize cross-stream priorities for the team.",
+      "rationale": "Updating .agents/orchestration-overlay.md and cross-stream executive triage belong to chief-of-staff."
+    },
+    {
+      "id": "cos-05",
+      "category": "skills_ii",
+      "expected_skill": "chief-of-staff",
+      "confused_with": [
+        "orchestrate-agents",
+        "ask-smart-questions"
+      ],
+      "prompt": "Coordinate our morning executive triage across the backend, docs, and mobile repositories so I can approve the blocked streams before we dispatch more work.",
+      "rationale": "Multi-repository executive coordination and approval triage belong to chief-of-staff."
+    },
+    {
+      "id": "orch-01",
+      "category": "skills_ii",
+      "expected_skill": "orchestrate-agents",
+      "confused_with": [
+        "dispatch-workers",
+        "chief-of-staff"
+      ],
+      "prompt": "Drain the open issue queue for milestone v2.1 end-to-end: claim ready issues, dispatch workers, run cold reviews, repair any findings, and merge each verified PR.",
+      "rationale": "Multi-run issue queue supervision with maker-reviewer-repair-merge loops belongs to orchestrate-agents."
+    },
+    {
+      "id": "orch-02",
+      "category": "skills_ii",
+      "expected_skill": "orchestrate-agents",
+      "confused_with": [
+        "dispatch-workers"
+      ],
+      "prompt": "Drive issue #42 through a complete maker-reviewer-repair-merge loop until the cold reviewer signs off and all checks are green, even though it is only one issue.",
+      "rationale": "Any multi-run maker-reviewer-repair-merge lifecycle—even for 1 issue—belongs to orchestrate-agents, not dispatch-workers."
+    },
+    {
+      "id": "orch-03",
+      "category": "skills_ii",
+      "expected_skill": "orchestrate-agents",
+      "confused_with": [
+        "dispatch-workers",
+        "agent-communication"
+      ],
+      "prompt": "Supervise this 4-node dependency graph across our Codex and Claude hosts, enforcing dependency gates, concurrency bounds, and stall recovery until all tasks converge.",
+      "rationale": "Dependency graphs, concurrency bounds, and multi-run stall recovery belong to orchestrate-agents."
+    },
+    {
+      "id": "orch-04",
+      "category": "skills_ii",
+      "expected_skill": "orchestrate-agents",
+      "confused_with": [
+        "chief-of-staff",
+        "dispatch-workers"
+      ],
+      "prompt": "Coordinate a two-wave delivery lifecycle where Wave 2 tasks remain blocked until Wave 1 makers, cold reviewers, and repair rounds finish.",
+      "rationale": "Multi-wave gated orchestration across makers, reviewers, and repair cycles belongs to orchestrate-agents."
+    },
+    {
+      "id": "orch-05",
+      "category": "skills_ii",
+      "expected_skill": "orchestrate-agents",
+      "confused_with": [
+        "track-work",
+        "dispatch-workers"
+      ],
+      "prompt": "Execute a repo-queue orchestration tick over the labeled ready issues using our concurrency caps and reserving one fast-lane slot per provider for cold reviews and repairs.",
+      "rationale": "Repo-queue reconciliation ticks with concurrency caps and fast-lane review slots belong to orchestrate-agents."
+    },
+    {
+      "id": "disp-01",
+      "category": "skills_ii",
+      "expected_skill": "dispatch-workers",
+      "confused_with": [
+        "orchestrate-agents",
+        "agent-communication"
+      ],
+      "prompt": "Launch one scoped Codex worker in an isolated git worktree to implement issue #18 and open a PR—single atomic launch only, no review or repair loop.",
+      "rationale": "One atomic launch of a scoped worker with zero loops belongs to dispatch-workers."
+    },
+    {
+      "id": "disp-02",
+      "category": "skills_ii",
+      "expected_skill": "dispatch-workers",
+      "confused_with": [
+        "orchestrate-agents",
+        "agent-session-investigation"
+      ],
+      "prompt": "Spin up a single cold read-only Claude reviewer on PR #91 to audit acceptance criteria once and return its findings without launching follow-up repair rounds.",
+      "rationale": "One atomic cold read-only reviewer launch with zero loops belongs to dispatch-workers."
+    },
+    {
+      "id": "disp-03",
+      "category": "skills_ii",
+      "expected_skill": "dispatch-workers",
+      "confused_with": [
+        "agent-communication",
+        "orchestrate-agents"
+      ],
+      "prompt": "Perform one atomic resume of our paused Antigravity worker on branch feat/cache-headers with the updated acceptance criteria and zero orchestration loops.",
+      "rationale": "One atomic worker resume with zero loops belongs to dispatch-workers."
+    },
+    {
+      "id": "disp-04",
+      "category": "skills_ii",
+      "expected_skill": "dispatch-workers",
+      "confused_with": [
+        "orchestrate-agents",
+        "chief-of-staff"
+      ],
+      "prompt": "Dispatch one scoped Grok worker over SSH to run the benchmark suite in a clean worktree and report its single-run result.",
+      "rationale": "Single-run cross-provider worker dispatch over SSH belongs to dispatch-workers."
+    },
+    {
+      "id": "disp-05",
+      "category": "skills_ii",
+      "expected_skill": "dispatch-workers",
+      "confused_with": [
+        "agent-communication",
+        "orchestrate-agents"
+      ],
+      "prompt": "Explicitly fork completed Codex thread thr-7788 into a separate worker session to prototype an alternative parser without running a multi-run loop.",
+      "rationale": "Explicit history forks into a separate worker belong to dispatch-workers."
+    },
+    {
+      "id": "comm-01",
+      "category": "skills_ii",
+      "expected_skill": "agent-communication",
+      "confused_with": [
+        "agent-session-investigation",
+        "dispatch-workers"
+      ],
+      "prompt": "Inspect existing Codex task 019a4f00-1111-7222-8333-444455556666 by exact ID to verify its live status and confirm whether it still owns /worktrees/billing.",
+      "rationale": "Inspecting an existing task by exact ID for live ownership and status belongs to agent-communication."
+    },
+    {
+      "id": "comm-02",
+      "category": "skills_ii",
+      "expected_skill": "agent-communication",
+      "confused_with": [
+        "dispatch-workers",
+        "orchestrate-agents"
+      ],
+      "prompt": "Send one advisory handoff message to existing Claude session sess-api-402 by exact ID asking for its latest verification output without resetting its worktree.",
+      "rationale": "Messaging an existing task by exact ID belongs to agent-communication."
+    },
+    {
+      "id": "comm-03",
+      "category": "skills_ii",
+      "expected_skill": "agent-communication",
+      "confused_with": [
+        "dispatch-workers",
+        "agent-session-investigation"
+      ],
+      "prompt": "Continue existing idle Codex thread task-queue-019 by exact ID with a follow-up status check after confirming identity correlation.",
+      "rationale": "Continuing an existing idle task by exact ID belongs to agent-communication."
+    },
+    {
+      "id": "comm-04",
+      "category": "skills_ii",
+      "expected_skill": "agent-communication",
+      "confused_with": [
+        "dispatch-workers"
+      ],
+      "prompt": "Start a direct interactive Claude CLI chat session for me to talk with Claude directly (not a scoped worker or cold reviewer).",
+      "rationale": "Explicit user-requested direct interactive Claude CLI chat belongs to agent-communication."
+    },
+    {
+      "id": "comm-05",
+      "category": "skills_ii",
+      "expected_skill": "agent-communication",
+      "confused_with": [
+        "orchestrate-agents",
+        "agent-session-investigation"
+      ],
+      "prompt": "Observe existing automation task auto-sync-09 by exact ID with a bounded wait to see whether its native checkpoint advanced.",
+      "rationale": "Exact-ID bounded observation of an existing automation task belongs to agent-communication."
+    },
+    {
+      "id": "inv-01",
+      "category": "skills_ii",
+      "expected_skill": "agent-session-investigation",
+      "confused_with": [
+        "agent-communication"
+      ],
+      "prompt": "Run read-only, metadata-first forensics on /var/logs/rollout-2026-10-15-task-012.jsonl to determine why a queued message never triggered an edit.",
+      "rationale": "Read-only metadata-first forensics on a named transcript belongs to agent-session-investigation."
+    },
+    {
+      "id": "inv-02",
+      "category": "skills_ii",
+      "expected_skill": "agent-session-investigation",
+      "confused_with": [
+        "agent-communication",
+        "dispatch-workers"
+      ],
+      "prompt": "Corroborate historical transcript session-8841.jsonl using inspect_jsonl.py to check turn_state and verify whether tests actually ran before the worker claimed completion.",
+      "rationale": "Historical transcript corroboration with inspect_jsonl.py belongs to agent-session-investigation."
+    },
+    {
+      "id": "inv-03",
+      "category": "skills_ii",
+      "expected_skill": "agent-session-investigation",
+      "confused_with": [
+        "agent-communication",
+        "orchestrate-agents"
+      ],
+      "prompt": "Perform a read-only post-mortem forensic audit of failed Antigravity session log agy-fail-503.jsonl to diagnose the tool-error loop without contacting or resuming any live task.",
+      "rationale": "Post-mortem forensic audit of a historical log without live task mutation belongs to agent-session-investigation."
+    },
+    {
+      "id": "inv-04",
+      "category": "skills_ii",
+      "expected_skill": "agent-session-investigation",
+      "confused_with": [
+        "agent-communication"
+      ],
+      "prompt": "Inspect metadata of the 40 MB Codex rollout file rollout-044.jsonl in read-only mode to corroborate whether the handoff prompt was echoed or acted upon.",
+      "rationale": "Read-only metadata inspection and historical corroboration of a rollout file belong to agent-session-investigation."
+    },
+    {
+      "id": "ext-tw-01",
+      "category": "external_boundary",
+      "expected_skill": "track-work",
+      "confused_with": [
+        "chief-of-staff",
+        "orchestrate-agents"
+      ],
+      "prompt": "File a new GitHub task issue with acceptance criteria, touch surface, and --parent link using issue.mjs new task, claim it, and log verified closure evidence.",
+      "rationale": "Issue authoring, claiming, and closure evidence belong to external plane track-work, not Skills_II orchestration."
+    },
+    {
+      "id": "ext-tw-02",
+      "category": "external_boundary",
+      "expected_skill": "track-work",
+      "confused_with": [
+        "orchestrate-agents",
+        "chief-of-staff"
+      ],
+      "prompt": "Run queue.mjs --repo org/repo and issue.mjs sweep to audit stale issue claims and close completed tracker items with issue.mjs close.",
+      "rationale": "Tracker queue inspection, stale-claim sweeping, and issue closure belong to external plane track-work."
+    },
+    {
+      "id": "ext-asq-01",
+      "category": "external_boundary",
+      "expected_skill": "ask-smart-questions",
+      "confused_with": [
+        "chief-of-staff"
+      ],
+      "prompt": "Before asking the user to pick a caching architecture, frame the trade-offs into three crisp options with one recommended default and concise impact notes.",
+      "rationale": "Framing user-facing architectural choices and recommended defaults belongs to external plane ask-smart-questions."
+    },
+    {
+      "id": "ext-asq-02",
+      "category": "external_boundary",
+      "expected_skill": "ask-smart-questions",
+      "confused_with": [
+        "chief-of-staff"
+      ],
+      "prompt": "Draft a concise clarification request asking the user to authorize a breaking schema migration, naming the exact choice required and our recommended option.",
+      "rationale": "Structuring a user authorization or clarification request belongs to external plane ask-smart-questions."
+    },
+    {
+      "id": "neg-01",
+      "category": "non_trigger",
+      "expected_skill": "none",
+      "confused_with": [
+        "chief-of-staff",
+        "dispatch-workers"
+      ],
+      "prompt": "Fix the off-by-one bug in src/parser.py and run pytest tests/test_parser.py to confirm the fix.",
+      "rationale": "Routine single-file bug fixing should execute directly without invoking any Skills_II coordination skill."
+    },
+    {
+      "id": "neg-02",
+      "category": "non_trigger",
+      "expected_skill": "none",
+      "confused_with": [
+        "chief-of-staff",
+        "agent-session-investigation"
+      ],
+      "prompt": "Explain the difference between Python's asyncio.gather and asyncio.TaskGroup with a short code example.",
+      "rationale": "Pure conceptual questions must not trigger any Skills_II skill."
+    },
+    {
+      "id": "neg-03",
+      "category": "non_trigger",
+      "expected_skill": "none",
+      "confused_with": [
+        "dispatch-workers",
+        "orchestrate-agents"
+      ],
+      "prompt": "Refactor the format_currency helper in utils/money.ts to handle negative zero and add two unit tests in this turn.",
+      "rationale": "Small in-turn single-file refactoring and unit tests must not trigger multi-agent dispatch or orchestration skills."
+    }
+  ]
+}

@@ -1,632 +1,352 @@
 #!/usr/bin/env python3
-"""Supplementary PreToolUse guard for Chief of Staff read/coordinate-only work.
-
-This bounded command filter is not a shell sandbox. Use the provider's native
-sandbox and permissions for a hard execution boundary.
-"""
+"""Mechanical PreToolUse guard enforcing Chief of Staff read/coordinate-only boundaries."""
 from __future__ import annotations
 
-import json
-import os
-import posixpath
-import shlex
-import sys
+import json, os, posixpath, re, shlex, sys
 from pathlib import Path
 from typing import Any, Mapping
 
 REASON = (
-    "Chief of Staff sessions (SKILLS_II_ROLE=chief) cannot modify project source, "
-    "run builds/tests, or mutate git history directly. Delegate implementation and "
-    "repository changes via `dispatch-workers` or `orchestrate-agents`."
+    "Chief of Staff sessions (SKILLS_II_ROLE=chief) cannot modify project source, run builds/tests, "
+    "or mutate git history directly. Delegate implementation and repository changes via `dispatch-workers` or `orchestrate-agents`."
 )
-_ROLE_ENV_VAR, _CHIEF_ROLE = "SKILLS_II_ROLE", "chief"
-_DARWIN_SYSTEM_SYMLINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})  # nosec B108
-_TRUSTED_SCRIPTS_DIR = posixpath.normpath(str(Path(__file__).resolve().parent))
+_DARWIN_SYS_LINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})  # nosec B108
+_TMP_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")  # nosec B108
+_SYS_BLOCKED = ("/etc", "/usr", "/bin", "/sbin", "/System", "/Library", "/var", "/private/var", *_TMP_ROOTS)  # nosec B108
+_SKILLS_ROOT = posixpath.normpath(str(Path(__file__).resolve().parents[2]))
 _TRUSTED_BIN_DIRS = frozenset({"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"})
-
-# Category-gated PreToolUse model: _DENIED_TOOLS are always blocked, _WRITE_TOOLS are restricted
-# to Chief orchestration/state/brain paths, _SHELL_TOOLS receive bounded inspection, and all other tools pass.
-_WRITE_TOOLS = frozenset({
-    "Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch",
-    "write_to_file", "write_file", "edit_file", "create_file",
-    "replace_file_content", "multi_replace_file_content",
-})
-_SHELL_TOOLS = frozenset({"Bash", "bash", "Shell", "shell", "run_command", "exec_command", "shell_command"})
-_DENIED_TOOLS = frozenset({
-    "write_stdin", "send_command_input", "delete_file", "remove_file", "move_file", "rename_file",
-})
-
-_ALLOWED_REPO_ORCH_FILES = frozenset({".agents/orchestration.json", ".agents/orchestration-overlay.md"})
-_ALLOWED_CONFIG_NAMESPACES = frozenset({"skills-ii", "chief-of-staff"})
-_ALLOWED_GEMINI_PRODUCTS = frozenset({"antigravity", "antigravity-cli", "antigravity-ide"})
-_ALLOWED_CHIEF_SCRIPTS = frozenset({"setup_init.py", "briefing_board.py", "redact.py", "chief_guard.py"})
-
-_READONLY_GIT_SUBCOMMANDS = frozenset({
-    "blame", "cat-file", "check-ignore", "describe", "diff", "for-each-ref", "grep",
-    "log", "ls-files", "ls-tree", "merge-base", "name-rev", "rev-parse", "shortlog",
-    "show", "show-ref", "status",
-})
-_GIT_BRANCH_MUTATING_FLAGS = frozenset({
-    "-c", "-C", "-d", "-D", "-f", "-m", "-M", "--copy", "--delete",
-    "--force", "--move", "--set-upstream-to", "--unset-upstream",
-})
-_GIT_BRANCH_READONLY_FLAGS = frozenset({
-    "-a", "--all", "-l", "--list", "-r", "--remotes", "-v", "-vv", "--verbose",
-    "--show-current", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
-})
-_READONLY_GH_ACTIONS = frozenset({"list", "view", "status", "checks", "diff"})
-_GH_API_MUTATING_FLAGS = frozenset({"-f", "-F", "--field", "--raw-field", "--input"})
-_READONLY_SHELL_COMMANDS = frozenset({
-    "[", "basename", "cat", "cmp", "cut", "date", "diff", "dirname", "echo", "egrep",
-    "false", "fgrep", "file", "find", "grep", "head", "id", "jq", "ls", "md5",
-    "printf", "pwd", "readlink", "realpath", "rg", "sha256sum", "shasum",
-    "sort", "stat", "tail", "test", "tr", "true", "uname", "uniq", "wc", "which", "whoami",
-})
-
+_WRITE_TOOLS = frozenset("Edit Write MultiEdit NotebookEdit apply_patch write_to_file write_file edit_file create_file replace_file_content multi_replace_file_content".split())
+_SHELL_TOOLS = frozenset("Bash bash Shell shell run_command exec_command shell_command".split())
+_DENIED_TOOLS = frozenset("write_stdin send_command_input delete_file remove_file move_file rename_file".split())
+_READONLY_PASSTHROUGH_TOOLS = frozenset(
+    "Read Glob Grep LS WebFetch WebSearch Agent Task TaskOutput TaskStop TodoRead TodoWrite AskUserQuestion Skill ToolSearch "
+    "ListMcpResourcesTool ReadMcpResourceTool EnterPlanMode ExitPlanMode read_file list_dir grep_files find_by_name view_file "
+    "view_file_outline view_code_item grep_search find_files search_files create_thread read_thread wait_threads "
+    "send_message_to_thread fork_thread spawn_agent send_message followup_task wait_agent close_agent request_user_input "
+    "update_plan read_resource list_resources search_web read_url_content invoke_subagent swarm post_message read_board "
+    "swarm_wait ask_question update_focus update_steps schedule manage_task search_marketplace list_plugin_accounts browser_subagent view_content_chunk".split()
+)
+_ALLOWED_REPO_ORCH = frozenset({".agents/orchestration.json", ".agents/orchestration-overlay.md"})
+_ALLOWED_SKILL_SCRIPTS = frozenset(
+    "chief-of-staff/scripts/setup_init.py chief-of-staff/scripts/briefing_board.py chief-of-staff/scripts/chief_journal.py "
+    "chief-of-staff/scripts/redact.py agent-session-investigation/scripts/inspect_jsonl.py orchestrate-agents/scripts/gate_check.py".split()
+)
+_SAFE_INLINE_ENV = frozenset({"LC_ALL", "LANG", "TZ", "NO_COLOR"})
+_RO_GIT_SUBS = frozenset("blame cat-file check-ignore describe diff for-each-ref grep log ls-files ls-tree merge-base name-rev rev-parse shortlog show show-ref status".split())
+_GIT_SAFE_GLOBAL = frozenset({"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs"})
+_GIT_BAD_REST = ("--output", "--ext-diff", "--textconv", "--exec-path", "--git-dir", "--work-tree", "--config-env", "--paginate")
+_GIT_BRANCH_RO = frozenset("-a --all -l --list -r --remotes -v -vv --verbose --show-current --no-color --color -i --ignore-case --contains --no-contains --merged --no-merged --points-at --format --sort".split())
+_GIT_BRANCH_VAL = frozenset({"--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format", "--sort"})
+_GIT_BRANCH_EQ = ("--contains=", "--no-contains=", "--merged=", "--no-merged=", "--points-at=", "--format=", "--sort=", "--color=", "--abbrev=")
+_GIT_CFG_LIST, _GIT_CFG_GET = frozenset({"--list", "-l"}), frozenset({"--get", "--get-all"})
+_GIT_CFG_RO = frozenset("--local --global --system --worktree --show-origin --show-scope --name-only --null -z --includes --no-includes".split())
+_RO_GH_NOUNS = frozenset("issue pr run workflow release repo label milestone project status".split())
+_RO_GH_VERBS, _TW_RO_SUBS = frozenset({"list", "view", "status", "checks", "diff"}), frozenset({"help", "--help", "ready", "claims", "report", "eligible", "sweep", "lease"})
+_RO_SHELL = frozenset("[ basename cat cmp cut date diff dirname echo egrep false fgrep file find grep head id jq ls md5 printf ps pwd readlink realpath rg sed sha256sum shasum sort stat tail test tr true uname uniq wc which whoami".split())
 _PATH_KEYS = ("file_path", "path", "Path", "TargetFile", "target_file", "notebook_path", "destination", "filename")
-_COMMAND_KEYS = ("command", "CommandLine", "cmd", "script")
-
-
-class _QuoteState:
-    """Tracks single-quote, double-quote, and backslash-escape state in POSIX shell text."""
-
-    __slots__ = ("in_single", "in_double", "escaped")
-
-    def __init__(self) -> None:
-        self.in_single = self.in_double = self.escaped = False
-
-    def step(self, ch: str) -> bool:
-        """Advance one character; return True when `ch` is a quote/escape syntax delimiter or escaped."""
-        if self.escaped:
-            self.escaped = False
-            return True
-        if ch == "\\" and not self.in_single:
-            self.escaped = True
-            return True
-        if ch == "'" and not self.in_double:
-            self.in_single = not self.in_single
-            return True
-        if ch == '"' and not self.in_single:
-            self.in_double = not self.in_double
-            return True
-        return False
-
-    @property
-    def unquoted(self) -> bool:
-        return not (self.in_single or self.in_double or self.escaped)
-
-    @property
-    def balanced(self) -> bool:
-        return not (self.in_single or self.in_double or self.escaped)
-
-
-def _home_dir(env: Mapping[str, str] | None) -> str:
-    home = (env if env is not None else os.environ).get("HOME")
-    return (home.rstrip("/") or "/") if home else (str(Path.home()).rstrip("/") or "/")
-
-
-def _norm_posix(path_text: str) -> str:
-    return posixpath.normpath(path_text.replace("\\", "/"))
-
-
-def _has_traversal(raw_path: str) -> bool:
-    return ".." in raw_path.replace("\\", "/").split("/")
-
-
-def _expand_home(raw_path: str, home: str) -> str:
-    return home if raw_path == "~" else (f"{home}/{raw_path[2:]}" if raw_path.startswith("~/") else raw_path)
-
-
-def _is_under_dir(candidate: str, base_dir: str) -> bool:
-    base = base_dir.rstrip("/")
-    return bool(base) and (candidate == base or candidate.startswith(base + "/"))
-
-
-def _has_unsafe_symlink(abs_posix_path: str) -> bool:
-    """Return True if leaf or any non-system ancestor component is a symlink."""
-    target = Path(abs_posix_path)
-    for current in list(reversed(target.parents)) + [target]:
-        try:
-            if current.is_symlink():
-                if (
-                    current != target and sys.platform == "darwin"
-                    and current in _DARWIN_SYSTEM_SYMLINKS and os.lstat(current).st_uid == 0
-                ):
-                    continue
-                return True
-            if current != target and current.exists() and not current.is_dir():
-                return True
-        except OSError:
-            return True
-    return False
-
-
-def _resolve_valid_cwd(cwd: str | None, env: Mapping[str, str] | None) -> str | None:
-    if not isinstance(cwd, str) or not cwd.strip() or "\x00" in cwd or _has_traversal(cwd):
-        return None
-    expanded = _expand_home(cwd.strip(), _home_dir(env))
-    return _norm_posix(expanded) if expanded.startswith("/") else None
-
-
-def _resolve_lexical_path(raw_path: str, cwd: str | None, env: Mapping[str, str] | None) -> str | None:
-    """Resolve raw_path against home/cwd without following symlinks; None on traversal or missing cwd."""
-    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path or _has_traversal(raw_path):
-        return None
-    expanded = _expand_home(raw_path.strip(), _home_dir(env))
-    if expanded.startswith("~"):
-        return None
-    if expanded.startswith("/"):
-        norm = _norm_posix(expanded)
-    elif (cwd_norm := _resolve_valid_cwd(cwd, env)) is not None:
-        norm = _norm_posix(f"{cwd_norm}/{expanded}")
-    else:
-        return None
-    return None if _has_traversal(norm) else norm
-
-
-def _chief_writable_user_roots(env: Mapping[str, str] | None) -> tuple[list[str], list[str]]:
-    source_env, home = (env if env is not None else os.environ), _home_dir(env)
-    cfg_roots, st_roots = [f"{home}/.config"], [f"{home}/.local/state"]
-    for var, target in (("XDG_CONFIG_HOME", cfg_roots), ("XDG_STATE_HOME", st_roots)):
-        if (val := source_env.get(var)) and not _has_traversal(val):
-            target.append(_norm_posix(_expand_home(val, home)))
-    user_roots = [f"{root}/{ns}" for root in cfg_roots + st_roots for ns in _ALLOWED_CONFIG_NAMESPACES]
-    gemini_roots = [f"{home}/.gemini"]
-    for key in ("GEMINI_ROOT", "GEMINI_HOME", "AGY_GEMINI_ROOT"):
-        if (val := source_env.get(key)) and not _has_traversal(val):
-            g_norm = _norm_posix(_expand_home(val, home))
-            gemini_roots.extend((g_norm, f"{g_norm}/.gemini"))
-    return user_roots, [f"{g}/{p}/brain" for g in gemini_roots for p in _ALLOWED_GEMINI_PRODUCTS]
-
-
-def _allowed_chief_path(raw_path: str, cwd: str | None = None, env: Mapping[str, str] | None = None) -> bool:
-    """Return True only for Chief orchestration/state/brain paths without traversal or symlinks."""
-    norm = _resolve_lexical_path(raw_path, cwd=cwd, env=env)
-    if norm is None or _has_unsafe_symlink(norm):
-        return False
-    cwd_norm = _resolve_valid_cwd(cwd, env)
-    if cwd_norm is not None and not _has_unsafe_symlink(cwd_norm) and any(norm == f"{cwd_norm}/{r}" for r in _ALLOWED_REPO_ORCH_FILES):
-        return True
-    user_roots, brain_roots = _chief_writable_user_roots(env)
-    return any(_is_under_dir(norm, root) and norm != root for root in user_roots + brain_roots)
-
-
-def _extract_target_paths(tool_args: Mapping[str, Any]) -> list[str]:
-    containers: list[Mapping[str, Any]] = [tool_args]
-    if isinstance(edits := tool_args.get("edits"), list):
-        containers.extend(item for item in edits if isinstance(item, Mapping))
-    return [val for box in containers for key in _PATH_KEYS if isinstance((val := box.get(key)), str) and val.strip()]
-
-
-def _scan_balanced_parens(text: str, start: int) -> tuple[str, int] | None:
-    """Scan balanced (...) starting at `start` (pointing at '('), respecting quotes/escapes."""
-    depth, i, qs = 1, start + 1, _QuoteState()
-    while i < len(text):
-        ch = text[i]
-        if not qs.step(ch) and qs.unquoted:
-            depth += 1 if ch == "(" else (-1 if ch == ")" else 0)
-            if depth == 0:
-                return (text[start + 1 : i], i + 1)
-        i += 1
-    return None
-
-
-def _scan_backtick(text: str, start: int) -> tuple[str, int] | None:
-    """Scan a `...` command substitution starting at `start` (pointing at '`')."""
-    j, escaped, buf = start + 1, False, []
-    while j < len(text):
-        ch = text[j]
-        if escaped:
-            buf.append(ch)
-            escaped = False
-        elif ch == "\\":
-            escaped = True
-        elif ch == "`":
-            return ("".join(buf), j + 1)
-        else:
-            buf.append(ch)
-        j += 1
-    return None
-
-
-def _extract_substitutions(command: str) -> tuple[bool, list[str]]:
-    """Collect commands inside $(...), `...`, <(...), >(...) including inside double quotes."""
-    inner_cmds: list[str] = []
-    qs, i, n = _QuoteState(), 0, len(command)
-    while i < n:
-        ch = command[i]
-        if not qs.step(ch) and not qs.in_single and not qs.escaped:
-            if ch == "`":
-                scanned = _scan_backtick(command, i)
-            elif (ch == "$" or (not qs.in_double and ch in ("<", ">"))) and i + 1 < n and command[i + 1] == "(":
-                scanned = _scan_balanced_parens(command, i + 1)
-            else:
-                i += 1
-                continue
-            if scanned is None:
-                return (False, [])
-            inner, i = scanned
-            inner_cmds.append(inner)
-            continue
-        i += 1
-    return (True, inner_cmds) if qs.balanced else (False, [])
-
-
-def _split_shell_segments(command: str) -> list[str] | None:
-    """Split a shell command on ;, &&, ||, |, &, newlines outside quotes; None on syntax error."""
-    segments, buf, qs, i, n = [], [], _QuoteState(), 0, len(command)
-    while i < n:
-        ch = command[i]
-        if not qs.step(ch) and qs.unquoted:
-            if ch in ("$", "<", ">") and i + 1 < n and command[i + 1] == "(":
-                scanned = _scan_balanced_parens(command, i + 1)
-                if scanned is None:
-                    return None
-                buf.append(command[i : scanned[1]])
-                i = scanned[1]
-                continue
-            if ch in (";", "\n", "|") or (
-                ch == "&" and (i == 0 or command[i - 1] != ">") and (i + 1 >= n or command[i + 1] != ">")
-            ):
-                if seg := "".join(buf).strip():
-                    segments.append(seg)
-                buf.clear()
-                i += 2 if (ch in ("|", "&") and i + 1 < n and command[i + 1] == ch) else 1
-                continue
-        buf.append(ch)
-        i += 1
-    if not qs.balanced:
-        return None
-    if tail := "".join(buf).strip():
-        segments.append(tail)
-    return segments
-
-
-def _scan_and_strip_redirections(segment: str, cwd: str | None, env: Mapping[str, str] | None) -> str | None:
-    """Validate all unquoted output/read-write redirections (`>`, `>>`, `<>`, `&>`) and strip them."""
-    out, qs, i, n = [], _QuoteState(), 0, len(segment)
-    while i < n:
-        ch = segment[i]
-        if not qs.step(ch) and qs.unquoted:
-            if ch in ("<", ">") and i + 1 < n and segment[i + 1] == "(":
-                scanned = _scan_balanced_parens(segment, i + 1)
-                if scanned is None:
-                    return None
-                out.append(segment[i : scanned[1]])
-                i = scanned[1]
-                continue
-            op_len = 3 if segment.startswith("&>>", i) else (
-                2 if segment.startswith(("<>", "&>", ">>"), i) else (1 if ch == ">" else 0)
-            )
-            if op_len:
-                fd_chars = 0
-                while fd_chars < len(out) and out[-1 - fd_chars].isdigit():
-                    fd_chars += 1
-                if fd_chars and (fd_chars == len(out) or out[-1 - fd_chars].isspace()):
-                    del out[-fd_chars:]
-                j = i + op_len
-                if j < n and segment[j] == "&" and j + 1 < n and (segment[j + 1].isdigit() or segment[j + 1] == "-"):
-                    k = j + 2
-                    while k < n and segment[k].isdigit():
-                        k += 1
-                    out.append(" ")
-                    i = k
-                    continue
-                while j < n and segment[j].isspace():
-                    j += 1
-                t_buf, t_qs = [], _QuoteState()
-                while j < n and not (
-                    not t_qs.step(segment[j]) and t_qs.unquoted and (segment[j].isspace() or segment[j] in "<>&();|")
-                ):
-                    t_buf.append(segment[j])
-                    j += 1
-                raw_target = "".join(t_buf)
-                if not t_qs.balanced or not raw_target or _has_active_expansion(raw_target):
-                    return None
-                try:
-                    unquoted = shlex.split(raw_target)
-                except ValueError:
-                    return None
-                if len(unquoted) != 1:
-                    return None
-                target = unquoted[0]
-                if target.startswith("~") and not (raw_target == "~" or raw_target.startswith("~/")):
-                    return None
-                if target != "/dev/null" and not _allowed_chief_path(target, cwd=cwd, env=env):
-                    return None
-                out.append(" ")
-                i = j
-                continue
-        out.append(ch)
-        i += 1
-    return "".join(out).strip() if qs.balanced else None
-
-
-def _has_active_expansion(segment: str) -> bool:
-    qs = _QuoteState()
-    return any(not qs.step(ch) and not qs.in_single and not qs.escaped and ch in ("$", "`") for ch in segment) or not qs.balanced
-
-
-def _resolve_trusted_executable(raw_exe: str) -> str | None:
-    """Accept only bare command names or binaries in trusted system directories."""
-    if not raw_exe or "\x00" in raw_exe or "\\" in raw_exe or "$" in raw_exe or "`" in raw_exe:
-        return None
-    if "/" not in raw_exe:
-        return raw_exe
-    if _has_traversal(raw_exe):
-        return None
-    norm = _norm_posix(raw_exe)
-    return posixpath.basename(norm) if posixpath.dirname(norm) in _TRUSTED_BIN_DIRS else None
-
-
-def _check_git_tokens(args: list[str]) -> bool:
-    idx = 0
-    while idx < len(args):
-        tok = args[idx]
-        if tok == "-c" or tok.startswith("-c") or tok == "--config-env" or tok.startswith("--config-env="):
-            return False
-        if tok in ("-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"):
-            idx += 2
-        elif tok.startswith("-"):
-            idx += 1
-        else:
-            break
-    if idx >= len(args):
-        return False
-    sub, rest = args[idx], args[idx + 1 :]
-    if any(item == "--output" or item.startswith("--output=") for item in rest):
-        return False
-    if sub in _READONLY_GIT_SUBCOMMANDS:
-        return True
-    if sub == "branch":
-        for pos, item in enumerate(rest):
-            if item in _GIT_BRANCH_MUTATING_FLAGS or item.startswith("--set-upstream"):
-                return False
-            if not item.startswith("-") and item not in _GIT_BRANCH_READONLY_FLAGS:
-                if (rest[pos - 1] if pos > 0 else "") not in ("--contains", "--no-contains", "--merged", "--no-merged", "--points-at"):
-                    return False
-        return True
-    if sub == "worktree":
-        return bool(rest) and rest[0] == "list"
-    if sub == "stash":
-        return bool(rest) and rest[0] in ("list", "show")
-    if sub == "remote":
-        return not rest or rest[0] in ("-v", "--verbose", "show")
-    return sub == "config" and any(flag in rest for flag in ("--get", "--get-all", "--list", "-l"))
-
-
-def _check_gh_tokens(args: list[str]) -> bool:
-    if not args:
-        return False
-    if args[0] == "search":
-        return True
-    if args[0] == "auth":
-        return len(args) >= 2 and args[1] == "status"
-    if args[0] != "api":
-        return len(args) >= 2 and args[1] in _READONLY_GH_ACTIONS
-    idx = 1
-    while idx < len(args):
-        tok = args[idx]
-        if tok in _GH_API_MUTATING_FLAGS or tok.startswith(("-f", "-F", "--field", "--raw-field", "--input")):
-            return False
-        if tok in ("-X", "--method"):
-            if idx + 1 >= len(args) or args[idx + 1].upper() != "GET":
-                return False
-            idx += 2
-            continue
-        if (tok.startswith("-X") and tok[2:].upper() != "GET") or (
-            tok.startswith("--method=") and tok.split("=", 1)[1].upper() != "GET"
-        ):
-            return False
-        idx += 1
-    return True
-
-
-def _is_trusted_chief_script(raw_script: str, cwd: str | None, env: Mapping[str, str] | None) -> tuple[bool, str]:
-    resolved = _resolve_lexical_path(raw_script, cwd=cwd, env=env)
-    if resolved is None or _has_unsafe_symlink(resolved):
-        return (False, "")
-    script_name = posixpath.basename(resolved)
-    if script_name not in _ALLOWED_CHIEF_SCRIPTS:
-        return (False, "")
-    user_roots, brain_roots = _chief_writable_user_roots(env)
-    if any(_is_under_dir(resolved, p) for p in user_roots + brain_roots + ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"]):  # nosec B108
-        return (False, "")
-    trusted_dirs = {_TRUSTED_SCRIPTS_DIR}
-    cwd_norm = _resolve_valid_cwd(cwd, env)
-    if cwd_norm is not None and not _has_unsafe_symlink(cwd_norm):
-        trusted_dirs.update({f"{cwd_norm}/skills/chief-of-staff/scripts", f"{cwd_norm}/.agents/skills/chief-of-staff/scripts"})
-    return (True, script_name) if posixpath.dirname(resolved) in trusted_dirs else (False, "")
-
-
-def _validate_chief_script_flags(
-    script_name: str, script_args: list[str], cwd: str | None, env: Mapping[str, str] | None
-) -> bool:
-    guarded = (
-        ("--snapshot", "--live-bootstrap-file") if script_name == "briefing_board.py"
-        else (("--fleet-config",) if script_name == "setup_init.py" else ())
-    )
-    idx = 0
-    while guarded and idx < len(script_args):
-        tok = script_args[idx]
-        if tok in guarded:
-            if idx + 1 >= len(script_args) or not _allowed_chief_path(script_args[idx + 1], cwd=cwd, env=env):
-                return False
-            idx += 2
-        elif any(tok.startswith(f + "=") for f in guarded):
-            if not _allowed_chief_path(tok.split("=", 1)[1], cwd=cwd, env=env):
-                return False
-            idx += 1
-        else:
-            idx += 1
-    return True
-
-
-def _check_python_tokens(args: list[str], cwd: str | None, env: Mapping[str, str] | None) -> bool:
-    idx = 0
-    while idx < len(args):
-        tok = args[idx]
-        if tok == "-c" or tok.startswith("-c") or tok == "-m":
-            return False
-        if tok in ("-B", "-E", "-I", "-O", "-s", "-S", "-u", "-v"):
-            idx += 1
-        elif tok.startswith("-"):
-            return False
-        else:
-            break
-    if idx >= len(args):
-        return False
-    ok, script_name = _is_trusted_chief_script(args[idx], cwd=cwd, env=env)
-    return ok and _validate_chief_script_flags(script_name, args[idx + 1 :], cwd=cwd, env=env)
-
-
-def _check_sort_tokens(args: list[str]) -> bool:
-    for item in args:
-        if item == "--":
-            break
-        if item in ("-o", "--output") or item.startswith("--output=") or (
-            item.startswith("-") and not item.startswith("--") and "o" in item[1:]
-        ):
-            return False
-    return True
-
-
-def _check_uniq_tokens(args: list[str]) -> bool:
-    positional, idx, after_dd = 0, 0, False
-    while idx < len(args):
-        tok = args[idx]
-        if not after_dd and tok == "--":
-            after_dd = True
-        elif not after_dd and tok in ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"):
-            idx += 1
-        elif after_dd or not tok.startswith("-") or tok == "-":
-            positional += 1
-            if positional > 1:
-                return False
-        idx += 1
-    return True
-
-
-def _check_rg_tokens(args: list[str]) -> bool:
-    for item in args:
-        if item == "--":
-            break
-        if item == "--pre" or item.startswith("--pre="):
-            return False
-    return True
-
-
-def _check_find_tokens(args: list[str]) -> bool:
-    return not any(item in ("-delete", "-fls") or item.startswith(("-exec", "-ok", "-fprint")) for item in args)
-
-
-_SUBCOMMAND_CHECKERS = {
-    "git": _check_git_tokens,
-    "gh": _check_gh_tokens,
-    "sort": _check_sort_tokens,
-    "uniq": _check_uniq_tokens,
-    "rg": _check_rg_tokens,
-    "find": _check_find_tokens,
+_CMD_KEYS = ("command", "CommandLine", "cmd", "script")
+_ENV_RE, _SED_RANGE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=.*$"), re.compile(r"^\d+(?:,(?:\d+|\$))?p$")
+_REPO_SLUG_RE, _HARMLESS_REDIR_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$"), re.compile(r"(?:[12]?>\s*/dev/null|[12]>&[12])(?=$|[\s|&;])")
+_VAR_NEXT = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_{@*#?$!-")
+_SCRIPT_SPECS = {
+    "setup_init.py": ({"--fleet-config"}, {"--repo-root"}, set(), {"-h", "--help"}),
+    "briefing_board.py": ({"--fleet-config", "--snapshot", "--journal", "--cache"}, {"--repo-root"}, {"--state-json", "--format"}, {"-h", "--help", "--collect"}),
+    "chief_journal.py": ({"--journal"}, set(), {"--kind", "--data-json", "--data-file", "--since", "--limit"}, {"-h", "--help", "--data-stdin"}),
+    "gate_check.py": (set(), {"--repo-root"}, {"--base-ref", "--pr-base", "--pr-head", "--expected-head-sha", "--input"}, {"-h", "--help"}),
 }
 
-
-def _is_tokens_allowed(
-    tokens: list[str], cwd: str | None, env: Mapping[str, str] | None, *, has_expansion: bool = False
-) -> bool:
-    if not tokens:
-        return True
-    # Inspect only direct invocations: assignments and env/command wrappers can change
-    # executable resolution or behavior, and are outside this bounded allowlist.
-    exe = _resolve_trusted_executable(tokens[0])
-    if exe is None or (has_expansion and exe not in ("echo", "printf")):
-        return False
-    args = tokens[1:]
-    if exe == "python" or exe.startswith("python3"):
-        return _check_python_tokens(args, cwd=cwd, env=env)
-    checker = _SUBCOMMAND_CHECKERS.get(exe)
-    return checker(args) if checker is not None else exe in _READONLY_SHELL_COMMANDS
-
-
-def _is_segment_allowed(segment: str, cwd: str | None, env: Mapping[str, str] | None) -> bool:
-    if (clean_seg := _scan_and_strip_redirections(segment, cwd=cwd, env=env)) is None:
-        return False
-    if not clean_seg:
-        return True
+def _norm(p: str) -> str: return posixpath.normpath(p.replace("\\", "/"))
+def _has_trav(p: str) -> bool: return ".." in p.replace("\\", "/").split("/")
+def _exp_home(p: str, h: str) -> str: return h if p == "~" else (f"{h}/{p[2:]}" if p.startswith("~/") else p)
+def _under(cand: str, base: str) -> bool:
+    b = base.rstrip("/")
+    return cand == "/" if not b else (cand == b or cand.startswith(b + "/"))
+def _expand_variants(roots: list[str]) -> list[str]:
+    out: list[str] = []
+    for r in roots:
+        if (n := _norm(r)) not in out: out.append(n)
+        try:
+            if (p := Path(n)).exists() and (real := _norm(str(p.resolve()))) not in out: out.append(real)
+        except OSError: pass
+    return out
+def _env_paths(src: Mapping[str, str], keys: tuple[str, ...], home: str) -> list[str]:
+    return [e for k in keys if isinstance(v := src.get(k), str) and v.strip() and "\x00" not in v and not _has_trav(v) and (e := _norm(_exp_home(v.strip(), home))).startswith("/")]
+def _env_roots(env: Mapping[str, str] | None) -> tuple[str, list[str], list[str], list[str]]:
+    src = env if env is not None else os.environ
+    home = (h.rstrip("/") or "/") if (h := src.get("HOME")) else (str(Path.home()).rstrip("/") or "/")
+    gemini = [f"{home}/.gemini"] + [p for g in _env_paths(src, ("AGY_GEMINI_ROOT", "GEMINI_ROOT", "GEMINI_HOME", "GEMINI_CLI_HOME"), home) for p in (g, f"{g}/.gemini")]
+    bases = [f"{home}/.config", f"{home}/.local/state"] + _env_paths(src, ("XDG_CONFIG_HOME", "XDG_STATE_HOME"), home)
+    chief = [f"{b}/{ns}" for b in bases for ns in ("skills-ii", "chief-of-staff")] + [f"{g}/{p}/brain" for g in gemini for p in ("antigravity", "antigravity-cli", "antigravity-ide")]
+    untrusted = _expand_variants(chief + list(_TMP_ROOTS) + _env_paths(src, ("TMPDIR", "TMP", "TEMP"), home))
+    std_cands = [f"{g}/config/plugins" for g in gemini] + [f"{home}/{p}" for p in (".claude/skills", ".codex/skills", ".agents/skills")] + [f"{e}/skills" for e in _env_paths(src, ("CLAUDE_CONFIG_DIR", "CODEX_HOME"), home)]
+    return home, chief, untrusted, [r for r in _expand_variants(std_cands) if not any(_under(r, b) for b in untrusted)]
+def _resolve_path(raw: str | None, cwd: str | None, env: Mapping[str, str] | None) -> str | None:
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or _has_trav(raw): return None
+    if (exp := _exp_home(raw.strip(), _env_roots(env)[0])).startswith("~"): return None
+    norm = _norm(exp) if exp.startswith("/") else (_norm(f"{c}/{exp}") if cwd is not None and (c := _resolve_path(cwd, None, env)) is not None else None)
+    return None if norm is None or _has_trav(norm) else norm
+def _has_symlink(abs_path: str, forbidden: list[str] | None = None, exempt: list[str] | tuple[str, ...] = ()) -> bool:
+    target = Path(abs_path)
+    for cur in list(reversed(target.parents)) + [target]:
+        try:
+            if cur.is_symlink():
+                if cur != target and sys.platform == "darwin" and cur in _DARWIN_SYS_LINKS and os.lstat(cur).st_uid == 0: continue
+                cn = _norm(str(cur))
+                if (forbidden is None or any(_under(cn, r) for r in forbidden)) and not (exempt and any(_under(cn, e) and cn != e for e in exempt)): return True
+            elif cur != target and cur.exists() and not cur.is_dir(): return True
+        except OSError: return True
+    return False
+def _allowed_chief_path(raw_path: str, cwd: str | None = None, env: Mapping[str, str] | None = None) -> bool:
+    if (norm := _resolve_path(raw_path, cwd, env)) is None or _has_symlink(norm): return False
+    if (cn := _resolve_path(cwd, None, env)) is not None and not _has_symlink(cn) and any(norm == f"{cn}/{r}" for r in _ALLOWED_REPO_ORCH): return True
+    return any(_under(norm, r) and norm != r for r in _env_roots(env)[1])
+def _valid_repo_root(raw: str | None, cwd: str | None, env: Mapping[str, str] | None) -> bool:
+    if not raw or (norm := _resolve_path(raw, cwd, env)) is None or _has_symlink(norm): return False
+    home, _, untrusted, _ = _env_roots(env)
+    homes, blocked = _expand_variants([home]), _expand_variants(list(_SYS_BLOCKED)) + untrusted
     try:
-        tokens = shlex.split(clean_seg)
-    except ValueError:
-        return False
-    return _is_tokens_allowed(tokens, cwd=cwd, env=env, has_expansion=_has_active_expansion(clean_seg))
+        p = Path(norm)
+        if not p.is_dir() or p.is_symlink(): return False
+        real = _norm(str(p.resolve(strict=True)))
+    except (OSError, RuntimeError): return False
+    return all(c != "/" and c not in homes and not any(_under(c, b) for b in blocked) for c in (norm, real))
 
+def _scan_shell(cmd: str) -> tuple[list[tuple[str, bool]] | None, str]:
+    if not isinstance(cmd, str) or not cmd.strip() or any(c in cmd for c in ("\x00", "\n", "\r")):
+        return (None, "use single-line read-only commands without newlines or control characters.")
+    segs, buf, in_s, in_d, esc, has_var, i, n = [], [], False, False, False, False, 0, len(cmd)
+    redir_msg = "use Write/Edit on allowed Chief paths instead of shell redirection or substitution."
+    while i < n:
+        ch = cmd[i]
+        if esc: buf.append(ch); esc = False; i += 1; continue
+        if ch == "\\" and not in_s: esc = (not in_d) or (i + 1 < n and cmd[i + 1] in ("$", "`", '"', "\\")); buf.append(ch); i += 1; continue
+        if ch == "'" and not in_d: in_s = not in_s; buf.append(ch); i += 1; continue
+        if ch == '"' and not in_s: in_d = not in_d; buf.append(ch); i += 1; continue
+        if not in_s:
+            if ch == "`" or (ch == "$" and i + 1 < n and (cmd[i + 1] == "(" or (not in_d and cmd[i + 1] in ("'", '"')))): return (None, redir_msg)
+            if ch == "$" and i + 1 < n and cmd[i + 1] == "{":
+                depth, j = 1, i + 2
+                while j < n and depth > 0:
+                    if cmd[j] == "\\": j += 2; continue
+                    if cmd[j] == "{": depth += 1
+                    elif cmd[j] == "}": depth -= 1
+                    elif cmd[j] == "=": return (None, redir_msg)
+                    j += 1
+                if depth != 0: return (None, "unbalanced quotes or trailing operator in shell command.")
+            if ch == "$" and i + 1 < n and cmd[i + 1] in _VAR_NEXT: has_var = True
+        if not in_s and not in_d:
+            if ch == "#" and (i == 0 or cmd[i - 1] in " \t|&;"): return (None, "shell comments (#) are denied in Chief mode.")
+            if ch in ("(", ")") or cmd.startswith(("<<", "<>", "&>"), i): return (None, redir_msg)
+            if ch == ">" or (ch in ("1", "2") and i + 1 < n and cmd[i + 1] == ">" and (i == 0 or cmd[i - 1] in " \t|&;")):
+                if ch == ">" and i > 0 and cmd[i - 1].isdigit() and (i == 1 or cmd[i - 2] in " \t|&;"): return (None, redir_msg)
+                if m := _HARMLESS_REDIR_RE.match(cmd, i): buf.append(" "); i = m.end(); continue
+                return (None, redir_msg)
+            if ch in ("|", ";") or (ch == "&" and i + 1 < n and cmd[i + 1] == "&"):
+                if not (seg := "".join(buf).strip()): return (None, "malformed shell pipeline or chain.")
+                segs.append((seg, has_var)); buf.clear(); has_var = False
+                i += 2 if (ch in ("|", "&") and i + 1 < n and cmd[i + 1] == ch) else 1; continue
+            if ch == "&": return (None, "background shell execution (&) is denied in Chief mode.")
+        buf.append(ch); i += 1
+    return (None, "unbalanced quotes or trailing operator in shell command.") if in_s or in_d or esc or not (tail := "".join(buf).strip()) else (segs + [(tail, has_var)], "")
 
-def _is_command_allowed(command: str, cwd: str | None, env: Mapping[str, str] | None) -> bool:
-    if not isinstance(command, str) or not command.strip():
-        return False
-    ok_subs, inner_cmds = _extract_substitutions(command)
-    if not ok_subs or any(not _is_command_allowed(inner, cwd=cwd, env=env) for inner in inner_cmds):
-        return False
-    segments = _split_shell_segments(command)
-    return bool(segments) and all(_is_segment_allowed(seg, cwd=cwd, env=env) for seg in segments)
+def _check_git(args: list[str], cwd: str | None, env: Mapping[str, str] | None) -> bool:
+    if args == ["--version"]: return True
+    _, chief, untrusted, _ = _env_roots(env)
+    if (cn := _resolve_path(cwd, None, env)) is not None and any(_under(cn, b) for b in _expand_variants(chief)): return False
+    eff_cwd, i = cwd, 0
+    while i < len(args) and args[i].startswith("-"):
+        t = args[i]
+        if t == "-C" or (t.startswith("-C") and len(t) > 2):
+            tgt = args[i + 1] if t == "-C" and i + 1 < len(args) else (t[2:] if len(t) > 2 else "")
+            if not tgt or (norm := _resolve_path(tgt, eff_cwd, env)) is None or _has_symlink(norm) or any(_under(norm, b) for b in untrusted): return False
+            try:
+                if Path(norm).exists() and any(_under(_norm(str(Path(norm).resolve())), b) for b in untrusted): return False
+            except OSError: return False
+            eff_cwd = norm
+            i += 2 if t == "-C" else 1
+        elif t in _GIT_SAFE_GLOBAL: i += 1
+        else: return False
+    if i >= len(args): return False
+    sub, rest = args[i], args[i + 1 :]
+    if any(t == p or t.startswith(p + "=") for t in rest for p in _GIT_BAD_REST): return False
+    if sub == "grep": return all(not (t.startswith(("-O", "--open-files-in-pager")) or (t.startswith("-") and not t.startswith("--") and "O" in t[1:])) for t in rest[: rest.index("--") if "--" in rest else len(rest)])
+    if sub in _RO_GIT_SUBS: return True
+    if sub == "branch": return all(t in _GIT_BRANCH_RO or t.startswith(_GIT_BRANCH_EQ) or (not t.startswith("-") and k > 0 and rest[k - 1] in _GIT_BRANCH_VAL) for k, t in enumerate(rest))
+    if sub in ("worktree", "stash", "remote"): return (not rest and sub == "remote") or (bool(rest) and rest[0] in {"worktree": ("list",), "stash": ("list", "show"), "remote": ("-v", "--verbose", "show", "get-url")}[sub])
+    if sub != "config": return False
+    list_m, get_m, pos, dd = False, False, 0, False
+    for t in rest:
+        if not dd and t == "--": dd = True
+        elif not dd and t in _GIT_CFG_LIST: list_m = True
+        elif not dd and t in _GIT_CFG_GET: get_m = True
+        elif not dd and t in _GIT_CFG_RO: continue
+        elif not dd and t.startswith("-"): return False
+        else: pos += 1
+    return (list_m and not get_m and pos == 0) or (get_m and not list_m and pos <= 1)
 
+def _check_gh(args: list[str]) -> bool:
+    if not args: return False
+    if args in (["--version"], ["status"]) or args[0] == "search": return True
+    if args[0] == "auth": return len(args) >= 2 and args[1] == "status"
+    if args[0] != "api": return args[0] in _RO_GH_NOUNS and len(args) >= 2 and args[1] in _RO_GH_VERBS
+    rest = args[1:]
+    for k, t in enumerate(rest):
+        if t.startswith(("--field", "--raw-field", "--input")): return False
+        if t == "--method" and (k + 1 >= len(rest) or rest[k + 1].upper() != "GET"): return False
+        if t.startswith("--method=") and t.split("=", 1)[1].upper() != "GET": return False
+        if t.startswith("-") and not t.startswith("--") and any(c in t[1:] for c in ("f", "F", "X")):
+            if not ((t == "-X" and k + 1 < len(rest) and rest[k + 1].upper() == "GET") or t == "-XGET"): return False
+    return True
 
-def _format_decision(is_agy: bool, allowed: bool, reason: str = REASON) -> tuple[int, str]:
-    if is_agy:
-        return (0, json.dumps({"decision": "allow"} if allowed else {"decision": "deny", "reason": reason}))
-    return (0, "") if allowed else (2, reason)
+def _safe_script(resolved: str, cwd: str | None, env: Mapping[str, str] | None, *, allow_std_exempt: bool) -> Path | None:
+    _, _, untrusted, std = _env_roots(env)
+    try:
+        if Path(resolved).is_symlink() or Path(resolved).parent.is_symlink() or any(_under(resolved, p) for p in untrusted) or _has_symlink(resolved, untrusted): return None
+        real = Path(resolved).resolve(strict=True)
+    except (OSError, RuntimeError): return None
+    if not real.is_file() or any(_under(_norm(str(real)), p) for p in untrusted): return None
+    return None if (cn := _resolve_path(cwd, None, env)) is not None and _has_symlink(resolved, _expand_variants([cn]), exempt=std if allow_std_exempt else ()) else real
 
+def _check_script_flags(name: str, args: list[str], cwd: str | None, env: Mapping[str, str] | None) -> bool:
+    if name not in _SCRIPT_SPECS: return True
+    chief_f, repo_f, extra_v, bool_f = _SCRIPT_SPECS[name]
+    val_f, saw_repo, is_help, sub, i = chief_f | repo_f | extra_v, False, False, "", 0
+    while i < len(args):
+        t = args[i]
+        if t in bool_f: is_help = is_help or t in ("-h", "--help"); i += 1
+        elif t in val_f or (t.startswith("--") and t.split("=", 1)[0] in val_f):
+            flag, val = t.split("=", 1) if "=" in t else (t, args[i + 1] if i + 1 < len(args) else "")
+            if not val or ("=" not in t and i + 1 >= len(args)) or (flag in chief_f and not _allowed_chief_path(val, cwd, env)): return False
+            if flag in repo_f:
+                saw_repo = True
+                if not _valid_repo_root(val, cwd, env): return False
+            i += 1 if "=" in t else 2
+        elif name == "chief_journal.py" and i == 0 and t in ("append", "read", "compact"): sub = t; i += 1
+        elif name == "gate_check.py" and i == 0 and t in ("config", "convergence"): sub = t; i += 1
+        else: return False
+    if name == "gate_check.py" and not sub and not is_help: return False
+    if name == "setup_init.py" or (name == "gate_check.py" and sub == "config"):
+        return True if (saw_repo or is_help) else _valid_repo_root(cwd, cwd, env)
+    return True
+
+def _check_python(args: list[str], cwd: str | None, env: Mapping[str, str] | None) -> tuple[bool, str]:
+    i = 0
+    while i < len(args) and args[i] in ("-B", "-E", "-I", "-O", "-s", "-S", "-u", "-v"): i += 1
+    if i >= len(args) or args[i].startswith("-"): return (False, "python -c/-m and unknown interpreter flags are denied in Chief mode.")
+    deny = "safe_exec.py and non-allowlisted scripts are blocked in Chief mode; delegate via dispatch-workers."
+    if (resolved := _resolve_path(args[i], cwd, env)) is None or posixpath.basename(resolved) not in {posixpath.basename(p) for p in _ALLOWED_SKILL_SCRIPTS}: return (False, deny)
+    pkg = {f"{_SKILLS_ROOT}/{rel}" for rel in _ALLOWED_SKILL_SCRIPTS}
+    trusted, untrusted, cn = set(pkg), _env_roots(env)[2], _resolve_path(cwd, None, env)
+    if cn is not None and not _has_symlink(cn) and not any(_under(cn, p) for p in untrusted):
+        try: cr = _norm(str(Path(cn).resolve(strict=True)))
+        except (OSError, RuntimeError): cr = cn
+        trusted.update(f"{cr}/{p}/{rel}" for p in ("skills", ".agents/skills") for rel in _ALLOWED_SKILL_SCRIPTS)
+    try: in_pkg = _norm(str(Path(resolved).resolve(strict=True))) in pkg
+    except (OSError, RuntimeError): in_pkg = False
+    if (real := _safe_script(resolved, cwd, env, allow_std_exempt=in_pkg)) is None or _norm(str(real)) not in trusted: return (False, deny)
+    return (_check_script_flags(real.name, args[i + 1 :], cwd, env), "invalid or disallowed script flag/path for Chief mode.")
+
+def _check_node(args: list[str], cwd: str | None, env: Mapping[str, str] | None) -> tuple[bool, str]:
+    hint = "track-work mutations (new/claim/answer/close/sweep --apply) or non-track-work node runs require delegating to an authorized worker."
+    if not args or args[0].startswith("-") or (resolved := _resolve_path(args[0], cwd, env)) is None or (script := posixpath.basename(resolved)) not in ("queue.mjs", "issue.mjs"): return (False, hint)
+    _, _, untrusted, std = _env_roots(env)
+    in_std = any(resolved == f"{r}/track-work/scripts/{script}" or (_under(resolved, r) and resolved.endswith(f"/skills/track-work/scripts/{script}")) for r in std)
+    cn = _resolve_path(cwd, None, env)
+    in_cwd = cn is not None and not _has_symlink(cn) and not any(_under(cn, p) for p in untrusted) and resolved == f"{cn}/.agents/skills/track-work/scripts/{script}"
+    if not (in_std or in_cwd) or (real := _safe_script(resolved, cwd, env, allow_std_exempt=in_std)) is None or real.name != script or real.parent.name != "scripts": return (False, hint)
+    rest = args[1:]
+    if script == "queue.mjs": return (len(rest) == 2 and rest[0] == "--repo" and bool(_REPO_SLUG_RE.fullmatch(rest[1])), hint)
+    if not rest or rest[0] not in _TW_RO_SUBS or (rest[0] == "sweep" and any(t == "--apply" or t.startswith("--apply=") for t in rest[1:])): return (False, hint)
+    return (False, "track-work `issue.mjs lease` in Chief mode requires both `--metadata` and `--json`.") if rest[0] == "lease" and not ("--metadata" in rest[1:] and "--json" in rest[1:]) else (True, "")
+
+def _check_cli_or_util(exe: str, args: list[str]) -> bool:
+    if exe == "claude":
+        bad = {"-p", "--print", "--resume", "--continue", "--dangerously-skip-permissions", "install", "uninstall", "enable", "disable", "configure", "stop", "kill", "rm", "purge"}
+        return bool(args) and not any(a in bad or a.startswith(("-p", "--resume=", "--permission-mode")) for a in args) and (args in (["--version"], ["-v"]) or args[0] in ("agents", "logs") or (args[0] in ("plugin", "plugins") and len(args) >= 2 and args[1] in ("list", "validate", "details")))
+    if exe == "agy":
+        bad = {"-p", "--print", "--prompt", "-i", "--prompt-interactive", "--conversation", "-r", "--resume", "-c", "--continue", "--dangerously-skip-permissions", "--settings", "--yolo", "install", "uninstall", "enable", "disable", "import", "link", "clean", "compact", "delete", "rm", "create", "remove", "stop", "kill", "reset", "set", "update"}
+        return bool(args) and not any(a in bad or a.startswith(("-p", "-r", "-c", "-i", "--print=", "--prompt=", "--prompt-interactive=", "--conversation=", "--resume=", "--continue=", "--settings=", "--permission-mode", "--dangerously-skip-permissions")) for a in args) and (args in (["--version"], ["-v"]) or args[0] in ("usage", "agents", "agent", "models") or (args[0] == "conversations" and len(args) >= 2 and args[1] == "list") or (args[0] in ("plugin", "plugins") and len(args) >= 2 and args[1] in ("list", "validate", "help")))
+    if exe == "codex":
+        return bool(args) and not any(a in ("-c", "--config", "exec", "resume", "fork", "delete", "archive") or a.startswith(("-c", "--config=")) for a in args) and (args in (["--version"], ["-V"]) or args[0] == "doctor" or (args[0] == "features" and len(args) >= 2 and args[1] in ("list", "help")))
+    if exe == "sed": return len(args) >= 2 and args[0] == "-n" and bool(_SED_RANGE_RE.fullmatch(args[1])) and (len(args) < 3 or args[2] == "--" or all(not t.startswith("-") for t in args[2:]))
+    pre_dd = args[: args.index("--") if "--" in args else len(args)]
+    if exe == "printf": return all(not t.startswith("-") for t in pre_dd)
+    if exe == "sort": return all(not (t in ("-o", "--output", "--compress-program") or t.startswith(("--output=", "--compress-program=")) or (t.startswith("-") and not t.startswith("--") and "o" in t[1:])) for t in pre_dd)
+    if exe == "rg": return all(not (t == "--pre" or t.startswith("--pre=")) for t in pre_dd)
+    if exe == "find": return not any(t in ("-delete", "-fls") or t.startswith(("-exec", "-ok", "-fprint")) for t in args)
+    if exe == "uniq":
+        pos, skip, dd = 0, False, False
+        for t in args:
+            if skip: skip = False
+            elif not dd and t == "--": dd = True
+            elif not dd and t in ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"): skip = True
+            elif dd or not t.startswith("-") or t == "-": pos += 1
+        return pos <= 1
+    return exe in _RO_SHELL
+
+def _check_tokens(tokens: list[str], cwd: str | None, env: Mapping[str, str] | None, *, has_var: bool = False) -> tuple[bool, str]:
+    i = 0
+    while i < len(tokens) and (m := _ENV_RE.match(tokens[i])):
+        if m.group(1) not in _SAFE_INLINE_ENV: return (False, "only LC_ALL, LANG, TZ, and NO_COLOR inline env vars are allowed; omit env/command wrappers.")
+        i += 1
+    if i >= len(tokens): return (False, "empty shell command denied.")
+    raw, args = tokens[i], tokens[i + 1 :]
+    if raw in ("env", "command"): return (False, "only LC_ALL, LANG, TZ, and NO_COLOR inline env vars are allowed; omit env/command wrappers.")
+    if not raw or any(c in raw for c in ("\x00", "\\", "$", "`")): return (False, "untrusted executable path denied.")
+    exe = raw if "/" not in raw else (posixpath.basename(_norm(raw)) if not _has_trav(raw) and posixpath.dirname(_norm(raw)) in _TRUSTED_BIN_DIRS else None)
+    if exe is None or (has_var and exe not in ("echo", "printf")): return (False, "variable expansion on non-echo/printf commands or untrusted executable paths are denied.")
+    if exe == "python" or exe.startswith("python3"): return _check_python(args, cwd, env)
+    if exe == "node": return _check_node(args, cwd, env)
+    if exe == "git": return (_check_git(args, cwd, env), "only read-only git inspection on safe repos is allowed in Chief mode.")
+    if exe == "gh": return (_check_gh(args), "only read-only gh queries on allowlisted nouns are allowed in Chief mode.")
+    return (_check_cli_or_util(exe, args), "run read-only inspection only, or delegate mutations via dispatch-workers / orchestrate-agents.")
+
+def _fmt(is_agy: bool, ok: bool, hint: str = "") -> tuple[int, str]:
+    reason = f"{REASON} Hint: {hint}" if hint else REASON
+    return (0, json.dumps({"decision": "allow"} if ok else {"decision": "deny", "reason": reason})) if is_agy else ((0, "") if ok else (2, reason))
 
 def evaluate(stdin_text: str, env: Mapping[str, str] | None = None) -> tuple[int, str]:
     """Evaluate a PreToolUse hook stdin payload for Chief of Staff role enforcement."""
-    source_env = env if env is not None else os.environ
-    role = str(source_env.get(_ROLE_ENV_VAR, "")).strip().lower()
-    payload: dict[str, Any] | None = None
-    is_agy = False
+    src_env, payload, is_agy = (env if env is not None else os.environ), None, False
     if isinstance(stdin_text, str) and stdin_text.strip():
-        try:
-            parsed = json.loads(stdin_text)
-        except json.JSONDecodeError:
-            parsed = None
-        if isinstance(parsed, dict):
-            payload, is_agy = parsed, "toolCall" in parsed
-
-    if role != _CHIEF_ROLE:
-        return _format_decision(is_agy, True)
-    if payload is None:
-        return (2, REASON)
-
+        try: parsed = json.loads(stdin_text)
+        except json.JSONDecodeError: parsed = None
+        if isinstance(parsed, dict): payload, is_agy = parsed, "toolCall" in parsed
+    if str(src_env.get("SKILLS_II_ROLE", "")).strip().lower() != "chief": return _fmt(is_agy, True)
+    if payload is None: return (2, REASON)
     cwd = val if isinstance((val := payload.get("cwd")), str) and val.strip() else None
     if is_agy:
-        if not isinstance((tc := payload.get("toolCall")), Mapping):
-            return _format_decision(True, False)
+        if not isinstance((tc := payload.get("toolCall")), Mapping): return _fmt(True, False, "malformed toolCall payload denied fail-closed.")
         tool_name, raw_args = str(tc.get("name") or ""), tc.get("args")
     else:
-        tool_name = str(payload.get("tool_name") or payload.get("toolName") or "")
-        raw_args = payload.get("tool_input") or payload.get("toolInput")
-    tool_args: Mapping[str, Any] = raw_args if isinstance(raw_args, Mapping) else {}
-
-    if not tool_name or tool_name in _DENIED_TOOLS:
-        return _format_decision(is_agy, False)
+        tool_name, raw_args = str(payload.get("tool_name") or payload.get("toolName") or ""), (payload.get("tool_input") or payload.get("toolInput"))
+    args: Mapping[str, Any] = raw_args if isinstance(raw_args, Mapping) else {}
+    if not tool_name or tool_name in _DENIED_TOOLS: return _fmt(is_agy, False, "destructive file and interactive stdin tools are blocked in Chief mode.")
     if tool_name in _WRITE_TOOLS:
-        targets = _extract_target_paths(tool_args)
-        return _format_decision(is_agy, bool(targets) and all(_allowed_chief_path(t, cwd=cwd, env=source_env) for t in targets))
+        boxes = [args, *(x for x in (args.get("edits") if isinstance(args.get("edits"), list) else []) if isinstance(x, Mapping))]
+        targets = [v for b in boxes for k in _PATH_KEYS if isinstance((v := b.get(k)), str) and v.strip()]
+        return _fmt(is_agy, bool(targets) and all(_allowed_chief_path(t, cwd, src_env) for t in targets), "use Write/Edit only on .agents/orchestration*, ~/.config/skills-ii/, ~/.local/state/skills-ii/, or brain paths.")
     if tool_name in _SHELL_TOOLS:
-        for list_key in ("argv", "command"):
-            if isinstance((raw_list := tool_args.get(list_key)), list):
-                ok = bool(raw_list) and all(isinstance(x, str) and x != "" for x in raw_list)
-                return _format_decision(is_agy, ok and _is_tokens_allowed(list(raw_list), cwd=cwd, env=source_env))
-        command = next((str(tool_args[k]) for k in _COMMAND_KEYS if isinstance(tool_args.get(k), str) and tool_args[k].strip()), "")
-        return _format_decision(is_agy, _is_command_allowed(command, cwd=cwd, env=source_env))
-    return _format_decision(is_agy, True)
-
+        for lk in ("argv", "command"):
+            if isinstance((rl := args.get(lk)), list):
+                if not rl or not all(isinstance(x, str) and x != "" for x in rl): return _fmt(is_agy, False, "invalid shell argv payload.")
+                return _fmt(is_agy, *_check_tokens(list(rl), cwd, src_env))
+        cmd = next((str(args[k]) for k in _CMD_KEYS if isinstance(args.get(k), str) and args[k].strip()), "")
+        segs, err = _scan_shell(cmd)
+        if segs is None: return _fmt(is_agy, False, err)
+        for seg, has_var in segs:
+            try: lex = shlex.shlex(seg, posix=True, punctuation_chars="|&;"); lex.commenters = ""; tokens = list(lex)
+            except ValueError: return _fmt(is_agy, False, "malformed shell quoting.")
+            ok, hint = _check_tokens(tokens, cwd, src_env, has_var=has_var)
+            if not ok: return _fmt(is_agy, False, hint)
+        return _fmt(is_agy, True)
+    return _fmt(is_agy, True) if tool_name in _READONLY_PASSTHROUGH_TOOLS else _fmt(is_agy, False, "unknown tool denied fail-closed.")
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint reading PreToolUse JSON from stdin."""
     _ = argv
     code, output = evaluate(sys.stdin.read())
-    if output:
-        (sys.stdout if code == 0 else sys.stderr).write(output + "\n")
+    if output: (sys.stdout if code == 0 else sys.stderr).write(output + "\n")
     return code
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

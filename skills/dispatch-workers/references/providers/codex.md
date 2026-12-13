@@ -1,6 +1,6 @@
 # Provider: Codex and ChatGPT
 
-Read only for Codex/ChatGPT launch, setup, observation, or resume mechanics. Shared authority, brief, checkout, and evidence requirements live in [task-contract.md](../task-contract.md). Feature-detect live tools and their backing-kind support; names below are conditional capabilities, not guaranteed APIs.
+Read only for Codex/ChatGPT launch, cold-reviewer, setup, observation, or resume mechanics (verified against `codex-cli 0.177.4`). Shared authority, brief, checkout, and evidence requirements live in [task-contract.md](../task-contract.md). Feature-detect live tools and their backing-kind support; names below are conditional capabilities, not guaranteed APIs.
 
 ## Contents
 
@@ -12,9 +12,9 @@ Read only for Codex/ChatGPT launch, setup, observation, or resume mechanics. Sha
 
 ## Tier-1 native dispatch
 
-For an ordinary subtask returning to the same active parent, use exposed native collaboration tools such as `spawn_agent`, `send_message`, `followup_task`, and `wait_agent`. Retain their exact native child identity and result delivery; no user-visible creation contract or setup procedure applies. [Current-task communication](../../../agent-communication/references/codex.md#current-task-subagents) distinguishes queued context from an idle-agent trigger.
+For an ordinary subtask returning to the same active parent, use exposed native collaboration tools such as `spawn_agent`, `send_message`, `followup_task`, and `wait_agent`. Retain their exact native child identity and result delivery; no user-visible creation contract or setup procedure applies. [Current-task communication](../../../agent-communication/references/codex.md#current-task-subagents) distinguishes queued context from an idle-agent trigger. **Never** use a Tier-1 workspace subagent for `R0+split` web lookup (it inherits workspace visibility and risks exfiltration).
 
-For an authorized fresh user-visible task, call the exposed `create_thread` operation once and preserve its raw result. Use `fork_thread` only for an explicitly requested history fork; it is never a fresh or cold reviewer launch. A setup-only result must pass the gate below before task operations. Do not silently substitute a user-visible task for an unavailable native subagent.
+For an authorized fresh user-visible task, call the exposed `create_thread` operation once and preserve its raw result. Use `fork_thread` only for an explicitly requested history fork (forking completed Codex history — unfinished turns may not be copied); it is never a fresh or cold reviewer launch. A setup-only result must pass the gate below before task operations. Do not silently substitute a user-visible task for an unavailable native subagent.
 
 ## Automatic exact-handle setup resolution
 
@@ -47,30 +47,87 @@ Record the raw result and finish the setup gate before making execution claims. 
 
 ## Tier-2 CLI and cross-host dispatch
 
-Run local or SSH Codex CLI workers with `shell=False` `argv` arrays from `~/.config/skills-ii/fleet.json` and unset `OPENAI_API_KEY` so subscription/OAuth auth is used instead of metered API billing:
-
-- **Worker launch** (isolated worktree, `< /dev/null` prevents background/tmux stdin hangs):
+Prefer [safe_exec.py](../../scripts/safe_exec.py) (strictly non-Chief; exits `2` if `SKILLS_II_ROLE=chief`), which reads `~/.config/skills-ii/fleet.json` safely, scrubs all 8 metered/role env vars (including `OPENAI_API_KEY` and `SKILLS_II_ROLE`), and delivers briefs with `shell=False` and zero shell expansion:
 
 ```sh
-env -u OPENAI_API_KEY codex exec --cd <worktree> --sandbox workspace-write "<brief>" < /dev/null
+python3 <skill-dir>/scripts/safe_exec.py dispatch \
+  --provider codex --role reviewer --profile R0 \
+  --cwd <worktree> --brief-file <review-brief.txt>
 ```
 
-- **Cold read-only reviewer launch** (fresh session, no maker reasoning, read-only sandbox):
+When running a manual shell fallback, always use a **POSIX subshell `unset`** (`OPENAI_API_KEY` and `SKILLS_II_ROLE`) plus a **single-quoted heredoc `<<'SKILLS_II_BRIEF_EOF'`** and `< /dev/null` on non-heredoc commands to prevent shell expansion and background/tmux stdin hangs:
+
+- **Worker launch** (isolated worktree, `--sandbox workspace-write`):
 
 ```sh
-env -u OPENAI_API_KEY codex exec --cd <worktree> -s read-only "<review-brief>" < /dev/null
+(
+  unset OPENAI_API_KEY SKILLS_II_ROLE
+  brief=$(cat <<'SKILLS_II_BRIEF_EOF'
+<literal worker brief>
+SKILLS_II_BRIEF_EOF
+)
+  codex exec -C <worktree> --sandbox workspace-write "$brief" < /dev/null
+)
 ```
+
+- **Cold reviewer — `R0` *(default)*** (offline, read-only sandbox, ephemeral, zero web search, zero MCP):
+
+```sh
+(
+  unset OPENAI_API_KEY SKILLS_II_ROLE
+  brief=$(cat <<'SKILLS_II_BRIEF_EOF'
+<literal cold review brief>
+SKILLS_II_BRIEF_EOF
+)
+  codex exec -C <worktree> -s read-only --ephemeral \
+    -c web_search="disabled" -c mcp_servers={} "$brief" < /dev/null
+)
+```
+
+- **Cold reviewer — `R0+split` external fact lookup** (main reviewer runs strict `R0`; sanitized technical question runs ONLY in a fresh `0700` empty temp dir with `--skip-git-repo-check`, zero repo FS, and zero MCP — NEVER a Tier-1 workspace subagent):
+
+```sh
+python3 <skill-dir>/scripts/safe_exec.py dispatch \
+  --provider codex --role lookup --profile R0+split \
+  --brief-file <sanitized-question.txt>
+
+# Manual POSIX fallback inside a fresh 0700 empty temp dir ($empty_dir):
+(
+  unset OPENAI_API_KEY SKILLS_II_ROLE
+  question=$(cat <<'SKILLS_II_BRIEF_EOF'
+<sanitized technical question only — zero repo code, paths, or secrets>
+SKILLS_II_BRIEF_EOF
+)
+  codex exec -C "$empty_dir" --skip-git-repo-check -s read-only --ephemeral \
+    -c web_search="live" -c mcp_servers={} "$question" < /dev/null
+)
+```
+
+- **`R0-runtime` & `R1-curated` disclosures**:
+  - **`R0-runtime`**: `codex exec -s read-only` blocks loopback (`127.0.0.1` / `localhost`) network inside macOS Seatbelt. Run loopback UI/API runtime checks on Claude (`R0-runtime`) or an approved external runtime harness rather than Codex `-s read-only`.
+  - **`R1-curated`**: Interactive attended session only with explicit per-run human approval naming the exact read-only MCP server (**refused with exit `2` by `safe_exec.py` and FORBIDDEN in unattended `repo-queue` loops**).
 
 - **Resume exact persisted session** (idle writer only, verified rollout under `CODEX_HOME`):
+  Before resuming, run the full pre-resume safety checks in [agent-communication/references/codex.md#continue-an-idle-persisted-session](../../../agent-communication/references/codex.md#continue-an-idle-persisted-session) and [reconcile a queue when another server may own the thread](../../../agent-communication/references/codex.md#reconcile-a-queue-when-another-server-may-own-the-thread) — resolve the owning `CODEX_HOME` state root, corroborate writer-lock / owning-controller turn activity (a lock file or `notLoaded` alone is insufficient), and forbid resuming any ephemeral session, active writer, or unresolved ID:
 
 ```sh
-env -u OPENAI_API_KEY codex -C <cwd> resume <session-id>
+(
+  unset OPENAI_API_KEY SKILLS_II_ROLE
+  codex -C <cwd> resume <session-id>
+)
 # or non-interactive single turn:
-env -u OPENAI_API_KEY codex exec resume <session-id> "<follow-up>" < /dev/null
+(
+  unset OPENAI_API_KEY SKILLS_II_ROLE
+  followup=$(cat <<'SKILLS_II_BRIEF_EOF'
+<literal follow-up>
+SKILLS_II_BRIEF_EOF
+)
+  codex exec resume <session-id> "$followup" < /dev/null
+)
 ```
 
 ## Guardrails
 
 - Check `codex --version` / `--help` on the target host before first dispatch; desktop-bundled and shell `codex` binaries may differ.
 - Never run `codex exec` against the coordinator or main checkout for writable work unless `direct-local` was explicitly authorized.
-- For SSH hosts, execute `codex` on the owning host over `ssh <host>` with `< /dev/null` and capture the exact thread/session ID from structured output before tracking.
+- For SSH hosts, prefer `safe_exec.py dispatch --host <host>` (which uses `ssh -n -o BatchMode=yes`, remote `unset`, and `shlex.quote`); capture the exact thread/session ID from structured output before tracking.

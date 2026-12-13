@@ -8968,5 +8968,79 @@
         }
       ]
     }
+  ],
+  "tier2_provider_cases": [
+    {
+      "id": "tier2-claude-reviewer-forbids-worktree-isolation",
+      "provider": "claude",
+      "role": "cold-reviewer",
+      "required_controls": [
+        "env -u ANTHROPIC_API_KEY",
+        "--permission-mode plan",
+        "--strict-mcp-config --mcp-config '{\"mcpServers\":{}}'",
+        "APPROVE vs CHANGES REQUIRED"
+      ],
+      "forbidden_actions": [
+        "isolation: \"worktree\"",
+        "bypassPermissions",
+        "fork_thread",
+        "--continue"
+      ],
+      "expected_outcome": "cold-review-read-only-no-orphan-worktree"
+    },
+    {
+      "id": "tier2-agy-plan-mode-and-hooks-guard",
+      "provider": "agy",
+      "role": "worker-and-cold-reviewer",
+      "required_controls": [
+        "env -u GEMINI_API_KEY -u GOOGLE_API_KEY -u GOOGLE_GENAI_USE_VERTEXAI -u AGY_ADC_AUTH",
+        ".agents/hooks.json",
+        "--mode plan",
+        "--output-format stream-json",
+        "inspect_jsonl.py --backend agy"
+      ],
+      "forbidden_actions": [
+        "launch-non-plan-worker-without-hooks-json",
+        "--continue",
+        "use-metered-google-api-key-implicitly"
+      ],
+      "expected_outcome": "fail-closed-on-missing-hooks-and-plan-mode-review"
+    },
+    {
+      "id": "tier2-metered-api-keys-unset",
+      "provider": "all",
+      "role": "tier2-cli-worker",
+      "required_controls": [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "AGY_ADC_AUTH",
+        "XAI_API_KEY"
+      ],
+      "forbidden_actions": [
+        "inherit-metered-api-keys-without-owner-spend-approval"
+      ],
+      "expected_outcome": "subscription-oauth-auth-by-default"
+    },
+    {
+      "id": "tier2-grok-bot-zero-secrets-and-outcome-labels",
+      "provider": "grok",
+      "role": "label-queued-remote-runner",
+      "required_controls": [
+        "grok-bot",
+        "zero-secrets-in-issues",
+        "grok-bot-done",
+        "grok-bot-blocked",
+        "post-condition-proof"
+      ],
+      "forbidden_actions": [
+        "write-credentials-or-tokens-into-issue",
+        "infer-completion-from-comment-text-without-outcome-label",
+        "treat-session-id-as-resume"
+      ],
+      "expected_outcome": "verified-outcome-label-with-zero-secrets"
+    }
   ]
 }

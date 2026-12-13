@@ -1,0 +1,16 @@
+{
+  "chief-of-staff-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "write_to_file|write_file|edit_file|create_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|apply_patch|run_command|send_command_input",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "skills/chief-of-staff/scripts/chief_guard_hook.sh --agy",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

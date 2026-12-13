@@ -192,7 +192,8 @@ section.card h2 {
       <div id="updated-at" class="muted"></div>
     </div>
     <div class="meta-row">
-      <span id="mode" class="badge" data-tone="accent" role="status" aria-live="polite">Loading</span>
+      <span id="status-badges" class="meta-row"></span>
+      <span id="mode" class="badge" data-tone="accent" role="status" aria-live="polite">Snapshot (Offline)</span>
     </div>
   </header>
 
@@ -274,6 +275,16 @@ section.card h2 {
       var titleText = typeof item === "string" ? item : (item && (item.title || item.summary || item.id)) || "Attention item";
       head.appendChild(el("span", "item-title", titleText));
       if (item && typeof item === "object") {
+        if (item.stale) {
+          var staleBadge = el("span", "badge", "[stale]");
+          staleBadge.setAttribute("data-tone", "warn");
+          head.appendChild(staleBadge);
+        }
+        if (item.partialCoverage) {
+          var partialBadge = el("span", "badge", "[partial coverage]");
+          partialBadge.setAttribute("data-tone", "warn");
+          head.appendChild(partialBadge);
+        }
         var sev = item.severity || item.priority || item.status;
         if (sev) {
           var badge = el("span", "badge", sev);
@@ -385,6 +396,11 @@ section.card h2 {
         var badge = el("span", "badge", summary);
         badge.setAttribute("data-tone", toneForStatus(status));
         head.appendChild(badge);
+        if (info.stale) {
+          var qStale = el("span", "badge", "[stale]");
+          qStale.setAttribute("data-tone", "warn");
+          head.appendChild(qStale);
+        }
         li.appendChild(head);
 
         if (remaining !== null && cap !== null && cap > 0) {
@@ -407,7 +423,27 @@ section.card h2 {
     container.replaceChildren(list);
   }
 
+  function renderStatusBadges(state) {
+    var badgesEl = document.getElementById("status-badges");
+    if (!badgesEl) {
+      return;
+    }
+    var children = [];
+    if (state && state.stale) {
+      var staleBadge = el("span", "badge", "[stale]");
+      staleBadge.setAttribute("data-tone", "warn");
+      children.push(staleBadge);
+    }
+    if (state && state.partialCoverage) {
+      var partialBadge = el("span", "badge", "[partial coverage]");
+      partialBadge.setAttribute("data-tone", "warn");
+      children.push(partialBadge);
+    }
+    badgesEl.replaceChildren.apply(badgesEl, children);
+  }
+
   function renderState(state) {
+    renderStatusBadges(state);
     renderGoal(state);
     renderAttention(state);
     renderTree(state);
@@ -422,34 +458,15 @@ section.card h2 {
 
   var initialRaw = document.getElementById("briefing-state").textContent || "{}";
   try {
-    renderState(JSON.parse(initialRaw));
+    var parsedState = JSON.parse(initialRaw);
+    renderState(parsedState);
+    var modeLabel = parsedState && typeof parsedState.mode === "string" && parsedState.mode.trim()
+      ? ("Snapshot (" + parsedState.mode.trim() + ")")
+      : "Snapshot (Offline)";
+    setMode(modeLabel, parsedState && (parsedState.stale || parsedState.partialCoverage) ? "warn" : "accent");
   } catch (err) {
     renderState({ goal: "Unable to parse briefing state JSON." });
-  }
-
-  if (location.protocol === "http:" || location.protocol === "https:") {
-    setMode("Connecting...", "warn");
-    var source = new EventSource("./events");
-    source.addEventListener("open", function () {
-      setMode("Live SSE", "ok");
-    });
-    source.addEventListener("message", function (event) {
-      try {
-        renderState(JSON.parse(event.data));
-        setMode("Live SSE", "ok");
-      } catch (err) {
-        setMode("Payload Error", "danger");
-      }
-    });
-    source.addEventListener("error", function () {
-      if (source.readyState === EventSource.CLOSED) {
-        setMode("Disconnected", "danger");
-      } else {
-        setMode("Reconnecting...", "warn");
-      }
-    });
-  } else {
-    setMode("Snapshot (Offline)", "accent");
+    setMode("Snapshot (Error)", "danger");
   }
 })();
 </script>

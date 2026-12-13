@@ -1,0 +1,944 @@
+#!/usr/bin/env python3
+"""Install, link, check, doctor, or uninstall skills-ii across Antigravity, Claude Code, Codex, and universal .agents."""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import stat
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
+    tomllib = None  # type: ignore[assignment]
+
+PLUGIN_NAME = "skills-ii"
+GUARD_HOOK_NEEDLES = ("chief_guard_hook.sh", "chief_guard.py")
+DEFAULT_PROVIDERS = ("antigravity", "claude", "codex")
+ALL_DOCTOR_PROVIDERS = ("antigravity", "claude", "codex", "universal")
+VALID_PROVIDERS = ("all", "antigravity", "claude", "codex", "universal")
+LEGACY_SKILLS = ("delegate-to-thread", "orchestrate-threads")
+ANTIGRAVITY_RUNTIME_ENTRIES = (
+    "plugin.json",
+    "hooks.json",
+    ".codex-plugin/hooks.json",
+    "LICENSE",
+    "README.md",
+    "skills",
+)
+COPY_IGNORE_NAMES = {".git", ".pytest_cache", "__pycache__", ".venv", ".DS_Store"}
+
+
+@dataclass(frozen=True)
+class TargetSpec:
+    provider: str
+    dest: Path
+    source: Path
+    is_plugin: bool = False
+
+
+@dataclass(frozen=True)
+class DoctorFinding:
+    severity: str  # "error" | "warning"
+    code: str
+    message: str
+    provider: str | None = None
+    path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "severity": self.severity,
+            "code": self.code,
+            "message": self.message,
+        }
+        if self.provider is not None:
+            payload["provider"] = self.provider
+        if self.path is not None:
+            payload["path"] = self.path
+        return payload
+
+
+def discover_skills(repo_root: Path) -> list[Path]:
+    """Discover canonical skill directories containing SKILL.md under skills/."""
+    skills_dir = repo_root / "skills"
+    if not skills_dir.is_dir():
+        raise FileNotFoundError(f"Missing skills directory: {skills_dir}")
+    skills = sorted(
+        entry for entry in skills_dir.iterdir()
+        if entry.is_dir() and (entry / "SKILL.md").is_file()
+    )
+    if not skills:
+        raise FileNotFoundError(f"No skills with SKILL.md found under: {skills_dir}")
+    return skills
+
+
+def parse_providers(raw_values: list[str] | None) -> list[str]:
+    """Parse repeatable or comma-separated --providers values preserving order."""
+    if raw_values is None:
+        return list(DEFAULT_PROVIDERS)
+    selected: list[str] = []
+    for chunk in raw_values:
+        for item in chunk.split(","):
+            name = item.strip().lower()
+            if not name:
+                continue
+            if name not in VALID_PROVIDERS:
+                raise ValueError(f"Unknown provider {name!r}; expected one of: {', '.join(VALID_PROVIDERS)}")
+            expanded = DEFAULT_PROVIDERS if name == "all" else (name,)
+            for prov in expanded:
+                if prov not in selected:
+                    selected.append(prov)
+    if not selected:
+        raise ValueError(f"Empty --providers value; expected one of: {', '.join(VALID_PROVIDERS)}")
+    return selected
+
+
+def _resolve_antigravity_plugins_dir(source_env: dict[str, str] | os._Environ[str]) -> Path:
+    for key in ("AGY_GEMINI_ROOT", "GEMINI_ROOT", "GEMINI_HOME", "GEMINI_CLI_HOME"):
+        raw = (source_env.get(key) or "").strip()
+        if not raw:
+            continue
+        root = Path(raw).expanduser()
+        if root.name == ".gemini":
+            return root / "config" / "plugins"
+        if (root / ".gemini").is_dir() and not (root / "config").is_dir():
+            return root / ".gemini" / "config" / "plugins"
+        return root / "config" / "plugins"
+    return Path("~/.gemini/config/plugins").expanduser()
+
+
+def default_provider_dirs(env: dict[str, str] | None = None) -> dict[str, Path]:
+    """Resolve default destination parent directories per provider."""
+    source_env = env if env is not None else os.environ
+    claude_home = Path((source_env.get("CLAUDE_CONFIG_DIR") or "").strip() or "~/.claude").expanduser()
+    codex_home = Path((source_env.get("CODEX_HOME") or "").strip() or "~/.codex").expanduser()
+    return {
+        "antigravity": _resolve_antigravity_plugins_dir(source_env),
+        "claude": claude_home / "skills",
+        "codex": codex_home / "skills",
+        "universal": Path("~/.agents/skills").expanduser(),
+    }
+
+
+def build_targets(repo_root: Path, providers: list[str], dirs: dict[str, Path]) -> list[TargetSpec]:
+    """Build ordered target specifications for the selected providers."""
+    skills = discover_skills(repo_root)
+    targets: list[TargetSpec] = []
+    for provider in providers:
+        base_dir = dirs[provider]
+        if provider == "antigravity":
+            targets.append(TargetSpec(provider=provider, dest=base_dir / PLUGIN_NAME, source=repo_root, is_plugin=True))
+        else:
+            for skill in skills:
+                targets.append(TargetSpec(provider=provider, dest=base_dir / skill.name, source=skill, is_plugin=False))
+    return targets
+
+
+def _ignore_copy_entries(_src: str, names: list[str]) -> set[str]:
+    return {name for name in names if name in COPY_IGNORE_NAMES or name.endswith((".pyc", ".pyo"))}
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _dest_entry_path(dest: Path) -> Path:
+    """Resolve destination path without following a final symlink leaf."""
+    if dest.is_symlink():
+        return dest.parent.resolve() / dest.name
+    return dest.resolve()
+
+
+def _is_managed_symlink(dest: Path, repo_root: Path) -> bool:
+    """Return True only when symlink `dest` points inside (or directly to) `repo_root`."""
+    raw_target = Path(os.readlink(dest))
+    resolved_target = (raw_target if raw_target.is_absolute() else dest.parent / raw_target).resolve()
+    return resolved_target.is_relative_to(repo_root.resolve())
+
+
+def _check_no_overlap(dest: Path, source: Path, repo_root: Path) -> None:
+    """Reject self-overwrite or parent/child path overlap even when --force is passed."""
+    dest_entry = _dest_entry_path(dest)
+    for protected in (source.resolve(), repo_root.resolve()):
+        if (
+            dest_entry == protected
+            or protected.is_relative_to(dest_entry)
+            or dest_entry.is_relative_to(protected)
+        ):
+            raise RuntimeError(
+                f"Refusing to modify target {dest} because it overlaps source path {protected}"
+            )
+
+
+def _validate_targets(
+    targets: list[TargetSpec], repo_root: Path, *, uninstall: bool, force: bool
+) -> None:
+    """Pre-validate all targets before touching disk so conflicts fail atomically."""
+    verb = "remove" if uninstall else "overwrite"
+    seen_dests: dict[Path, str] = {}
+    for spec in targets:
+        _check_no_overlap(spec.dest, spec.source, repo_root)
+        dest_key = spec.dest.parent.resolve() / spec.dest.name
+        if dest_key in seen_dests:
+            raise RuntimeError(
+                f"Conflicting target path {spec.dest} shared by providers "
+                f"{seen_dests[dest_key]!r} and {spec.provider!r}"
+            )
+        seen_dests[dest_key] = spec.provider
+
+        dest = spec.dest
+        if dest.is_symlink():
+            if not _is_managed_symlink(dest, repo_root) and not force:
+                raise RuntimeError(
+                    f"Refusing to {verb} foreign symlink {dest} -> {os.readlink(dest)} without --force"
+                )
+        elif dest.exists():
+            if not force:
+                raise RuntimeError(
+                    f"Refusing to {verb} non-symlink path {dest} without --force"
+                )
+
+
+def _copy_plugin_runtime(source_repo: Path, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    for item_name in ANTIGRAVITY_RUNTIME_ENTRIES:
+        src = source_repo / item_name
+        dst = dest / item_name
+        if not src.exists():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir():
+            shutil.copytree(src, dst, ignore=_ignore_copy_entries)
+        else:
+            shutil.copy2(src, dst)
+
+
+def _install_target(spec: TargetSpec, mode: str, *, dry_run: bool) -> None:
+    dest, source = spec.dest, spec.source.resolve()
+    dest_exists = dest.is_symlink() or dest.exists()
+    if dest_exists:
+        if dry_run:
+            print(f"[dry-run] replace {dest}")
+        else:
+            _remove_path(dest)
+
+    if dry_run:
+        verb = "symlink" if mode == "link" else "copy"
+        print(f"[dry-run] {verb} {dest} <- {source}")
+        return
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if mode == "link":
+        dest.symlink_to(source, target_is_directory=True)
+        print(f"[linked] {spec.provider}: {dest} -> {source}")
+    elif spec.is_plugin:
+        _copy_plugin_runtime(source, dest)
+        print(f"[copied] {spec.provider}: {dest} <- {source} (runtime files)")
+    else:
+        shutil.copytree(source, dest, ignore=_ignore_copy_entries)
+        print(f"[copied] {spec.provider}: {dest} <- {source}")
+
+
+def _uninstall_target(spec: TargetSpec, *, dry_run: bool) -> None:
+    dest = spec.dest
+    if not dest.is_symlink() and not dest.exists():
+        print(f"[absent] {spec.provider}: {dest}")
+        return
+    if dry_run:
+        print(f"[dry-run] remove {dest}")
+        return
+    _remove_path(dest)
+    print(f"[removed] {spec.provider}: {dest}")
+
+
+def _check_target(spec: TargetSpec) -> tuple[bool, str]:
+    dest, expected = spec.dest, spec.source.resolve()
+    if dest.is_symlink():
+        if not dest.exists():
+            return False, f"[broken] {spec.provider}: {dest} -> {os.readlink(dest)}"
+        resolved = dest.resolve()
+        if resolved != expected:
+            return False, f"[mismatch] {spec.provider}: {dest} -> {resolved} (expected {expected})"
+        return True, f"[ok:link] {spec.provider}: {dest} -> {resolved}"
+    if dest.is_dir():
+        if spec.is_plugin:
+            required = ["plugin.json", "hooks.json"]
+            if (expected / ".codex-plugin/hooks.json").is_file():
+                required.append(".codex-plugin/hooks.json")
+            for skill in discover_skills(expected):
+                required.append(f"skills/{skill.name}/SKILL.md")
+            missing = [rel for rel in required if not (dest / rel).is_file()]
+            if missing:
+                return False, f"[incomplete] {spec.provider}: {dest} missing {', '.join(missing)}"
+            return True, f"[ok:copy] {spec.provider}: {dest}"
+        if (dest / "SKILL.md").is_file():
+            return True, f"[ok:copy] {spec.provider}: {dest}"
+        return False, f"[incomplete] {spec.provider}: {dest} missing SKILL.md"
+    if dest.exists():
+        return False, f"[invalid] {spec.provider}: {dest} is not a directory or symlink"
+    return False, f"[missing] {spec.provider}: {dest}"
+
+
+def _load_json_safe(path: Path) -> Any | None:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _load_toml_safe(path: Path) -> dict[str, Any] | None:
+    if tomllib is None or not path.is_file():
+        return None
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _is_skills_ii_plugin_id(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    normalized = value.strip()
+    return normalized == PLUGIN_NAME or normalized.startswith(f"{PLUGIN_NAME}@")
+
+
+def _contains_guard_command(node: Any) -> bool:
+    if isinstance(node, str):
+        return any(needle in node for needle in GUARD_HOOK_NEEDLES)
+    if isinstance(node, list):
+        return any(_contains_guard_command(item) for item in node)
+    if isinstance(node, dict):
+        if node.get("enabled") is False:
+            return False
+        cmd = node.get("command")
+        if isinstance(cmd, str) and any(needle in cmd for needle in GUARD_HOOK_NEEDLES):
+            return True
+        nested = node.get("hooks")
+        if nested is not None and _contains_guard_command(nested):
+            return True
+    return False
+
+
+def _has_pre_tool_use_guard(path: Path) -> bool:
+    data = _load_json_safe(path)
+    if not isinstance(data, dict):
+        return False
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    pre_tool_use = hooks.get("PreToolUse")
+    if not isinstance(pre_tool_use, list):
+        return False
+    return _contains_guard_command(pre_tool_use)
+
+
+def _extract_skills_ii_plugin_ids(data: Any) -> list[str]:
+    """Return active skills-ii plugin IDs from dict-keyed or list-based plugin registries."""
+    if data is None:
+        return []
+    entries = data.get("plugins") if isinstance(data, dict) else data
+    matched: list[str] = []
+
+    if isinstance(entries, dict):
+        for key, value in entries.items():
+            if not _is_skills_ii_plugin_id(key):
+                continue
+            if isinstance(value, list):
+                active = any(
+                    (isinstance(item, dict) and item.get("enabled") is not False)
+                    or (isinstance(item, str) and bool(item.strip()))
+                    or (item is True)
+                    for item in value
+                )
+            elif isinstance(value, dict):
+                active = value.get("enabled") is not False
+            elif isinstance(value, bool):
+                active = value
+            else:
+                active = bool(value)
+            if active:
+                matched.append(key.strip())
+    elif isinstance(entries, list):
+        for item in entries:
+            if isinstance(item, str):
+                if _is_skills_ii_plugin_id(item):
+                    matched.append(item.strip())
+            elif isinstance(item, dict):
+                if item.get("enabled") is False:
+                    continue
+                for field in ("id", "name", "plugin", "pluginId"):
+                    candidate = item.get(field)
+                    if _is_skills_ii_plugin_id(candidate):
+                        matched.append(candidate.strip())
+                        break
+    return matched
+
+
+def _claude_enabled_plugins_map(claude_home: Path) -> dict[str, bool]:
+    merged: dict[str, bool] = {}
+    for settings_name in ("settings.json", "settings.local.json"):
+        data = _load_json_safe(claude_home / settings_name)
+        if not isinstance(data, dict):
+            continue
+        enabled = data.get("enabledPlugins")
+        if isinstance(enabled, dict):
+            for key, value in enabled.items():
+                if isinstance(key, str) and isinstance(value, bool):
+                    merged[key.strip()] = value
+    return merged
+
+
+def _has_claude_settings_hook(claude_home: Path) -> bool:
+    for settings_name in ("settings.json", "settings.local.json"):
+        if _has_pre_tool_use_guard(claude_home / settings_name):
+            return True
+    return False
+
+
+def _has_claude_native_plugin(claude_home: Path) -> bool:
+    plugins_dir = claude_home / "plugins"
+    enabled_map = _claude_enabled_plugins_map(claude_home)
+
+    installed_ids = _extract_skills_ii_plugin_ids(_load_json_safe(plugins_dir / "installed_plugins.json"))
+    if installed_ids:
+        if any(enabled_map.get(pid, True) is not False for pid in installed_ids):
+            return True
+
+    if (plugins_dir / PLUGIN_NAME).is_dir():
+        if enabled_map.get(PLUGIN_NAME, True) is not False:
+            return True
+
+    return False
+
+
+def _has_claude_hook_wiring(claude_skills_dir: Path) -> bool:
+    claude_home = claude_skills_dir.parent
+    return _has_claude_settings_hook(claude_home) or _has_claude_native_plugin(claude_home)
+
+
+def _has_codex_hooks_json(codex_home: Path) -> bool:
+    return _has_pre_tool_use_guard(codex_home / "hooks.json")
+
+
+def _has_codex_native_plugin(codex_home: Path) -> bool:
+    config = _load_toml_safe(codex_home / "config.toml")
+    config_enabled = False
+    config_disabled = False
+    if isinstance(config, dict):
+        plugins_cfg = config.get("plugins")
+        if isinstance(plugins_cfg, dict):
+            saw_match = False
+            for key, value in plugins_cfg.items():
+                if not _is_skills_ii_plugin_id(key):
+                    continue
+                saw_match = True
+                if value is True or (isinstance(value, dict) and value.get("enabled") is True):
+                    config_enabled = True
+                elif value is False or (isinstance(value, dict) and value.get("enabled") is False):
+                    config_disabled = True
+            if saw_match and config_enabled:
+                return True
+            if saw_match and config_disabled:
+                return False
+
+    plugins_dir = codex_home / "plugins"
+    if (plugins_dir / PLUGIN_NAME).is_dir():
+        return True
+
+    cache_dir = plugins_dir / "cache"
+    if (cache_dir / PLUGIN_NAME).is_dir():
+        return True
+    if cache_dir.is_dir():
+        try:
+            for marketplace_dir in sorted(cache_dir.iterdir()):
+                if marketplace_dir.is_dir() and (marketplace_dir / PLUGIN_NAME).is_dir():
+                    return True
+        except OSError:
+            pass
+
+    if plugins_dir.is_dir():
+        try:
+            for manifest in sorted(plugins_dir.glob("*.json")):
+                if _extract_skills_ii_plugin_ids(_load_json_safe(manifest)):
+                    return True
+        except OSError:
+            pass
+
+    return False
+
+
+def _has_codex_hook_wiring(codex_skills_dir: Path) -> bool:
+    codex_home = codex_skills_dir.parent
+    return _has_codex_hooks_json(codex_home) or _has_codex_native_plugin(codex_home)
+
+
+def _run_manifest_sync_check(repo_root: Path) -> tuple[str, DoctorFinding | None]:
+    sync_script = repo_root / "scripts" / "sync_manifests.py"
+    if not sync_script.is_file() or not (repo_root / "plugin.json").is_file():
+        return "skipped", None
+    try:
+        spec = importlib.util.spec_from_file_location("_skills_ii_sync_manifests", sync_script)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Unable to load {sync_script}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        rc, drifted, _diffs = module.sync_manifests(repo_root, check=True)
+    except Exception as exc:  # noqa: BLE001
+        return "error", DoctorFinding(
+            severity="error",
+            code="manifest_drift",
+            message=f"Manifest sync check failed: {exc}",
+            path=str(sync_script),
+        )
+    if rc != 0:
+        return "drifted", DoctorFinding(
+            severity="error",
+            code="manifest_drift",
+            message=(
+                f"Manifest drift detected in {', '.join(drifted)}; "
+                "run `python3 scripts/sync_manifests.py` to synchronize."
+            ),
+            path=str(repo_root / "plugin.json"),
+        )
+    return "ok", None
+
+
+def run_doctor(
+    repo_root: Path,
+    providers: list[str],
+    dirs: dict[str, Path],
+    *,
+    env: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Run read-only diagnostics across skill roots, hooks, symlinks, legacy dirs, and manifests."""
+    source_env = env if env is not None else os.environ
+    findings: list[DoctorFinding] = []
+    canonical_skills = discover_skills(repo_root)
+    canonical_names = [s.name for s in canonical_skills]
+
+    # 1. Inspect installed entries for broken/mismatched symlinks, incomplete installs, and partial roots.
+    installed_by_root: dict[str, dict[str, Path]] = {}
+    for provider in providers:
+        targets = build_targets(repo_root, [provider], dirs)
+        present_skills: dict[str, Path] = {}
+        missing_skills: list[str] = []
+        for spec in targets:
+            exists = spec.dest.is_symlink() or spec.dest.exists()
+            if not exists:
+                if not spec.is_plugin:
+                    missing_skills.append(spec.dest.name)
+                continue
+            ok, message = _check_target(spec)
+            if not ok:
+                if message.startswith("[broken]"):
+                    code = "broken_symlink"
+                elif message.startswith("[mismatch]"):
+                    code = "mismatched_symlink"
+                elif message.startswith("[incomplete]"):
+                    code = "incomplete_install"
+                else:
+                    code = "invalid_install"
+                findings.append(
+                    DoctorFinding(
+                        severity="error",
+                        code=code,
+                        provider=provider,
+                        path=str(spec.dest),
+                        message=message,
+                    )
+                )
+            if spec.is_plugin:
+                if spec.dest.is_dir():
+                    for skill_name in canonical_names:
+                        skill_path = spec.dest / "skills" / skill_name
+                        if skill_path.exists():
+                            present_skills[skill_name] = skill_path
+            else:
+                present_skills[spec.dest.name] = spec.dest
+        installed_by_root[provider] = present_skills
+        if provider != "antigravity" and present_skills and missing_skills:
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="partial_install",
+                    provider=provider,
+                    path=str(dirs[provider]),
+                    message=(
+                        f"{provider} has {len(present_skills)}/{len(canonical_names)} skills-ii skills "
+                        f"installed (missing: {', '.join(missing_skills)})"
+                    ),
+                )
+            )
+
+    # Also check sibling Antigravity standalone skills dir (~/.gemini/config/skills) if distinct.
+    agy_standalone_dir = dirs["antigravity"].parent / "skills" if "antigravity" in providers else None
+    other_resolved_dirs = {
+        dirs[p].resolve() for p in providers if p != "antigravity" and dirs[p].exists()
+    }
+    if (
+        agy_standalone_dir is not None
+        and agy_standalone_dir.is_dir()
+        and agy_standalone_dir.resolve() not in other_resolved_dirs
+    ):
+        installed_by_root["antigravity_standalone"] = {
+            name: agy_standalone_dir / name
+            for name in canonical_names
+            if (agy_standalone_dir / name).is_symlink() or (agy_standalone_dir / name).exists()
+        }
+
+    # 2. Cross-root duplicate skill detection.
+    overlap_pairs = (
+        ("antigravity", "universal", "Antigravity discovers both plugin and ~/.agents/skills"),
+        ("codex", "universal", "Codex discovers both $CODEX_HOME/skills and ~/.agents/skills"),
+        ("claude", "universal", "Skills installed in both $CLAUDE_CONFIG_DIR/skills and ~/.agents/skills"),
+        ("antigravity", "antigravity_standalone", "Antigravity discovers both plugin and standalone skills dir"),
+    )
+    for left, right, detail in overlap_pairs:
+        left_skills = installed_by_root.get(left, {})
+        right_skills = installed_by_root.get(right, {})
+        dups = sorted(set(left_skills) & set(right_skills))
+        if dups:
+            left_root = dirs[left] / PLUGIN_NAME if left == "antigravity" else dirs[left]
+            right_root = agy_standalone_dir if right == "antigravity_standalone" else dirs[right]
+            findings.append(
+                DoctorFinding(
+                    severity="error",
+                    code="duplicate_skill_root",
+                    provider=f"{left}+{right}",
+                    path=f"{left_root} | {right_root}",
+                    message=f"Duplicate skills ({', '.join(dups)}) across {left} ({left_root}) and {right} ({right_root}): {detail}.",
+                )
+            )
+
+    # 3. Legacy removed skill directories.
+    legacy_scan_dirs: list[tuple[str, Path]] = []
+    seen_scan_dirs: set[Path] = set()
+    for provider in providers:
+        candidates = (
+            [dirs["antigravity"].parent / "skills", dirs["antigravity"] / PLUGIN_NAME / "skills"]
+            if provider == "antigravity"
+            else [dirs[provider]]
+        )
+        for cand in candidates:
+            if not cand.is_dir():
+                continue
+            resolved_cand = cand.resolve()
+            if resolved_cand in seen_scan_dirs:
+                continue
+            seen_scan_dirs.add(resolved_cand)
+            legacy_scan_dirs.append((provider, cand))
+
+    for provider, scan_dir in legacy_scan_dirs:
+        for legacy_name in LEGACY_SKILLS:
+            legacy_path = scan_dir / legacy_name
+            if legacy_path.is_symlink() or legacy_path.exists():
+                findings.append(
+                    DoctorFinding(
+                        severity="error",
+                        code="legacy_skill_dir",
+                        provider=provider,
+                        path=str(legacy_path),
+                        message=f"Legacy removed skill '{legacy_name}' found at {legacy_path}; remove it to prevent stale routing.",
+                    )
+                )
+
+    # 4. Guard prerequisites and inactive chief_guard hooks.
+    env_path = source_env["PATH"] if "PATH" in source_env else os.environ.get("PATH", "")
+    if not shutil.which("python3", path=env_path):
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="missing_python3",
+                message="python3 was not found on PATH; chief_guard_hook.sh will fail closed for SKILLS_II_ROLE=chief.",
+            )
+        )
+
+    repo_hook = repo_root / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh"
+    if not repo_hook.is_file():
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="missing_guard_hook",
+                path=str(repo_hook),
+                message=f"Missing chief_guard hook wrapper at {repo_hook}.",
+            )
+        )
+    elif not (repo_hook.stat().st_mode & stat.S_IXUSR):
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="non_executable_guard_hook",
+                path=str(repo_hook),
+                message=f"Hook wrapper is not executable (missing +x): {repo_hook}.",
+            )
+        )
+
+    if "antigravity" in providers:
+        agy_plugin = dirs["antigravity"] / PLUGIN_NAME
+        if agy_plugin.is_dir():
+            inst_hook = agy_plugin / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh"
+            same_as_repo = repo_hook.is_file() and inst_hook.exists() and inst_hook.resolve() == repo_hook.resolve()
+            if not same_as_repo:
+                if not inst_hook.is_file():
+                    findings.append(
+                        DoctorFinding(
+                            severity="error",
+                            code="missing_guard_hook",
+                            provider="antigravity",
+                            path=str(inst_hook),
+                            message=f"Installed Antigravity plugin is missing chief_guard_hook.sh at {inst_hook}.",
+                        )
+                    )
+                elif not (inst_hook.stat().st_mode & stat.S_IXUSR):
+                    findings.append(
+                        DoctorFinding(
+                            severity="error",
+                            code="non_executable_guard_hook",
+                            provider="antigravity",
+                            path=str(inst_hook),
+                            message=f"Installed Antigravity chief_guard_hook.sh is not executable: {inst_hook}.",
+                        )
+                    )
+
+    if "claude" in providers:
+        claude_home = dirs["claude"].parent
+        claude_skills_present = installed_by_root.get("claude", {})
+        claude_native_plugin = _has_claude_native_plugin(claude_home)
+        claude_settings_hook = _has_claude_settings_hook(claude_home)
+        if claude_native_plugin and claude_skills_present:
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="duplicate_plugin_and_skills",
+                    provider="claude",
+                    path=str(dirs["claude"]),
+                    message=(
+                        f"Claude has both a native {PLUGIN_NAME} plugin and bare skill entries "
+                        f"({', '.join(sorted(claude_skills_present))}) in {dirs['claude']}; "
+                        "remove the redundant bare skill symlinks (`python3 scripts/install.py --providers claude --uninstall`) "
+                        "to avoid duplicate skill loading."
+                    ),
+                )
+            )
+        if "chief-of-staff" in claude_skills_present and not (claude_native_plugin or claude_settings_hook):
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="inactive_chief_guard_hook",
+                    provider="claude",
+                    path=str(dirs["claude"]),
+                    message=(
+                        "Claude has a skill-only install without active chief_guard hook wiring; "
+                        "install the native plugin, run Claude with `--plugin-dir .`, or wire chief_guard_hook.sh in settings.json "
+                        "(see skills/chief-of-staff/references/wake-hooks.md)."
+                    ),
+                )
+            )
+
+    if "codex" in providers:
+        codex_home = dirs["codex"].parent
+        codex_skills_present = installed_by_root.get("codex", {})
+        codex_native_plugin = _has_codex_native_plugin(codex_home)
+        codex_hooks_json = _has_codex_hooks_json(codex_home)
+        if codex_native_plugin and codex_skills_present:
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="duplicate_plugin_and_skills",
+                    provider="codex",
+                    path=str(dirs["codex"]),
+                    message=(
+                        f"Codex has both a native {PLUGIN_NAME} plugin and bare skill entries "
+                        f"({', '.join(sorted(codex_skills_present))}) in {dirs['codex']}; "
+                        "remove the redundant bare skill symlinks (`python3 scripts/install.py --providers codex --uninstall`) "
+                        "to avoid duplicate skill loading."
+                    ),
+                )
+            )
+        if "chief-of-staff" in codex_skills_present and not (codex_native_plugin or codex_hooks_json):
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="inactive_chief_guard_hook",
+                    provider="codex",
+                    path=str(dirs["codex"]),
+                    message=(
+                        "Codex has a skill-only install without active chief_guard hook wiring; "
+                        "enable the Codex plugin or wire chief_guard_hook.sh in $CODEX_HOME/hooks.json "
+                        "(see skills/chief-of-staff/references/wake-hooks.md)."
+                    ),
+                )
+            )
+
+    # 5. Manifest sync parity (gracefully skipped when sync_manifests.py is absent).
+    manifest_sync_status, manifest_finding = _run_manifest_sync_check(repo_root)
+    if manifest_finding is not None:
+        findings.append(manifest_finding)
+
+    error_count = sum(1 for item in findings if item.severity == "error")
+    warning_count = sum(1 for item in findings if item.severity == "warning")
+    report = {
+        "healthy": error_count == 0,
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "manifest_sync": manifest_sync_status,
+        "checked_providers": list(providers),
+        "findings": [item.to_dict() for item in findings],
+    }
+    return (0 if error_count == 0 else 1), report
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Install, link, check, doctor, or uninstall skills-ii across AI coding providers."
+    )
+    parser.add_argument(
+        "--providers",
+        action="append",
+        help="Comma-separated or repeatable: all, antigravity, claude, codex, universal (default: all).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("link", "copy"),
+        default="link",
+        help="Install via symlinks for live edits (link) or standalone copies (copy). Default: link.",
+    )
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check", action="store_true", help="Verify installed targets without modifying anything.")
+    action.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run read-only diagnostics for duplicate roots, inactive hooks, broken links, legacy dirs, and manifest drift.",
+    )
+    action.add_argument("--uninstall", action="store_true", help="Remove installed skills-ii entries.")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output (supported with --doctor).",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Print planned filesystem changes without applying them.")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow replacing or removing non-symlink directories or foreign symlinks.",
+    )
+    parser.add_argument(
+        "--antigravity-plugins-dir",
+        type=Path,
+        help="Override Antigravity plugins dir (default: $AGY_GEMINI_ROOT/$GEMINI_ROOT/$GEMINI_HOME or ~/.gemini/config/plugins).",
+    )
+    parser.add_argument("--claude-skills-dir", type=Path, help="Override $CLAUDE_CONFIG_DIR/skills.")
+    parser.add_argument("--codex-skills-dir", type=Path, help="Override $CODEX_HOME/skills.")
+    parser.add_argument("--universal-skills-dir", type=Path, help="Override ~/.agents/skills.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.json and not args.doctor:
+        print("Error: --json is only supported with --doctor.", file=sys.stderr)
+        return 2
+
+    repo_root = Path(__file__).resolve().parent.parent
+    try:
+        if args.doctor and args.providers is None:
+            providers = list(ALL_DOCTOR_PROVIDERS)
+        else:
+            providers = parse_providers(args.providers)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if not args.uninstall and not args.doctor and "universal" in providers:
+        if "antigravity" in providers:
+            print(
+                "Warning: both 'antigravity' (~/.gemini/config/plugins/skills-ii) and "
+                "'universal' (~/.agents/skills/*) are selected; Antigravity discovers both "
+                "locations and will see duplicate skills.",
+                file=sys.stderr,
+            )
+        if "codex" in providers:
+            print(
+                "Warning: both 'codex' ($CODEX_HOME/skills/*) and "
+                "'universal' (~/.agents/skills/*) are selected; Codex discovers both "
+                "locations and will see duplicate skills.",
+                file=sys.stderr,
+            )
+
+    dirs = default_provider_dirs()
+    overrides = {
+        "antigravity": args.antigravity_plugins_dir,
+        "claude": args.claude_skills_dir,
+        "codex": args.codex_skills_dir,
+        "universal": args.universal_skills_dir,
+    }
+    for key, override in overrides.items():
+        if override is not None:
+            dirs[key] = override.expanduser()
+
+    if args.doctor:
+        rc, report = run_doctor(repo_root, providers, dirs)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            for item in report["findings"]:
+                tag = "error" if item["severity"] == "error" else "warn"
+                prov = f" ({item['provider']})" if "provider" in item else ""
+                print(f"[{tag}] {item['code']}{prov}: {item['message']}")
+            status = "OK" if report["healthy"] else "FAILED"
+            print(
+                f"[doctor] {status} "
+                f"({report['error_count']} error(s), {report['warning_count']} warning(s); "
+                f"manifests: {report['manifest_sync']})"
+            )
+        return rc
+
+    targets = build_targets(repo_root, providers, dirs)
+
+    if args.check:
+        all_ok = True
+        for spec in targets:
+            ok, message = _check_target(spec)
+            print(message)
+            if not ok:
+                all_ok = False
+        return 0 if all_ok else 1
+
+    try:
+        _validate_targets(targets, repo_root, uninstall=args.uninstall, force=args.force)
+        for spec in targets:
+            if args.uninstall:
+                _uninstall_target(spec, dry_run=args.dry_run)
+            else:
+                _install_target(spec, args.mode, dry_run=args.dry_run)
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if not args.uninstall:
+        skill_only = [p for p in ("claude", "codex") if p in providers]
+        if skill_only:
+            joined = " and ".join(skill_only)
+            print(
+                f"[note] {joined} skill installs wire skill directories only; chief_guard hooks "
+                "require native plugin mode (e.g. `claude --plugin-dir .`) or manual hook wiring "
+                "(see skills/chief-of-staff/references/wake-hooks.md)."
+            )
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

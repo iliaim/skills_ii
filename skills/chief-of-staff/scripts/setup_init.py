@@ -7,6 +7,7 @@ import copy
 import importlib.util
 import json
 import os
+import posixpath
 import shutil
 import stat
 import sys
@@ -43,12 +44,7 @@ def _default_extra_bin_dirs() -> list[Path]:
     ]
 
 
-def detect_providers(extra_bin_dirs: Sequence[Path] | None = None) -> dict[str, dict[str, Any]]:
-    """Locate provider CLIs across PATH + extra_bin_dirs for the private fleet config.
-
-    Preserve launcher symlinks so upgrades can replace their targets without
-    invalidating the configured executable entrypoint.
-    """
+def _build_search_path(extra_bin_dirs: Sequence[Path] | None = None) -> str:
     raw_path = os.environ.get("PATH", "")
     search_dirs: list[str] = [entry for entry in raw_path.split(os.pathsep) if entry]
     extras = _default_extra_bin_dirs() if extra_bin_dirs is None else list(extra_bin_dirs)
@@ -58,7 +54,12 @@ def detect_providers(extra_bin_dirs: Sequence[Path] | None = None) -> dict[str, 
         if text and text not in seen:
             search_dirs.append(text)
             seen.add(text)
-    search_path = os.pathsep.join(search_dirs)
+    return os.pathsep.join(search_dirs)
+
+
+def detect_providers(extra_bin_dirs: Sequence[Path] | None = None) -> dict[str, dict[str, Any]]:
+    """Detect installed provider CLIs across PATH + extra_bin_dirs, recording only installed/basename."""
+    search_path = _build_search_path(extra_bin_dirs)
 
     detected: dict[str, dict[str, Any]] = {}
     for name in PROVIDER_NAMES:
@@ -70,7 +71,242 @@ def detect_providers(extra_bin_dirs: Sequence[Path] | None = None) -> dict[str, 
     return detected
 
 
-def _default_orchestration_config() -> dict[str, Any]:
+def _is_regular_file_no_symlink(base: Path, *rel_parts: str) -> bool:
+    """Return True iff every component under base is non-symlink and the leaf is a regular file."""
+    current = base
+    try:
+        if current.is_symlink() or not stat.S_ISDIR(os.lstat(current).st_mode):
+            return False
+        for idx, part in enumerate(rel_parts):
+            if part in ("", ".", ".."):
+                return False
+            current = current / part
+            st = os.lstat(current)
+            if stat.S_ISLNK(st.st_mode):
+                return False
+            if idx < len(rel_parts) - 1:
+                if not stat.S_ISDIR(st.st_mode):
+                    return False
+            elif not stat.S_ISREG(st.st_mode):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def detect_repo_track_work(repo_root: Path) -> bool:
+    """Detect whether repo_root contains committed track-work signals (symlink-safe)."""
+    signals = (
+        (".github", "track-work.json"),
+        (".github", "ISSUE_TEMPLATE", "decide.md"),
+        (".github", "ISSUE_TEMPLATE", "verify.md"),
+        (".agents", "skills", "track-work", "SKILL.md"),
+    )
+    return any(_is_regular_file_no_symlink(repo_root, *parts) for parts in signals)
+
+
+_TMP_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")  # nosec B108
+_CHIEF_NAMESPACES = ("skills-ii", "chief-of-staff")
+_GEMINI_ENV_VARS = ("AGY_GEMINI_ROOT", "GEMINI_ROOT", "GEMINI_HOME", "GEMINI_CLI_HOME")
+_GEMINI_BRAIN_PROFILES = ("antigravity", "antigravity-cli", "antigravity-ide")
+
+
+def _norm_path(path_text: str) -> str:
+    return posixpath.normpath(path_text.replace("\\", "/"))
+
+
+def _is_under_dir(candidate: str, base_dir: str) -> bool:
+    base = _norm_path(base_dir).rstrip("/")
+    cand = _norm_path(candidate)
+    return bool(base) and (cand == base or cand.startswith(base + "/"))
+
+
+def _expand_home(raw: str, home: str) -> str:
+    if raw == "~":
+        return home
+    if raw.startswith("~/"):
+        return f"{home}/{raw[2:]}"
+    return raw
+
+
+def _env_abs_paths(keys: Sequence[str], home: str) -> list[str]:
+    out: list[str] = []
+    for key in keys:
+        val = os.environ.get(key, "").strip()
+        if not val or "\x00" in val or ".." in val.replace("\\", "/").split("/"):
+            continue
+        expanded = _norm_path(_expand_home(val, home))
+        if expanded.startswith("/") and expanded not in out:
+            out.append(expanded)
+    return out
+
+
+def _expand_variants(roots: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    for root in roots:
+        norm = _norm_path(root)
+        if norm not in out:
+            out.append(norm)
+        try:
+            p = Path(norm)
+            if p.exists():
+                real = _norm_path(str(p.resolve()))
+                if real not in out:
+                    out.append(real)
+        except OSError:
+            pass
+    return out
+
+
+def _gemini_roots(home: str) -> list[str]:
+    roots: list[str] = [f"{home}/.gemini"]
+    for env_root in _env_abs_paths(_GEMINI_ENV_VARS, home):
+        for cand in (env_root, f"{env_root}/.gemini"):
+            norm = _norm_path(cand)
+            if norm not in roots:
+                roots.append(norm)
+    return roots
+
+
+def _forbidden_track_work_roots() -> list[str]:
+    home = str(Path.home()).rstrip("/") or "/"
+    roots: list[str] = list(_TMP_ROOTS)
+    roots.extend(_env_abs_paths(("TMPDIR", "TMP", "TEMP"), home))
+    cfg_home = os.environ.get("XDG_CONFIG_HOME", "").strip() or f"{home}/.config"
+    state_home = os.environ.get("XDG_STATE_HOME", "").strip() or f"{home}/.local/state"
+    for ns in _CHIEF_NAMESPACES:
+        roots.append(f"{cfg_home}/{ns}")
+        roots.append(f"{state_home}/{ns}")
+        roots.append(f"{home}/.config/{ns}")
+        roots.append(f"{home}/.local/state/{ns}")
+    for gemini_root in _gemini_roots(home):
+        for profile in _GEMINI_BRAIN_PROFILES:
+            roots.append(f"{gemini_root}/{profile}/brain")
+    return _expand_variants(roots)
+
+
+def _default_track_work_skill_roots(repo_root: Path | None = None) -> list[tuple[Path, bool]]:
+    home_str = str(Path.home()).rstrip("/") or "/"
+    home = Path(home_str)
+    roots: list[tuple[Path, bool]] = []
+    seen: set[str] = set()
+
+    def _add(candidate: Path, allow_symlink: bool) -> None:
+        key = _norm_path(os.path.abspath(os.fspath(candidate)))
+        if key not in seen:
+            seen.add(key)
+            roots.append((candidate, allow_symlink))
+
+    _add(home / ".agents" / "skills" / "track-work", True)
+    for custom_claude in _env_abs_paths(("CLAUDE_CONFIG_DIR",), home_str):
+        _add(Path(custom_claude) / "skills" / "track-work", True)
+    _add(home / ".claude" / "skills" / "track-work", True)
+    for custom_codex in _env_abs_paths(("CODEX_HOME",), home_str):
+        _add(Path(custom_codex) / "skills" / "track-work", True)
+    _add(home / ".codex" / "skills" / "track-work", True)
+    for env_gemini in _env_abs_paths(_GEMINI_ENV_VARS, home_str):
+        _add(Path(env_gemini) / "config" / "plugins" / "track-work", True)
+        _add(Path(env_gemini) / ".gemini" / "config" / "plugins" / "track-work", True)
+    _add(home / ".gemini" / "config" / "plugins" / "track-work", True)
+    if repo_root is not None:
+        _add(repo_root / ".agents" / "skills" / "track-work", False)
+    return roots
+
+
+def _format_portable_skill_dir(candidate: Path) -> str:
+    abs_candidate = Path(os.path.abspath(os.fspath(candidate)))
+    home_abs = Path(os.path.abspath(os.fspath(Path.home())))
+    try:
+        rel = abs_candidate.relative_to(home_abs)
+        return f"~/{rel.as_posix()}" if rel.parts else "~"
+    except ValueError:
+        return str(abs_candidate)
+
+
+def _has_forbidden_root(path_text: str, forbidden: Sequence[str]) -> bool:
+    return any(_is_under_dir(path_text, bad_root) for bad_root in forbidden)
+
+
+def detect_track_work(
+    repo_root: Path | None = None,
+    extra_bin_dirs: Sequence[Path] | None = None,
+    skill_roots: Sequence[Path] | None = None,
+) -> dict[str, Any]:
+    """Probe local node binary and track-work skill installation for Tier-2 fleet.json."""
+    search_path = _build_search_path(extra_bin_dirs)
+    node_found = shutil.which("node", path=search_path) is not None if search_path else False
+    forbidden = _forbidden_track_work_roots()
+
+    repo_vendored_abs: Path | None = None
+    if repo_root is not None:
+        repo_vendored_abs = Path(os.path.abspath(os.fspath(repo_root / ".agents" / "skills" / "track-work")))
+
+    if skill_roots is None:
+        candidates = _default_track_work_skill_roots(repo_root)
+    else:
+        candidates = []
+        for root in skill_roots:
+            abs_r = Path(os.path.abspath(os.fspath(root)))
+            allow_sym = repo_vendored_abs is None or abs_r != repo_vendored_abs
+            candidates.append((root, allow_sym))
+
+    for candidate, allow_root_symlink in candidates:
+        if ".." in candidate.parts:
+            continue
+        abs_cand = Path(os.path.abspath(os.fspath(candidate)))
+        try:
+            if not allow_root_symlink:
+                if repo_root is not None:
+                    repo_abs = Path(os.path.abspath(os.fspath(repo_root)))
+                    if (
+                        (repo_abs / ".agents").is_symlink()
+                        or (repo_abs / ".agents" / "skills").is_symlink()
+                        or abs_cand.is_symlink()
+                    ):
+                        continue
+                elif abs_cand.is_symlink():
+                    continue
+                resolved = abs_cand
+            else:
+                resolved = abs_cand.resolve()
+        except OSError:
+            continue
+
+        if _has_forbidden_root(str(abs_cand), forbidden) or _has_forbidden_root(str(resolved), forbidden):
+            continue
+        if not resolved.is_dir():
+            continue
+
+        scripts_dir = resolved / "scripts"
+        if scripts_dir.is_symlink():
+            continue
+        issue_path = scripts_dir / "issue.mjs"
+        queue_path = scripts_dir / "queue.mjs"
+        if issue_path.is_symlink() or queue_path.is_symlink():
+            continue
+
+        has_skill = _is_regular_file_no_symlink(resolved, "SKILL.md")
+        has_issue = _is_regular_file_no_symlink(resolved, "scripts", "issue.mjs")
+        has_queue = _is_regular_file_no_symlink(resolved, "scripts", "queue.mjs")
+        if has_skill or has_issue or has_queue:
+            return {
+                "installed": bool(node_found and (has_issue or has_queue)),
+                "nodeBinary": "node" if node_found else None,
+                "skillDir": _format_portable_skill_dir(abs_cand),
+                "hasIssueScript": has_issue,
+                "hasQueueScript": has_queue,
+            }
+
+    return {
+        "installed": False,
+        "nodeBinary": "node" if node_found else None,
+        "skillDir": None,
+        "hasIssueScript": False,
+        "hasQueueScript": False,
+    }
+
+
+def _default_orchestration_config(tracker_kind: str = "github") -> dict[str, Any]:
     return {
         "schemaVersion": 1,
         "mode": "auto",
@@ -81,7 +317,7 @@ def _default_orchestration_config() -> dict[str, Any]:
             "anchorIssue": None,
         },
         "tracker": {
-            "kind": "github",
+            "kind": tracker_kind,
             "readyCommand": None,
             "claimCommand": None,
             "closeCommand": None,
@@ -90,6 +326,7 @@ def _default_orchestration_config() -> dict[str, Any]:
             "makerChecker": True,
             "policyCommand": None,
             "maxRepairRounds": 3,
+            "maxTotalRounds": 5,
         },
         "merge": {
             "strategy": "--merge",
@@ -101,7 +338,10 @@ def _default_orchestration_config() -> dict[str, Any]:
     }
 
 
-def _default_fleet_config(detected: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _default_fleet_config(
+    detected: dict[str, dict[str, Any]],
+    track_work: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     providers: dict[str, dict[str, Any]] = {}
     for name in PROVIDER_NAMES:
         info = detected[name]
@@ -118,6 +358,13 @@ def _default_fleet_config(detected: dict[str, dict[str, Any]]) -> dict[str, Any]
             }
         },
         "providers": providers,
+        "trackWork": track_work if track_work is not None else {
+            "installed": False,
+            "nodeBinary": None,
+            "skillDir": None,
+            "hasIssueScript": False,
+            "hasQueueScript": False,
+        },
         "observabilityRemoteSinkCommand": None,
     }
 
@@ -196,6 +443,7 @@ def initialize_setup(
     repo_root: Path,
     fleet_config_path: Path | None = None,
     extra_bin_dirs: Sequence[Path] | None = None,
+    skill_roots: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
     """Initialize or non-destructively update repo orchestration.json and private fleet.json."""
     repo_path = Path(os.path.abspath(os.fspath(repo_root)))
@@ -219,13 +467,21 @@ def initialize_setup(
     _reject_symlink(fleet_path, "fleet_config_path")
 
     detected = detect_providers(extra_bin_dirs=extra_bin_dirs)
+    repo_has_track_work = detect_repo_track_work(repo_path)
+    host_track_work = detect_track_work(
+        repo_root=repo_path,
+        extra_bin_dirs=extra_bin_dirs,
+        skill_roots=skill_roots,
+    )
 
-    orch_defaults = _default_orchestration_config()
+    orch_defaults = _default_orchestration_config(
+        tracker_kind="track-work" if repo_has_track_work else "github"
+    )
     existing_orch = _read_existing_json_object(orch_path, ".agents/orchestration.json")
     merged_orch = orch_defaults if existing_orch is None else _deep_merge_defaults(existing_orch, orch_defaults)
     _validate_command_fields(merged_orch, "orchestration")
 
-    fleet_defaults = _default_fleet_config(detected)
+    fleet_defaults = _default_fleet_config(detected, track_work=host_track_work)
     existing_fleet = _read_existing_json_object(fleet_path, "fleet_config_path")
     merged_fleet = fleet_defaults if existing_fleet is None else _deep_merge_defaults(existing_fleet, fleet_defaults)
     _validate_command_fields(merged_fleet, "fleet")
@@ -247,6 +503,7 @@ def initialize_setup(
         "repoConfigPath": str(orch_path),
         "fleetConfigPath": str(fleet_path),
         "providers": detected,
+        "trackWork": host_track_work,
         "orchestration": merged_orch,
         "fleet": merged_fleet,
     }

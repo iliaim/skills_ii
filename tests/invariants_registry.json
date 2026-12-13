@@ -1,0 +1,169 @@
+{
+  "version": 1,
+  "invariants": [
+    {
+      "id": "INV-01",
+      "category": "architecture",
+      "owner": "skills/dispatch-workers/SKILL.md",
+      "summary": "Mutually exclusive lifecycle boundary: dispatch-workers owns 1 atomic launch or resume (0 loops); orchestrate-agents owns any multi-run lifecycle, including single-issue maker-reviewer-repair-merge cycles.",
+      "enforced_by": [
+        "skills/dispatch-workers/tests/test_dispatch_contracts.py",
+        "skills/orchestrate-agents/tests/test_orchestrate_contracts.py"
+      ]
+    },
+    {
+      "id": "INV-02",
+      "category": "security",
+      "owner": "skills/chief-of-staff/SKILL.md",
+      "summary": "Mechanical Chief of Staff boundary: when SKILLS_II_ROLE=chief, source edits, mutating shell/git/tracker commands, inline env hijacks, safe_exec.py, and unrecognized tools fail closed.",
+      "enforced_by": [
+        "skills/chief-of-staff/scripts/chief_guard.py",
+        "skills/chief-of-staff/tests/test_chief_guard.py"
+      ]
+    },
+    {
+      "id": "INV-03",
+      "category": "security",
+      "owner": "skills/chief-of-staff/references/wake-hooks.md",
+      "summary": "Hook fast-path and fail-closed plugin root resolution: non-Chief sessions exit 0 in pure shell without Python; Chief sessions fail closed (exit 2) when plugin root is unset, non-absolute, or missing chief_guard_hook.sh or python3.",
+      "enforced_by": [
+        "skills/chief-of-staff/scripts/chief_guard_hook.sh",
+        "tests/test_packaging_manifests.py"
+      ]
+    },
+    {
+      "id": "INV-04",
+      "category": "security",
+      "owner": "skills/dispatch-workers/SKILL.md",
+      "summary": "Non-Chief execution barrier: safe_exec.py exits 2 immediately when SKILLS_II_ROLE=chief, refuses R1-curated, scrubs all 8 metered/role env vars, and passes briefs via stdin/file/argv with shell=False and zero shell expansion.",
+      "enforced_by": [
+        "skills/dispatch-workers/scripts/safe_exec.py",
+        "skills/dispatch-workers/tests/test_safe_exec.py"
+      ]
+    },
+    {
+      "id": "INV-05",
+      "category": "security",
+      "owner": "skills/dispatch-workers/references/providers/claude.md",
+      "summary": "Zero-exfiltration cold reviewer isolation: default R0 reviews run offline with zero MCP/web tools; R0+split external fact lookups run only as a Tier-2 stateless subprocess in an empty 0700 temp dir (never a Tier-1 workspace subagent); R1-curated is interactive-attended-only.",
+      "enforced_by": [
+        "skills/dispatch-workers/scripts/safe_exec.py",
+        "skills/dispatch-workers/tests/test_dispatch_contracts.py",
+        "skills/dispatch-workers/tests/test_safe_exec.py"
+      ]
+    },
+    {
+      "id": "INV-06",
+      "category": "security",
+      "owner": "skills/orchestrate-agents/references/modes/repo-queue.md",
+      "summary": "Blob-safe trusted orchestration config and exact-SHA merge gate: .agents/orchestration.json is read from base-ref git blob (rejecting 120000 symlinks and uncommitted command arrays), and owner-reserved protected paths or HEAD SHA mismatches block auto-merge fail-closed.",
+      "enforced_by": [
+        "skills/orchestrate-agents/scripts/gate_check.py",
+        "skills/orchestrate-agents/tests/test_gate_check.py"
+      ]
+    },
+    {
+      "id": "INV-07",
+      "category": "security",
+      "owner": "skills/chief-of-staff/SKILL.md",
+      "summary": "Public hygiene and config portability: tracked repository files and Tier-1 .agents/orchestration.json never contain private user home paths, mounted volume paths, private brand tokens, or credentials, and all relative Markdown links resolve on disk.",
+      "enforced_by": [
+        "tests/test_public_hygiene.py",
+        "skills/chief-of-staff/scripts/setup_init.py",
+        "skills/chief-of-staff/tests/test_setup_and_redact.py"
+      ]
+    },
+    {
+      "id": "INV-08",
+      "category": "security",
+      "owner": "skills/chief-of-staff/SKILL.md",
+      "summary": "Executive state privacy and static-only briefing: chief-journal.jsonl and HTML briefing snapshots enforce 0600 permissions, O_NOFOLLOW, secret redaction, strict SHA-256 CSP, and zero localhost HTTP/SSE listeners.",
+      "enforced_by": [
+        "skills/chief-of-staff/scripts/chief_journal.py",
+        "skills/chief-of-staff/scripts/briefing_board.py",
+        "skills/chief-of-staff/tests/test_chief_journal.py",
+        "skills/chief-of-staff/tests/test_briefing_board.py"
+      ]
+    },
+    {
+      "id": "INV-09",
+      "category": "observability",
+      "owner": "skills/chief-of-staff/references/modes.md",
+      "summary": "Bounded parallel briefing collection and display-only stale cache: --collect enforces per-probe timeouts and an 8.0s global wall-clock ceiling, surfaces track-work exit-6 partial coverage visibly, and marks cached fallbacks [stale] strictly as display-only.",
+      "enforced_by": [
+        "skills/chief-of-staff/scripts/briefing_board.py",
+        "skills/chief-of-staff/tests/test_briefing_board.py"
+      ]
+    },
+    {
+      "id": "INV-10",
+      "category": "governance",
+      "owner": "skills/chief-of-staff/references/modes.md",
+      "summary": "Human-turn-only decision authority: owner-reserved Decide: choices are framed via ask-smart-questions, persisted in track-work, and bound strictly from direct interactive human turns.",
+      "enforced_by": [
+        "skills/chief-of-staff/tests/test_chief_contracts.py",
+        "skills/orchestrate-agents/tests/test_orchestrate_contracts.py"
+      ]
+    },
+    {
+      "id": "INV-11",
+      "category": "orchestration",
+      "owner": "skills/orchestrate-agents/SKILL.md",
+      "summary": "Monotonic maker-checker convergence: repair cycles continue only while blocking findings strictly decrease with zero regressions, zero new out-of-scope blocking findings, non-increasing failing tests, and round below maxTotalRounds.",
+      "enforced_by": [
+        "skills/orchestrate-agents/scripts/gate_check.py",
+        "skills/orchestrate-agents/tests/test_gate_check.py"
+      ]
+    },
+    {
+      "id": "INV-12",
+      "category": "orchestration",
+      "owner": "skills/orchestrate-agents/references/modes/repo-queue.md",
+      "summary": "Verified closeout and custody discipline: PRs link issues with Refs #N (never Closes #N), wait metadata uses separate Waiting: and Review by: lines, claim transfers require proven prior-worker termination, and closure follows post-merge verification.",
+      "enforced_by": [
+        "skills/orchestrate-agents/tests/test_orchestrate_contracts.py"
+      ]
+    },
+    {
+      "id": "INV-13",
+      "category": "communication",
+      "owner": "skills/agent-communication/SKILL.md",
+      "summary": "Exact-ID transport and non-fabrication: agent-communication separates task_liveness, observation_health, and progress_changed, never treats a successful send as a newer owner checkpoint, and routes new worker/reviewer launches to dispatch-workers.",
+      "enforced_by": [
+        "skills/agent-communication/scripts/run_behavioral_evals.py",
+        "skills/agent-communication/tests/test_behavioral_evals.py"
+      ]
+    },
+    {
+      "id": "INV-14",
+      "category": "forensics",
+      "owner": "skills/agent-session-investigation/SKILL.md",
+      "summary": "Read-only OOM-bounded transcript forensics: inspect_jsonl.py enforces _BudgetedFile caps, O_NOFOLLOW dir_fd walks, tail-window turn_state classification, mutually exclusive --slice-lines and --tail-bytes > 0, untrusted-content framing, and redaction.",
+      "enforced_by": [
+        "skills/agent-session-investigation/scripts/inspect_jsonl.py",
+        "skills/agent-session-investigation/tests/test_inspect_jsonl.py"
+      ]
+    },
+    {
+      "id": "INV-15",
+      "category": "packaging",
+      "owner": "skills/chief-of-staff/references/wake-hooks.md",
+      "summary": "Single-source manifest sync and installation diagnostics: root plugin.json is synchronized to Claude, Codex, and universal marketplace manifests via sync_manifests.py --check, and install.py --doctor detects duplicate roots, inactive hooks, broken links, and legacy dirs.",
+      "enforced_by": [
+        "scripts/sync_manifests.py",
+        "scripts/install.py",
+        "tests/test_packaging_manifests.py"
+      ]
+    },
+    {
+      "id": "INV-16",
+      "category": "quality",
+      "owner": "skills/chief-of-staff/SKILL.md",
+      "summary": "Skill budget and reference hop-depth hygiene: every skills/*/SKILL.md stays within 5,000 estimated tokens with valid YAML frontmatter, and every bundled reference under skills/*/references/**/*.md is reachable within 2 relative Markdown link hops from its SKILL.md.",
+      "enforced_by": [
+        "tests/test_invariants_registry.py",
+        "skills/chief-of-staff/tests/test_chief_contracts.py"
+      ]
+    }
+  ]
+}

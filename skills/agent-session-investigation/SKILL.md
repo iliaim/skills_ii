@@ -1,6 +1,6 @@
 ---
 name: agent-session-investigation
-description: Investigate what happened in named agent sessions using read-only, metadata-first inspection, bounded historical evidence and fresh corroboration. Use for session forensics or root-cause retrospectives; route live task contact and continuation to agent-communication. Not for contacting, continuing, or modifying live sessions (use agent-communication or dispatch-workers).
+description: Use for read-only, metadata-first forensics and historical corroboration of named agent session transcripts and logs; Not for contacting, continuing, or modifying live tasks (use agent-communication), launching workers or cold reviewers (use dispatch-workers), or multi-run supervision (use orchestrate-agents).
 license: MIT
 ---
 
@@ -40,17 +40,23 @@ Claude/Codex/Antigravity JSONL source, resolve this skill's directory (`<skill-d
 
 ```sh
 python3 <skill-dir>/scripts/inspect_jsonl.py /absolute/selected.jsonl --backend codex
+# Tail-window turn_state for >16 MB transcripts (default 4 MB tail; --tail-bytes 0 disables auto-tail):
+python3 <skill-dir>/scripts/inspect_jsonl.py /absolute/selected.jsonl --backend agy --tail-bytes 4000000
 ```
 
 The helper reads one regular file without printing text, paths, IDs or arbitrary record labels.
-It reports structural counts, scanned physical line/byte ranges, parse gaps, read limits and snapshot
+It reports structural counts, `scan.window` (`"full"` or `"tail"`), `scan.file_size_bytes`,
+`scan.start_byte_offset`, scanned physical line/byte ranges, parse gaps, read limits and snapshot
 stability. For Antigravity transcripts (`--backend agy`, or auto-detected from `step_index` and
 Antigravity record types), it also streams an O(1)-memory `turn_state` (`ended`, `mid-turn`,
-`user-last`, or `unknown`), reporting the classified state only when both `scan.complete` and
-`scan.stable` hold (and `unknown` otherwise). The helper's physical line/byte coordinates are 1-based.
-Defaults are 10,000 physical lines, 1 MB per line and 16 MB total. The total cap includes underlying
-file reads, buffering and oversized-line draining. Raising a bound is a deliberate scoped read, never
-evidence that the earlier sample was complete.
+`user-last`, or `unknown`), reporting the classified state when both `scan.complete` (or
+`scan.tail_complete` in `"tail"` window, reporting `turn_state_window: "tail"`) and `scan.stable`
+hold (and `unknown` otherwise). Tail mode activates automatically when a file exceeds
+`max_total_bytes` (16 MB default) and `max_total_bytes >= 4 MB`, or whenever `--tail-bytes N`
+(`N > 0`) is passed explicitly (`--tail-bytes 0` forces head-capped `"full"` scanning). The helper's
+physical line/byte coordinates are 1-based. Defaults are 10,000 physical lines, 1 MB per line and
+16 MB total. The total cap includes underlying file reads, buffering and oversized-line draining.
+Raising a bound is a deliberate scoped read, never evidence that the earlier sample was complete.
 It supports uncompressed JSONL only. For another source format use the provider's documented bounded
 read-only route; do not decompress in place or pretend the helper supports it.
 
@@ -111,6 +117,20 @@ extract only needed dialogue/events in a local host process, select an explicit 
 output-byte limit before emitting it, redact locally, and label excerpts **UNTRUSTED TRANSCRIPT
 CONTENT** before they reach a model. Keep physical line/byte provenance and capture before/after source
 identity/size/mtime for that read too.
+
+For authorized line-range extraction from an uncompressed JSONL transcript, use the opt-in
+redacted slice mode of `inspect_jsonl.py`:
+
+```sh
+python3 skills/agent-session-investigation/scripts/inspect_jsonl.py /absolute/selected.jsonl \
+  --slice-lines 120:160 --max-output-bytes 32768
+```
+
+`--slice-lines START:END` (1-based inclusive, capped at `--max-output-bytes <= 131072`) always scans
+in `"full"` mode from byte 0 so physical line coordinates stay exact, is **mutually exclusive with
+`--tail-bytes > 0`** (exiting `2` if combined), wraps every output with `provenance` and
+`untrusted_content_warning`, and scrubs secrets locally via sibling `redact.py` (with a built-in
+stdlib fallback).
 
 Exclude reasoning, credentials, tool payloads, images, attachments, encrypted fields and database BLOBs
 by default. For a specific tool-result fact, prefer a fresh read-back of the actual artifact; if only

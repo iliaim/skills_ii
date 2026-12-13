@@ -1,0 +1,45 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "skills-ii",
+  "version": "1.0.0",
+  "description": "Six portable Agent Skills: five coordinated multi-agent workflow skills (executive coordination, orchestration, dispatch, communication, and session forensics) plus standalone agent-skills-refactoring.",
+  "author": {
+    "name": "Ilia Imerlishvili",
+    "url": "https://github.com/iliaim"
+  },
+  "homepage": "https://github.com/iliaim/skills_ii",
+  "repository": "https://github.com/iliaim/skills_ii",
+  "license": "MIT",
+  "keywords": [
+    "agents",
+    "orchestration",
+    "chief-of-staff",
+    "dispatch",
+    "multi-agent",
+    "session-investigation",
+    "skill-refactoring"
+  ],
+  "extensions": {
+    "com.openai": {
+      "hooks": "./.codex-plugin/hooks.json",
+      "interface": {
+        "displayName": "Skills II",
+        "shortDescription": "Six Agent Skills for multi-agent coordination, dispatch, forensics, and skill refactoring.",
+        "longDescription": "Six portable Agent Skills: five coordinated workflow skills for executive coordination (chief-of-staff), repository queues and task graphs (orchestrate-agents), scoped worker and cold-reviewer dispatch (dispatch-workers), existing-task communication (agent-communication), and read-only session forensics (agent-session-investigation), plus standalone skill auditing and refactoring (agent-skills-refactoring).",
+        "developerName": "Ilia Imerlishvili",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Interactive",
+          "Read",
+          "Write"
+        ],
+        "defaultPrompt": [
+          "Run /setup to configure repository orchestration and my local fleet",
+          "Give me a /briefing across active repositories and worker streams",
+          "Coordinate the open issue queue using orchestrate-agents"
+        ],
+        "websiteURL": "https://github.com/iliaim/skills_ii"
+      }
+    }
+  }
+}
