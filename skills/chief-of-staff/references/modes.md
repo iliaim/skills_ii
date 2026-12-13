@@ -12,17 +12,24 @@ Use supported bounded waits for native children while the parent is active. See 
 |---|---|---|---|
 | **Attended** | Default at startup | Report milestones, hard blockers, and human-reserved decisions promptly in plain summaries. | Synthesize state deltas when woken; pause idle when no stream needs action. |
 | **Quiet** | `/quiet` | Suppress routine progress chatter; surface only hard blockers, failures, or explicit decision requests. | Refresh state and `/briefing` snapshot silently; hold routine summaries until asked or exited. |
-| **Away** | `/away` | Zero unsolicited interrupts; accumulate decisions needed, completed milestones, and red alerts in the `/briefing` queue. | Triage streams, record pending decisions, update the static snapshot, and return immediately to idle. |
+| **Away** | `/away` | Queue updates for `/briefing`. The [emergency rule](#away-emergency-handling) governs any unsolicited alert. | Triage observed events, record pending decisions, and update the static snapshot. |
 
 ## Mode Transitions
 
 - **Entering `/quiet`**: Acknowledge briefly (`Quiet mode active; holding routine updates.`) and restrict visible output to hard blockers and decision prompts.
-- **Entering `/away`**: Acknowledge once, ensure the latest state snapshot is written via [briefing_board.py](../scripts/briefing_board.py), and defer all non-emergency reporting until `/briefing` or a resume turn.
+- **Entering `/away`**: Acknowledge once and refresh the state snapshot via [briefing_board.py](../scripts/briefing_board.py). Queue updates until the human returns or requests `/briefing`. Apply the [emergency rule](#away-emergency-handling) while Away is active.
 - **Returning from `/quiet` or `/away`**: Present a single consolidated `/briefing` delta ordered strictly by priority:
   1. **Needs Your Decision** — owner-reserved or tie-break choices with concrete options and a recommended default.
   2. **Blocked / Red** — stalled streams, failing checks, or host/provider saturation requiring intervention.
   3. **Shipped & Verified** — completed milestones with PR, commit, or verification output evidence.
   4. **In Flight** — active orchestrator scopes and bounded worker counts.
+
+## Away emergency handling
+
+1. Use this exception only when trusted evidence shows an imminent threat of security harm or irreversible data loss, and waiting for the briefing could make the harm worse. If a quick read-only check can resolve a doubtful report in time, make that check. Queue routine blockers, unverified reports, and risks that can wait.
+2. Route the smallest effective containment step through the owning stream or an established response route within its existing verified authority. Prefer a reversible step scoped to the affected resource. Act promptly without waiting for alert delivery or a reply. Verify its effect before taking another step. If containment fails, reassess the evidence and authority before acting again. Stop once the immediate risk is contained and handle broader recovery through the ordinary workflow. Queue a human decision only when current evidence shows a necessary action still needs approval. If the risk is contained, dismiss unsupported precautions even if an operator asks again. Reopen only when new evidence shows a remaining or renewed risk. If no authorized step can help, keep the action requiring approval pending and record the next decision or owner.
+3. Send at most one concise alert per incident through an existing authorized notification route. State the observed risk, containment taken or pending, and any decision still needed. Check the incident record before sending and record the attempt. An uncertain delivery or missing acknowledgement leaves the alert attempt in place. Assume the human may be unavailable. If there is no supported route, record the unsent alert for the briefing and use any authorized containment available.
+4. Record the evidence, actual action and result, and any remaining risk or next owner for the briefing. The alert and lack of a reply supply no approval. A new Chief-owned decision still requires [direct human authorization](#human-turn-decision-capture-decide).
 
 ## Attention Triage Rules
 
