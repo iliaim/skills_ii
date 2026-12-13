@@ -20,7 +20,7 @@ For an authorized fresh user-visible task, call the exposed `create_thread` oper
 
 Every setup-only `clientThreadId` result triggers this gate immediately, in every ownership mode. Repeat it when the exact pending-create entry is later resumed. The runtime owns the handle and its mapping to the eventual `threadId`; never invent a second caller token.
 
-Prefer a runtime resolver **only if the live surface actually exposes one**. Otherwise, when available, use the narrowly scoped local binding source in [provider-specific exact setup recovery](../../../agent-communication/references/codex.md#provider-specific-exact-setup-recovery). No user diagnosis request is needed. The proposed resolver API in [design research](../../research/durable-orchestration-design.md#preferred-provider-creation-contract) is not proof that a callable resolver exists.
+Prefer a runtime resolver **only if the live surface actually exposes one**. Otherwise, when available, use the narrowly scoped local binding source in [provider-specific exact setup recovery](../../../agent-communication/references/codex.md#provider-specific-exact-setup-recovery). No user diagnosis request is needed. The proposed resolver API in non-normative upstream design research (`durable-orchestration-design.md`, "Preferred provider creation contract") is not proof that a callable resolver exists.
 
 For each bounded attempt:
 

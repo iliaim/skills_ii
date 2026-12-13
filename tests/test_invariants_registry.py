@@ -16,6 +16,7 @@ CORE_WORKFLOW_SKILLS = [
 ]
 MAX_ESTIMATED_TOKENS = 5000
 MAX_REFERENCE_HOP_DEPTH = 2
+NON_RUNTIME_LINK_DIRS = frozenset({"research", "tests", "evals"})
 INV_ID_RE = re.compile(r"^INV-\d{2,}$")
 _FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"(`+)([^`]|(?!\1)`)*?\1")
@@ -218,3 +219,87 @@ def test_reference_hop_depth_at_most_two(tmp_path: Path) -> None:
                     f"{skill_name}/{rel_ref}: hop depth {depth} exceeds max {MAX_REFERENCE_HOP_DEPTH}"
                 )
     assert not violations, "Reference hop-depth violations:\n" + "\n".join(violations)
+
+
+def find_non_runtime_markdown_links(skill_dir: Path, *, repo_root: Path = REPO_ROOT) -> list[str]:
+    """Return violations for relative Markdown links from runtime docs into research/, tests/, or evals/."""
+    skill_root = skill_dir.resolve()
+    repo_resolved = repo_root.resolve()
+    runtime_files = [skill_root / "SKILL.md"]
+    refs_dir = skill_root / "references"
+    if refs_dir.is_dir():
+        runtime_files.extend(sorted(refs_dir.rglob("*.md")))
+
+    violations: list[str] = []
+    for md_file in runtime_files:
+        if not md_file.is_file():
+            continue
+        scrubbed = _strip_fenced_and_inline_code(md_file.read_text(encoding="utf-8"))
+        for match in _MARKDOWN_LINK_RE.finditer(scrubbed):
+            raw_target = match.group(1).strip()
+            if not raw_target or raw_target.startswith(_EXTERNAL_SCHEMES):
+                continue
+            rel_part = raw_target.split("#", 1)[0].split("?", 1)[0]
+            if not rel_part:
+                continue
+
+            raw_hits = [part for part in Path(rel_part).parts if part in NON_RUNTIME_LINK_DIRS]
+            resolved = (md_file.parent / rel_part).resolve()
+            resolved_hits: list[str] = []
+            if resolved.is_relative_to(repo_resolved):
+                resolved_hits = [
+                    part for part in resolved.relative_to(repo_resolved).parts if part in NON_RUNTIME_LINK_DIRS
+                ]
+
+            if raw_hits or resolved_hits:
+                rel_source = md_file.relative_to(skill_root)
+                violations.append(f"{skill_dir.name}/{rel_source}: non-runtime link target {raw_target!r}")
+    return violations
+
+
+def test_runtime_markdown_links_exclude_non_runtime_dirs(tmp_path: Path) -> None:
+    # Verify helper flags links into research/, tests/, and evals/ while allowing runtime links and code blocks.
+    fake_repo = tmp_path / "repo"
+    sample_skill = fake_repo / "skills" / "demo-skill"
+    (sample_skill / "references" / "providers").mkdir(parents=True)
+    (sample_skill / "scripts").mkdir(parents=True)
+    (sample_skill / "research").mkdir(parents=True)
+    (fake_repo / "tests").mkdir(parents=True)
+    (fake_repo / "evals").mkdir(parents=True)
+
+    (sample_skill / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: Demo.\nlicense: MIT\n---\n"
+        "[ok-ref](references/contract.md)\n"
+        "[bad-evals](../../evals/case.md)\n"
+        "`[inline-ignored](research/design.md)`\n"
+        "```markdown\n[fenced-ignored](../../tests/test_example.py)\n```\n",
+        encoding="utf-8",
+    )
+    (sample_skill / "references" / "contract.md").write_text(
+        "[ok-script](../scripts/tool.py)\n"
+        "[bad-research](../research/design.md#section)\n",
+        encoding="utf-8",
+    )
+    (sample_skill / "references" / "providers" / "codex.md").write_text(
+        "[ok-parent](../contract.md)\n"
+        "[bad-tests](../../../../tests/test_example.py)\n",
+        encoding="utf-8",
+    )
+    (sample_skill / "scripts" / "tool.py").write_text("# ok\n", encoding="utf-8")
+    (sample_skill / "research" / "design.md").write_text("# non-runtime\n", encoding="utf-8")
+    (fake_repo / "tests" / "test_example.py").write_text("# non-runtime\n", encoding="utf-8")
+    (fake_repo / "evals" / "case.md").write_text("# non-runtime\n", encoding="utf-8")
+
+    sample_violations = find_non_runtime_markdown_links(sample_skill, repo_root=fake_repo)
+    assert sample_violations == [
+        "demo-skill/SKILL.md: non-runtime link target '../../evals/case.md'",
+        "demo-skill/references/contract.md: non-runtime link target '../research/design.md#section'",
+        "demo-skill/references/providers/codex.md: non-runtime link target '../../../../tests/test_example.py'",
+    ]
+
+    # Verify all 5 core workflow skills keep runtime markdown links self-contained.
+    skills_dir = REPO_ROOT / "skills"
+    violations: list[str] = []
+    for skill_name in CORE_WORKFLOW_SKILLS:
+        violations.extend(find_non_runtime_markdown_links(skills_dir / skill_name, repo_root=REPO_ROOT))
+    assert not violations, "Non-runtime markdown link violations:\n" + "\n".join(violations)
