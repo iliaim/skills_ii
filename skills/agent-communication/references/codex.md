@@ -227,12 +227,9 @@ read and the correlation limitation; do not create a replacement or contact a ti
 On the current local Codex desktop runtime, the narrowly scoped binding may be recorded in the configured Codex state root under `.codex-global-state.json`, in
 a `client-thread-bindings-v1` entry. The binding can first map the exact setup handle to a local client key such as `local:<uuid>`, and then to the provider
 `threadId`. This is an implementation detail, not a public API: read only the exact handle's entry, do not dump the state file or database, and do not edit or
-repair the binding. Preserve both the original `clientThreadId` and resolved `threadId` in the evidence record. The minimal recovery sequence is:
-
-1. Read the exact setup handle's binding from local state.
-2. Require one unambiguous same-host candidate and corroborate its creation window, project or worktree, backing kind, and app/provider identity.
-3. Call native `read_thread` with the candidate `threadId` and `hostId`.
-4. Only after that read succeeds and matches the original request may `send_message_to_thread`, `wait_threads`, or other exact-ID operations be used.
+repair the binding. Preserve both the original `clientThreadId` and resolved `threadId` in the evidence record, verify the candidate with all four checks above
+(including native `read_thread` with `threadId` and `hostId`), and only after that corroborated read succeeds may `send_message_to_thread`, `wait_threads`, or
+other exact-ID operations be used.
 
 If the binding is absent, duplicated, stale, or cannot be corroborated after the bounded automatic attempt, return `queued/unmonitorable` with the evidence. Use
 `contact-unavailable` only after an exact task identity exists but its native contact route is unavailable. Never fall back to title search, bounded-list
