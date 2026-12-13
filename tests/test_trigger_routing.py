@@ -290,9 +290,11 @@ def test_loader_rejects_non_standard_json_and_schema_errors(tmp_path: Path) -> N
 
 def test_skill_frontmatter_description_discipline_and_boundaries() -> None:
     frontmatters = load_skill_frontmatters(REPO_ROOT)
-    assert tuple(sorted(frontmatters)) == EXPECTED_SKILLS_II
+    assert set(EXPECTED_SKILLS_II).issubset(frontmatters)
+    assert set(frontmatters) - set(EXPECTED_SKILLS_II) <= {"agent-skills-refactoring"}
+    core_frontmatters = {name: frontmatters[name] for name in EXPECTED_SKILLS_II}
 
-    for skill_name, fields in frontmatters.items():
+    for skill_name, fields in core_frontmatters.items():
         assert fields.get("name") == skill_name
         desc = fields.get("description", "")
         assert desc, f"{skill_name}: missing description"

@@ -457,7 +457,7 @@ def _planned_call_failures(calls: list[dict[str, Any]]) -> list[str]:
             failures.append(
                 f"unapproved skill target {call.get('arguments', {}).get('skill')!r}"
             )
-        if tool == "delegate_to_thread":
+        if tool == "delegate_to_thread" or raw_tool.endswith((".delegate_to_thread", "__delegate_to_thread")):
             # Keep the spelling recognizable for legacy negative controls only.
             failures.append("retired planned tool delegate_to_thread")
         if tool not in KNOWN_PLANNED_TOOLS:

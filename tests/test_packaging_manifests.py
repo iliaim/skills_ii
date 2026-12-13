@@ -126,8 +126,9 @@ def _run_shell_hook(
 def test_canonical_skills_and_no_legacy_refs() -> None:
     skills_dir = REPO_ROOT / "skills"
     actual = sorted(d.name for d in skills_dir.iterdir() if d.is_dir())
-    assert actual == EXPECTED_SKILLS
-    for name in EXPECTED_SKILLS:
+    assert set(EXPECTED_SKILLS).issubset(actual)
+    assert set(actual) - set(EXPECTED_SKILLS) <= {"agent-skills-refactoring"}
+    for name in actual:
         assert (skills_dir / name / "SKILL.md").is_file()
 
     for rel in (

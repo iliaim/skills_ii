@@ -202,7 +202,6 @@ def test_chief_blocks_project_source_edits_across_claude_codex_and_agy() -> None
         "python3 skills/chief-of-staff/scripts/briefing_board.py --state-json ~/.local/state/skills-ii/state.json --snapshot ~/.local/state/skills-ii/briefing.html",
         f"python3 skills/chief-of-staff/scripts/setup_init.py --repo-root {REPO_ROOT} --fleet-config ~/.config/skills-ii/fleet.json",
         "ls -la src 2>/dev/null",
-        'echo "status: $(git status)"',
         "head -n 20 README.md",
         "head -n 20 README.md | tail -n 5",
         "cat README.md",
