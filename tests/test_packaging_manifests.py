@@ -888,3 +888,237 @@ def test_install_doctor_detects_duplicates_inactive_hooks_broken_links_legacy_an
     )
     assert rc_standalone == 0, rep_standalone
     assert rep_standalone["manifest_sync"] == "skipped"
+
+
+def test_install_doctor_claude_and_codex_hooks_plugins_overlap_and_malformed_configs(tmp_path: Path) -> None:
+    def _doctor_json(claude_home: Path, codex_home: Path, *, providers: str = "claude,codex") -> tuple[int, dict, str]:
+        res = _run_install(
+            [
+                "--providers", providers,
+                "--claude-skills-dir", str(claude_home / "skills"),
+                "--codex-skills-dir", str(codex_home / "skills"),
+                "--doctor",
+                "--json",
+            ]
+        )
+        assert res.returncode in (0, 1), res.stderr
+        return res.returncode, json.loads(res.stdout), res.stdout
+
+    def _doctor_text(claude_home: Path, codex_home: Path, *, providers: str = "claude,codex") -> subprocess.CompletedProcess[str]:
+        return _run_install(
+            [
+                "--providers", providers,
+                "--claude-skills-dir", str(claude_home / "skills"),
+                "--codex-skills-dir", str(codex_home / "skills"),
+                "--doctor",
+            ]
+        )
+
+    # 1. Claude settings.json PreToolUse wired (nested real schema + chief_guard.py) -> 0 warnings.
+    c1 = tmp_path / "case1_claude"
+    x1 = tmp_path / "case1_codex"
+    assert _run_install(["--providers", "claude", "--claude-skills-dir", str(c1 / "skills"), "--mode", "link"]).returncode == 0
+    (c1 / "settings.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "Edit|Write|Bash",
+                            "hooks": [{"type": "command", "command": "/opt/plugins/skills-ii/chief_guard_hook.sh"}],
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc, rep, _ = _doctor_json(c1, x1, providers="claude")
+    assert rc == 0 and rep["error_count"] == 0 and rep["warning_count"] == 0, rep
+
+    # PostToolUse-only mention does NOT suppress inactive_chief_guard_hook.
+    (c1 / "settings.json").write_text(
+        json.dumps({"hooks": {"PostToolUse": [{"hooks": [{"command": "chief_guard_hook.sh"}]}]}}),
+        encoding="utf-8",
+    )
+    rc, rep, _ = _doctor_json(c1, x1, providers="claude")
+    assert rc == 0 and [f["code"] for f in rep["findings"]] == ["inactive_chief_guard_hook"]
+
+    # settings.local.json referencing chief_guard.py suppresses warning cleanly.
+    (c1 / "settings.local.json").write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"command": "python3 /opt/chief_guard.py"}]}]}}),
+        encoding="utf-8",
+    )
+    rc, rep, _ = _doctor_json(c1, x1, providers="claude")
+    assert rc == 0 and rep["warning_count"] == 0, rep
+
+    # 2. Claude installed_plugins.json native plugin (dict-keyed real schema & list schema).
+    c2 = tmp_path / "case2_claude"
+    x2 = tmp_path / "case2_codex"
+    (c2 / "plugins").mkdir(parents=True)
+    (c2 / "plugins" / "installed_plugins.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "plugins": {
+                    "skills-ii@skills-ii": [
+                        {"scope": "user", "installPath": "/opt/skills-ii", "version": "2.0.0"}
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Plugin only (no bare skills) -> 0 warnings.
+    rc, rep, _ = _doctor_json(c2, x2, providers="claude")
+    assert rc == 0 and rep["error_count"] == 0 and rep["warning_count"] == 0, rep
+
+    # Adding bare skill symlinks alongside native plugin -> duplicate_plugin_and_skills warning (no inactive_chief_guard_hook).
+    assert _run_install(["--providers", "claude", "--claude-skills-dir", str(c2 / "skills"), "--mode", "link"]).returncode == 0
+    rc, rep, _ = _doctor_json(c2, x2, providers="claude")
+    assert rc == 0
+    codes = [(f["severity"], f["code"], f.get("provider")) for f in rep["findings"]]
+    assert codes == [("warning", "duplicate_plugin_and_skills", "claude")], rep
+    text_out = _doctor_text(c2, x2, providers="claude")
+    assert text_out.returncode == 0 and "[warn] duplicate_plugin_and_skills (claude)" in text_out.stdout
+
+    # List-format installed_plugins.json also detected cleanly.
+    (c2 / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"plugins": [{"name": "skills-ii", "version": "2.0.0"}]}),
+        encoding="utf-8",
+    )
+    rc, rep, _ = _doctor_json(c2, x2, providers="claude")
+    assert rc == 0 and [f["code"] for f in rep["findings"]] == ["duplicate_plugin_and_skills"], rep
+
+    # Explicit enabledPlugins: false disables native plugin detection.
+    (c2 / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"skills-ii": False}}),
+        encoding="utf-8",
+    )
+    rc, rep, _ = _doctor_json(c2, x2, providers="claude")
+    assert rc == 0 and [f["code"] for f in rep["findings"]] == ["inactive_chief_guard_hook"], rep
+
+    # 3. Codex hooks.json PreToolUse wired -> 0 warnings; PostToolUse-only still warns.
+    c3 = tmp_path / "case3_claude"
+    x3 = tmp_path / "case3_codex"
+    assert _run_install(["--providers", "codex", "--codex-skills-dir", str(x3 / "skills"), "--mode", "link"]).returncode == 0
+    (x3 / "hooks.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "exec_command|apply_patch",
+                            "hooks": [{"type": "command", "command": "/opt/skills-ii/chief_guard_hook.sh"}],
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc, rep, _ = _doctor_json(c3, x3, providers="codex")
+    assert rc == 0 and rep["error_count"] == 0 and rep["warning_count"] == 0, rep
+
+    (x3 / "hooks.json").write_text(
+        json.dumps({"hooks": {"PostToolUse": [{"hooks": [{"command": "chief_guard.py"}]}]}}),
+        encoding="utf-8",
+    )
+    rc, rep, _ = _doctor_json(c3, x3, providers="codex")
+    assert rc == 0 and [f["code"] for f in rep["findings"]] == ["inactive_chief_guard_hook"], rep
+
+    # 4. Codex native plugin enabled (.tmp/marketplaces/skills-ii + config.toml) -> 0 warnings alone, overlap warning with bare skills.
+    c4 = tmp_path / "case4_claude"
+    x4 = tmp_path / "case4_codex"
+    (x4 / ".tmp" / "marketplaces" / "skills-ii").mkdir(parents=True)
+    (x4 / "config.toml").write_text(
+        '[plugins."skills-ii@skills-ii"]\nenabled = true\n',
+        encoding="utf-8",
+    )
+    rc, rep, _ = _doctor_json(c4, x4, providers="codex")
+    assert rc == 0 and rep["error_count"] == 0 and rep["warning_count"] == 0, rep
+
+    # Adding bare Codex skill symlinks alongside native plugin -> duplicate_plugin_and_skills (codex).
+    assert _run_install(["--providers", "codex", "--codex-skills-dir", str(x4 / "skills"), "--mode", "link"]).returncode == 0
+    rc, rep, _ = _doctor_json(c4, x4, providers="codex")
+    assert rc == 0
+    codes = [(f["severity"], f["code"], f.get("provider")) for f in rep["findings"]]
+    assert codes == [("warning", "duplicate_plugin_and_skills", "codex")], rep
+    text_out = _doctor_text(c4, x4, providers="codex")
+    assert text_out.returncode == 0 and "[warn] duplicate_plugin_and_skills (codex)" in text_out.stdout
+
+    # Disabling Codex plugin in config.toml reverts to inactive_chief_guard_hook (no false overlap).
+    (x4 / "config.toml").write_text(
+        '[plugins."skills-ii@skills-ii"]\nenabled = false\n',
+        encoding="utf-8",
+    )
+    rc, rep, _ = _doctor_json(c4, x4, providers="codex")
+    assert rc == 0 and [f["code"] for f in rep["findings"]] == ["inactive_chief_guard_hook"], rep
+
+    # 5. Codex plugins/cache/<marketplace>/skills-ii directory detected cleanly without config.toml.
+    c5 = tmp_path / "case5_claude"
+    x5 = tmp_path / "case5_codex"
+    (x5 / "plugins" / "cache" / "local-marketplace" / "skills-ii").mkdir(parents=True)
+    rc, rep, _ = _doctor_json(c5, x5, providers="codex")
+    assert rc == 0 and rep["warning_count"] == 0, rep
+
+    # 6. Malformed JSON and TOML files never crash --doctor.
+    c6 = tmp_path / "case6_claude"
+    x6 = tmp_path / "case6_codex"
+    assert _run_install(
+        [
+            "--providers", "claude,codex",
+            "--claude-skills-dir", str(c6 / "skills"),
+            "--codex-skills-dir", str(x6 / "skills"),
+            "--mode", "link",
+        ]
+    ).returncode == 0
+    (c6 / "plugins").mkdir(parents=True)
+    (c6 / "settings.json").write_text("{not valid json", encoding="utf-8")
+    (c6 / "plugins" / "installed_plugins.json").write_text("[broken", encoding="utf-8")
+    (x6 / "hooks.json").write_text("{broken json", encoding="utf-8")
+    (x6 / "config.toml").write_text("[plugins.unclosed\nenabled = !!!\n", encoding="utf-8")
+    rc, rep, _ = _doctor_json(c6, x6, providers="claude,codex")
+    assert rc == 0 and rep["healthy"] is True
+    assert {f["provider"] for f in rep["findings"] if f["code"] == "inactive_chief_guard_hook"} == {"claude", "codex"}
+
+
+def test_offline_validation_ci_workflow_gates() -> None:
+    workflow_path = REPO_ROOT / ".github" / "workflows" / "offline-validation.yml"
+    assert workflow_path.is_file(), f"Missing CI workflow: {workflow_path}"
+    text = workflow_path.read_text(encoding="utf-8")
+
+    # Preserve read-only permissions and pinned action SHAs.
+    assert "contents: read" in text
+    assert re.search(r"uses:\s+actions/checkout@[0-9a-f]{40}\b", text)
+    assert re.search(r"uses:\s+actions/setup-python@[0-9a-f]{40}\b", text)
+
+    # Required offline gates.
+    for required_cmd in (
+        "pytest -q tests skills",
+        "sync_manifests.py --check",
+        "shellcheck -s sh skills/chief-of-staff/scripts/chief_guard_hook.sh",
+        "run_behavioral_evals.py --list",
+        "install.py --mode link --dry-run",
+        "skillevaluator validate",
+    ):
+        assert required_cmd in text, f"Missing required CI step command: {required_cmd}"
+
+    # Verify YAML syntax parses cleanly when PyYAML is available.
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ModuleNotFoundError:
+        yaml = None
+    if yaml is not None:
+        parsed = yaml.safe_load(text)
+        assert isinstance(parsed, dict)
+        assert parsed.get("permissions") == {"contents": "read"}
+        steps = parsed["jobs"]["contracts"]["steps"]
+        run_blocks = "\n".join(str(step.get("run", "")) for step in steps if isinstance(step, dict))
+        for required_cmd in (
+            "sync_manifests.py --check",
+            "shellcheck -s sh skills/chief-of-staff/scripts/chief_guard_hook.sh",
+            "run_behavioral_evals.py --list",
+            "install.py --mode link --dry-run",
+        ):
+            assert required_cmd in run_blocks

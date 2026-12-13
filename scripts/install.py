@@ -13,7 +13,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
+    tomllib = None  # type: ignore[assignment]
+
 PLUGIN_NAME = "skills-ii"
+GUARD_HOOK_NEEDLES = ("chief_guard_hook.sh", "chief_guard.py")
 DEFAULT_PROVIDERS = ("antigravity", "claude", "codex")
 ALL_DOCTOR_PROVIDERS = ("antigravity", "claude", "codex", "universal")
 VALID_PROVIDERS = ("all", "antigravity", "claude", "codex", "universal")
@@ -282,43 +288,200 @@ def _check_target(spec: TargetSpec) -> tuple[bool, str]:
     return False, f"[missing] {spec.provider}: {dest}"
 
 
-def _file_mentions_any(path: Path, needles: tuple[str, ...]) -> bool:
+def _load_json_safe(path: Path) -> Any | None:
     if not path.is_file():
-        return False
+        return None
     try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        if path.suffix == ".json":
-            json.loads(text)
-    except (OSError, ValueError):
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _load_toml_safe(path: Path) -> dict[str, Any] | None:
+    if tomllib is None or not path.is_file():
+        return None
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _is_skills_ii_plugin_id(value: Any) -> bool:
+    if not isinstance(value, str):
         return False
-    return any(needle in text for needle in needles)
+    normalized = value.strip()
+    return normalized == PLUGIN_NAME or normalized.startswith(f"{PLUGIN_NAME}@")
+
+
+def _contains_guard_command(node: Any) -> bool:
+    if isinstance(node, str):
+        return any(needle in node for needle in GUARD_HOOK_NEEDLES)
+    if isinstance(node, list):
+        return any(_contains_guard_command(item) for item in node)
+    if isinstance(node, dict):
+        if node.get("enabled") is False:
+            return False
+        cmd = node.get("command")
+        if isinstance(cmd, str) and any(needle in cmd for needle in GUARD_HOOK_NEEDLES):
+            return True
+        nested = node.get("hooks")
+        if nested is not None and _contains_guard_command(nested):
+            return True
+    return False
+
+
+def _has_pre_tool_use_guard(path: Path) -> bool:
+    data = _load_json_safe(path)
+    if not isinstance(data, dict):
+        return False
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    pre_tool_use = hooks.get("PreToolUse")
+    if not isinstance(pre_tool_use, list):
+        return False
+    return _contains_guard_command(pre_tool_use)
+
+
+def _extract_skills_ii_plugin_ids(data: Any) -> list[str]:
+    """Return active skills-ii plugin IDs from dict-keyed or list-based plugin registries."""
+    if data is None:
+        return []
+    entries = data.get("plugins") if isinstance(data, dict) else data
+    matched: list[str] = []
+
+    if isinstance(entries, dict):
+        for key, value in entries.items():
+            if not _is_skills_ii_plugin_id(key):
+                continue
+            if isinstance(value, list):
+                active = any(
+                    (isinstance(item, dict) and item.get("enabled") is not False)
+                    or (isinstance(item, str) and bool(item.strip()))
+                    or (item is True)
+                    for item in value
+                )
+            elif isinstance(value, dict):
+                active = value.get("enabled") is not False
+            elif isinstance(value, bool):
+                active = value
+            else:
+                active = bool(value)
+            if active:
+                matched.append(key.strip())
+    elif isinstance(entries, list):
+        for item in entries:
+            if isinstance(item, str):
+                if _is_skills_ii_plugin_id(item):
+                    matched.append(item.strip())
+            elif isinstance(item, dict):
+                if item.get("enabled") is False:
+                    continue
+                for field in ("id", "name", "plugin", "pluginId"):
+                    candidate = item.get(field)
+                    if _is_skills_ii_plugin_id(candidate):
+                        matched.append(candidate.strip())
+                        break
+    return matched
+
+
+def _claude_enabled_plugins_map(claude_home: Path) -> dict[str, bool]:
+    merged: dict[str, bool] = {}
+    for settings_name in ("settings.json", "settings.local.json"):
+        data = _load_json_safe(claude_home / settings_name)
+        if not isinstance(data, dict):
+            continue
+        enabled = data.get("enabledPlugins")
+        if isinstance(enabled, dict):
+            for key, value in enabled.items():
+                if isinstance(key, str) and isinstance(value, bool):
+                    merged[key.strip()] = value
+    return merged
+
+
+def _has_claude_settings_hook(claude_home: Path) -> bool:
+    for settings_name in ("settings.json", "settings.local.json"):
+        if _has_pre_tool_use_guard(claude_home / settings_name):
+            return True
+    return False
+
+
+def _has_claude_native_plugin(claude_home: Path) -> bool:
+    plugins_dir = claude_home / "plugins"
+    enabled_map = _claude_enabled_plugins_map(claude_home)
+
+    installed_ids = _extract_skills_ii_plugin_ids(_load_json_safe(plugins_dir / "installed_plugins.json"))
+    if installed_ids:
+        if any(enabled_map.get(pid, True) is not False for pid in installed_ids):
+            return True
+
+    if (plugins_dir / PLUGIN_NAME).is_dir():
+        if enabled_map.get(PLUGIN_NAME, True) is not False:
+            return True
+
+    return False
 
 
 def _has_claude_hook_wiring(claude_skills_dir: Path) -> bool:
     claude_home = claude_skills_dir.parent
-    for settings_name in ("settings.json", "settings.local.json"):
-        if _file_mentions_any(claude_home / settings_name, ("chief_guard_hook.sh", "chief_guard.py")):
-            return True
-    plugins_dir = claude_home / "plugins"
-    if (plugins_dir / PLUGIN_NAME).exists():
+    return _has_claude_settings_hook(claude_home) or _has_claude_native_plugin(claude_home)
+
+
+def _has_codex_hooks_json(codex_home: Path) -> bool:
+    return _has_pre_tool_use_guard(codex_home / "hooks.json")
+
+
+def _has_codex_native_plugin(codex_home: Path) -> bool:
+    config = _load_toml_safe(codex_home / "config.toml")
+    config_enabled = False
+    config_disabled = False
+    if isinstance(config, dict):
+        plugins_cfg = config.get("plugins")
+        if isinstance(plugins_cfg, dict):
+            saw_match = False
+            for key, value in plugins_cfg.items():
+                if not _is_skills_ii_plugin_id(key):
+                    continue
+                saw_match = True
+                if value is True or (isinstance(value, dict) and value.get("enabled") is True):
+                    config_enabled = True
+                elif value is False or (isinstance(value, dict) and value.get("enabled") is False):
+                    config_disabled = True
+            if saw_match and config_enabled:
+                return True
+            if saw_match and config_disabled:
+                return False
+
+    plugins_dir = codex_home / "plugins"
+    if (plugins_dir / PLUGIN_NAME).is_dir():
         return True
-    if _file_mentions_any(plugins_dir / "installed_plugins.json", (PLUGIN_NAME,)):
+
+    cache_dir = plugins_dir / "cache"
+    if (cache_dir / PLUGIN_NAME).is_dir():
         return True
+    if cache_dir.is_dir():
+        try:
+            for marketplace_dir in sorted(cache_dir.iterdir()):
+                if marketplace_dir.is_dir() and (marketplace_dir / PLUGIN_NAME).is_dir():
+                    return True
+        except OSError:
+            pass
+
+    if plugins_dir.is_dir():
+        try:
+            for manifest in sorted(plugins_dir.glob("*.json")):
+                if _extract_skills_ii_plugin_ids(_load_json_safe(manifest)):
+                    return True
+        except OSError:
+            pass
+
     return False
 
 
 def _has_codex_hook_wiring(codex_skills_dir: Path) -> bool:
     codex_home = codex_skills_dir.parent
-    if _file_mentions_any(codex_home / "hooks.json", ("chief_guard_hook.sh", "chief_guard.py")):
-        return True
-    plugins_dir = codex_home / "plugins"
-    if (plugins_dir / PLUGIN_NAME).exists():
-        return True
-    if plugins_dir.is_dir():
-        for manifest in sorted(plugins_dir.glob("*.json")):
-            if _file_mentions_any(manifest, (PLUGIN_NAME,)):
-                return True
-    return False
+    return _has_codex_hooks_json(codex_home) or _has_codex_native_plugin(codex_home)
 
 
 def _run_manifest_sync_check(repo_root: Path) -> tuple[str, DoctorFinding | None]:
@@ -549,8 +712,27 @@ def run_doctor(
                         )
                     )
 
-    if "claude" in providers and "chief-of-staff" in installed_by_root.get("claude", {}):
-        if not _has_claude_hook_wiring(dirs["claude"]):
+    if "claude" in providers:
+        claude_home = dirs["claude"].parent
+        claude_skills_present = installed_by_root.get("claude", {})
+        claude_native_plugin = _has_claude_native_plugin(claude_home)
+        claude_settings_hook = _has_claude_settings_hook(claude_home)
+        if claude_native_plugin and claude_skills_present:
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="duplicate_plugin_and_skills",
+                    provider="claude",
+                    path=str(dirs["claude"]),
+                    message=(
+                        f"Claude has both a native {PLUGIN_NAME} plugin and bare skill entries "
+                        f"({', '.join(sorted(claude_skills_present))}) in {dirs['claude']}; "
+                        "remove the redundant bare skill symlinks (`python3 scripts/install.py --providers claude --uninstall`) "
+                        "to avoid duplicate skill loading."
+                    ),
+                )
+            )
+        if "chief-of-staff" in claude_skills_present and not (claude_native_plugin or claude_settings_hook):
             findings.append(
                 DoctorFinding(
                     severity="warning",
@@ -559,14 +741,33 @@ def run_doctor(
                     path=str(dirs["claude"]),
                     message=(
                         "Claude has a skill-only install without active chief_guard hook wiring; "
-                        "run Claude with `--plugin-dir .` or wire chief_guard_hook.sh in settings.json "
+                        "install the native plugin, run Claude with `--plugin-dir .`, or wire chief_guard_hook.sh in settings.json "
                         "(see skills/chief-of-staff/references/wake-hooks.md)."
                     ),
                 )
             )
 
-    if "codex" in providers and "chief-of-staff" in installed_by_root.get("codex", {}):
-        if not _has_codex_hook_wiring(dirs["codex"]):
+    if "codex" in providers:
+        codex_home = dirs["codex"].parent
+        codex_skills_present = installed_by_root.get("codex", {})
+        codex_native_plugin = _has_codex_native_plugin(codex_home)
+        codex_hooks_json = _has_codex_hooks_json(codex_home)
+        if codex_native_plugin and codex_skills_present:
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="duplicate_plugin_and_skills",
+                    provider="codex",
+                    path=str(dirs["codex"]),
+                    message=(
+                        f"Codex has both a native {PLUGIN_NAME} plugin and bare skill entries "
+                        f"({', '.join(sorted(codex_skills_present))}) in {dirs['codex']}; "
+                        "remove the redundant bare skill symlinks (`python3 scripts/install.py --providers codex --uninstall`) "
+                        "to avoid duplicate skill loading."
+                    ),
+                )
+            )
+        if "chief-of-staff" in codex_skills_present and not (codex_native_plugin or codex_hooks_json):
             findings.append(
                 DoctorFinding(
                     severity="warning",

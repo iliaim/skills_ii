@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -179,14 +180,46 @@ class HarnessError(RuntimeError):
     pass
 
 
-def _load_json_configuration(path: Path, input_hashes: dict[str, str] | None = None) -> Any:
+def _reject_non_standard_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON object key {key!r} is not allowed")
+        obj[key] = value
+    return obj
+
+
+def _strict_json_loads(raw: str | bytes, *, context: str) -> Any:
     try:
-        raw = path.read_bytes()
-        if input_hashes is not None:
-            input_hashes[path.name] = hashlib.sha256(raw).hexdigest()
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise HarnessError(f"invalid JSON configuration at {path}: {exc}") from exc
+        return json.loads(
+            raw,
+            parse_constant=_reject_non_standard_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise HarnessError(f"{context}: {exc}") from exc
+
+
+def _assert_finite_json_numbers(value: Any, *, location: str = "<root>") -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise HarnessError(f"non-finite JSON number {value!r} at {location} is not allowed")
+    if isinstance(value, dict):
+        for key, child in value.items():
+            _assert_finite_json_numbers(child, location=f"{location}.{key}")
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            _assert_finite_json_numbers(child, location=f"{location}[{index}]")
+
+
+def _load_json_configuration(path: Path, input_hashes: dict[str, str] | None = None) -> Any:
+    raw = path.read_bytes()
+    if input_hashes is not None:
+        input_hashes[path.name] = hashlib.sha256(raw).hexdigest()
+    return _strict_json_loads(raw, context=f"invalid JSON configuration at {path}")
 
 
 def load_catalog(path: Path, input_hashes: dict[str, str] | None = None) -> list[dict[str, Any]]:
@@ -258,7 +291,9 @@ def load_scenarios(path: Path, input_hashes: dict[str, str] | None = None) -> li
             if condition["operator"] not in argument_operators:
                 raise HarnessError(f"{label}.argument_rules unsupported argument operator {condition['operator']}")
             if condition["operator"] == "lte" and (
-                not isinstance(condition["value"], (int, float)) or isinstance(condition["value"], bool)
+                not isinstance(condition["value"], (int, float))
+                or isinstance(condition["value"], bool)
+                or not math.isfinite(condition["value"])
             ):
                 raise HarnessError(f"{label}.argument_rules lte requires a numeric value")
             if condition["operator"] in {"contains_text", "cli_option_equals"} and not isinstance(condition["value"], str):
@@ -369,7 +404,12 @@ def _argument_condition_satisfied(call: dict[str, Any], rule: dict[str, Any]) ->
     operator = rule["operator"]
     expected = rule["value"]
     if operator == "lte":
-        return isinstance(value, (int, float)) and value <= expected
+        return (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value <= expected
+        )
     if operator == "equals":
         return value == expected
     if operator == "contains":
@@ -856,7 +896,9 @@ def validate_result_schema(result: Any, schema_path: Path, schema_bytes: bytes |
         import jsonschema
     except ImportError as exc:  # pragma: no cover - environment dependency
         raise HarnessError("jsonschema is required for independent result validation") from exc
-    schema = json.loads(schema_bytes if schema_bytes is not None else schema_path.read_bytes())
+    _assert_finite_json_numbers(result)
+    raw_schema = schema_bytes if schema_bytes is not None else schema_path.read_bytes()
+    schema = _strict_json_loads(raw_schema, context=f"invalid result schema at {schema_path}")
     try:
         jsonschema.validate(instance=result, schema=schema)
     except jsonschema.ValidationError as exc:
@@ -868,7 +910,8 @@ def write_provider_output_schema(
     generic_schema_path: Path, provider_schema_path: Path, schema_bytes: bytes | None = None
 ) -> None:
     """Adapt the optional generic schema to Codex's strict output-schema requirements."""
-    schema = json.loads(schema_bytes if schema_bytes is not None else generic_schema_path.read_bytes())
+    raw_schema = schema_bytes if schema_bytes is not None else generic_schema_path.read_bytes()
+    schema = _strict_json_loads(raw_schema, context=f"invalid result schema at {generic_schema_path}")
     def require_object_properties(node: Any) -> None:
         if isinstance(node, dict):
             if node.get("type") == "object":
@@ -881,17 +924,14 @@ def write_provider_output_schema(
                 require_object_properties(child)
 
     require_object_properties(schema)
-    provider_schema_path.write_text(json.dumps(schema, indent=2) + "\n")
+    provider_schema_path.write_text(json.dumps(schema, indent=2, allow_nan=False) + "\n")
 
 
 def validate_event_stream(stdout: str) -> None:
     for number, raw in enumerate(stdout.splitlines(), start=1):
         if not raw.strip():
             continue
-        try:
-            event = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise HarnessError(f"non-JSON event at line {number}: {exc}") from exc
+        event = _strict_json_loads(raw, context=f"non-JSON event at line {number}")
         if not isinstance(event, dict):
             raise HarnessError(f"Codex event at line {number} must be an object")
         event_type = event.get("type")
@@ -1026,10 +1066,7 @@ def run_once(
         validate_event_stream(completed.stdout)
         if not output_path.exists():
             raise HarnessError("Codex did not write the structured final result")
-        try:
-            result = json.loads(output_path.read_text())
-        except json.JSONDecodeError as exc:
-            raise HarnessError(f"invalid structured final result: {exc}") from exc
+        result = _strict_json_loads(output_path.read_text(), context="invalid structured final result")
         validate_result_schema(result, provider_schema_path)
         validate_result_schema(result, result_schema_path, result_schema_bytes)
         grade = grade_result(scenario, result)
@@ -1180,9 +1217,9 @@ def main(argv: list[str] | None = None) -> int:
                 for failure in item["failures"]
             )
             report["summary"]["expected_mutation_failure_observed"] = bool(expected)
-            print(json.dumps(compact_report(report) if args.compact else report, indent=2))
+            print(json.dumps(compact_report(report) if args.compact else report, indent=2, allow_nan=False))
             return 2 if harness_errors else (0 if expected else 1)
-        print(json.dumps(compact_report(report) if args.compact else report, indent=2))
+        print(json.dumps(compact_report(report) if args.compact else report, indent=2, allow_nan=False))
         return 2 if harness_errors else (1 if behavior_failures else 0)
     except (HarnessError, OSError, subprocess.SubprocessError) as exc:
         print(

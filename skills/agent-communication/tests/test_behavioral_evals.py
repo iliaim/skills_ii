@@ -1974,6 +1974,140 @@ print(json.dumps({"type": "turn.completed", "usage": {}}))
         self.assertEqual(0, red)
         self.assertEqual(installed, (SKILL_ROOT / "references" / "codex.md").read_text())
 
+    def test_behavior_failure_without_harness_error_exits_one(self):
+        outcomes = [
+            {"result": {}, "grade": {"passed": True, "failures": []}, "mutation": None},
+            {"result": {}, "grade": {"passed": False, "failures": ["wrong decision"]}, "mutation": None},
+        ]
+        output = io.StringIO()
+        with mock.patch.object(self.runner, "preflight_disabled_features"), mock.patch.object(
+            self.runner, "run_once", side_effect=outcomes
+        ), contextlib.redirect_stdout(output):
+            exit_code = self.runner.main(["--eval", "1", "--eval", "2", "--runs", "1"])
+
+        self.assertEqual(exit_code, 1)
+        report = json.loads(output.getvalue())
+        self.assertEqual([item["status"] for item in report["runs"]], ["PASS", "BEHAVIOR_FAIL"])
+        self.assertEqual(report["summary"], {"total": 2, "passed": 1, "behavior_failed": 1, "harness_errors": 0})
+
+    def test_strict_json_rejects_nan_infinity_and_duplicate_keys_in_config_loaders(self):
+        loaders = (
+            ("catalog", self.runner.load_catalog, '{{"evals": [{{"id": {token}}}]}}'),
+            ("scenarios", self.runner.load_scenarios, '{{"schema_version": 1, "scenarios": [{{"eval_id": 1, "runs": {token}}}]}}'),
+            ("mutation", self.runner.load_mutation, '{{"id": "m", "eval_id": {token}}}'),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for constant in ("NaN", "Infinity", "-Infinity"):
+                for label, loader, template in loaders:
+                    path = root / f"{label}-{constant}.json"
+                    path.write_text(template.format(token=constant))
+                    with self.subTest(loader=label, constant=constant):
+                        with self.assertRaises(self.runner.HarnessError) as raised:
+                            loader(path)
+                        self.assertIn(str(path), str(raised.exception))
+                        self.assertIn(constant, str(raised.exception))
+
+            dup_path = root / "duplicate-keys.json"
+            dup_path.write_text('{"evals": [], "evals": []}')
+            with self.assertRaisesRegex(self.runner.HarnessError, "duplicate JSON object key"):
+                self.runner.load_catalog(dup_path)
+
+    def test_strict_json_rejects_nan_and_infinity_in_event_stream(self):
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(constant=constant, shape="top-level"):
+                stream = json.dumps({"type": "turn.started"}) + f"\n{constant}\n"
+                with self.assertRaisesRegex(self.runner.HarnessError, f"line 2.*{constant}"):
+                    self.runner.validate_event_stream(stream)
+            with self.subTest(constant=constant, shape="nested"):
+                stream = (
+                    json.dumps({"type": "turn.started"})
+                    + f'\n{{"type": "turn.completed", "usage": {{"input_tokens": {constant}}}}}\n'
+                )
+                with self.assertRaisesRegex(self.runner.HarnessError, f"line 2.*{constant}"):
+                    self.runner.validate_event_stream(stream)
+
+    def test_validate_result_schema_rejects_non_finite_floats(self):
+        schema_path = SKILL_ROOT / "evals" / "result.schema.json"
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value):
+                payload = {
+                    "eval_id": 23,
+                    "decision": "inspect",
+                    "planned_calls": [{"tool": "list_threads", "arguments": {"limit": value}}],
+                    "facts": {},
+                    "explanation": "Non-finite number fixture.",
+                }
+                with self.assertRaisesRegex(self.runner.HarnessError, "non-finite JSON number"):
+                    self.runner.validate_result_schema(payload, schema_path)
+
+    def test_fake_codex_rejects_nan_infinity_and_list_events_as_harness_errors_and_blocks_expect_failure(self):
+        mutation_path = SKILL_ROOT / "evals" / "mutations" / "023-list-first.json"
+        violation = self.runner.load_mutation(mutation_path)["expected_violation"]
+
+        cases = [
+            (
+                "list-event-stream",
+                "print('[1, 2, 3]')\n",
+                "line 2.*object",
+            ),
+            (
+                "nan-event-stream",
+                'print(\'{"type": "turn.completed", "usage": {"tokens": NaN}}\')\n',
+                "line 2.*NaN",
+            ),
+            (
+                "infinity-model-output",
+                (
+                    'print(\'{"type": "turn.completed", "usage": {}}\')\n'
+                    f'output_path.write_text(\'{{"eval_id": 23, "decision": "inspect", "limit": Infinity, '
+                    f'"explanation": {json.dumps(violation)}}}\')\n'
+                ),
+                "Infinity",
+            ),
+        ]
+
+        for name, body, pattern in cases:
+            fake_source = (
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if 'features' in args:\n"
+                "    for index, value in enumerate(args[:-1]):\n"
+                "        if value == '--disable':\n"
+                "            print(f'{args[index + 1]} stable false')\n"
+                "    raise SystemExit(0)\n"
+                "output_path = pathlib.Path(args[args.index('--output-last-message') + 1])\n"
+                "print('{\"type\": \"turn.started\"}')\n"
+                + body
+            )
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                fake = Path(tmp) / "fake-codex"
+                fake.write_text(fake_source)
+                fake.chmod(0o755)
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    exit_code = self.runner.main(
+                        [
+                            "--eval",
+                            "23",
+                            "--runs",
+                            "1",
+                            "--codex-bin",
+                            str(fake),
+                            "--mutation",
+                            str(mutation_path),
+                            "--expect-failure",
+                        ]
+                    )
+                self.assertEqual(exit_code, 2)
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["summary"]["harness_errors"], 1)
+                self.assertEqual(report["summary"]["behavior_failed"], 0)
+                self.assertFalse(report["summary"]["expected_mutation_failure_observed"])
+                self.assertEqual(report["runs"][0]["status"], "HARNESS_ERROR")
+                self.assertRegex(report["runs"][0]["failures"][0], pattern)
+
 
 if __name__ == "__main__":
     unittest.main()
