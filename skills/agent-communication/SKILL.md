@@ -1,6 +1,6 @@
 ---
 name: agent-communication
-description: Find, inspect, contact, or intentionally continue existing agents and tasks by exact native identity across Claude Code, Codex/ChatGPT, Antigravity, Grok, and automation owners. Use for native subagent messages, persisted-task handoffs, and bounded observation. May open an explicitly requested interactive Claude session with no assigned work; route workers, background tasks, and reviewers to dispatch-workers, graph coordination to orchestrate-agents, and historical forensics to agent-session-investigation.
+description: Use when inspecting, messaging, or continuing existing Claude, Codex, Antigravity, Grok, or automation tasks by exact ID (or explicit direct Claude CLI chat), Not for launching new workers or cold reviewers (use dispatch-workers), multi-run loops (use orchestrate-agents), or forensics (use agent-session-investigation).
 license: MIT
 ---
 

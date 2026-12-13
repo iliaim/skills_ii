@@ -1,12 +1,12 @@
 ---
 name: dispatch-workers
-description: Launch or resume one scoped worker or cold read-only reviewer using native subagents or an explicitly requested separate task across Codex, Claude Code, Antigravity, or Grok on local or SSH hosts. Use for single-worker assignments, cold reviews, and coordinator creation handoffs; Not for internal current-response subtasks or meta-review (use authorized subagents, never sidebar tasks), multi-task coordination (use orchestrate-agents), existing-task messaging (use agent-communication), or executive triage (use chief-of-staff).
+description: Use for 1 atomic launch or resume (0 loops) of a scoped worker or cold reviewer across Codex, Claude, Antigravity, or Grok (or explicit forks); Not for multi-run loops or queues (use orchestrate-agents), in-turn subtasks (use subagents), existing-task transport (use agent-communication), or executive triage (use chief-of-staff).
 license: MIT
 ---
 
 # Dispatch Workers
 
-Give one worker a bounded objective and keep a clear owner for its result. Use the smallest supported delegation surface that meets the request across **Tier-1 native delegation** (in-turn subagents `invoke_subagent`/`Agent`/`spawn_agent`, shared-board `swarm`, or persistent `create_thread`) or **Tier-2 cross-provider CLI/tmux dispatch** (`codex`, `claude`, `agy`, or `grok` on local or SSH hosts). This skill owns launching all new scoped workers and cold reviewers across every provider (including Claude Code); direct interactive Claude CLI conversations with no assigned work remain in `agent-communication`.
+Own **1 atomic launch or resume (0 loops)** of one scoped worker or one cold read-only reviewer across **Tier-1 native delegation** (in-turn subagents `invoke_subagent`/`Agent`/`spawn_agent`, shared-board `swarm`, or persistent `create_thread`) or **Tier-2 cross-provider CLI/tmux dispatch** (`codex`, `claude`, `agy`, or `grok` across local or SSH hosts via [scripts/safe_exec.py](scripts/safe_exec.py)). This skill never sequences multi-run loops, repair cycles, issue queues, or dependency graphs—route any multi-run lifecycle (even for 1 issue) to `orchestrate-agents`. Direct interactive Claude CLI conversations with no assigned work remain in `agent-communication`.
 
 ## Ordinary native subagent path
 
@@ -18,21 +18,25 @@ For work that returns to the **same active parent**, use the runtime's native su
 4. Launch once, retain the native child ID, and use the native result channel. Do not add a second identity, digest, mandatory ACK exchange, or 10/11-field report to information already supplied by that channel.
 5. Keep the parent active while it consumes the result. Check the returned artifact and evidence against the objective; give one bounded correction when needed. Report a real blocker or unmet criterion rather than treating silence as failure.
 
-A small example brief: “Read the parser and the failing fixture. Identify the cause and return the relevant lines plus a minimal fix proposal. Read-only; do not edit or create further tasks. Flag any missing input.” For a writer, add the assigned isolated checkout, base, write scope, and verification expected.
-
-Use [the task contract](references/task-contract.md) when an asynchronous user-visible task, recovery across turns, machine-consumed dependency gate, contested shared resource, or explicit project contract needs more coordination. Load only its applicable sections. Native delegation does not weaken authority, identity, writer isolation, or the no-retry rule after an uncertain side effect.
+Use [the task contract](references/task-contract.md) when an asynchronous user-visible task, recovery across turns, machine-consumed dependency gate, contested shared resource, or explicit project contract needs more coordination. Load only its applicable sections and only the selected target provider reference below for provider-specific launch, cold-reviewer profile, API-key-unset, and resume mechanics. Native delegation does not weaken authority, identity, writer isolation, or the no-retry rule after an uncertain side effect.
 
 ## Configuration and precedence
 
 Apply `AGENTS.md` and trusted project policy to every path. Read `.agents/orchestration.json` and `.agents/orchestration-overlay.md` from the trusted base checkout when the repository uses them, never from an unmerged branch or external fork. Honor explicit review and approval gates, including `review.makerChecker`.
 
-Load private `~/.config/skills-ii/fleet.json` only for configured CLI/SSH placement, provider binaries, or fleet capacity. It is not a prerequisite for native subagents. Reject symlinks; keep mode `0600` and never commit credentials or local topology. Precedence is repository hard boundaries, overlay policy, repository defaults, then fleet placement. Execute configured `*Command` and `commandPrefix` values only as `null` or `list[str]` argv with `shell=False`.
+Load private `~/.config/skills-ii/fleet.json` (mode `0600`, reject symlinks on file and parent dir, never commit) only for configured CLI/SSH placement, provider binaries, or fleet capacity; it is not a prerequisite for native subagents. Precedence is repository hard boundaries (`AGENTS.md`), overlay policy (`.agents/orchestration-overlay.md`), repository defaults (`.agents/orchestration.json`), then fleet placement. Execute configured `*Command` and `commandPrefix` values only as `null` or `list[str]` argv with `shell=False` (via `safe_exec.py repo-cmd`).
 
 ## 1. Pick unclaimed work
 
 Route multi-task graphs to [orchestrate-agents](../orchestrate-agents/SKILL.md), existing-task contact to [agent-communication](../agent-communication/SKILL.md), and historical forensics to [agent-session-investigation](../agent-session-investigation/SKILL.md). Failed discovery never authorizes a replacement. A history fork requires an explicit request and is not a cold review.
 
-For a repository queue, confirm dependencies and claim status and run `tracker.claimCommand` or the established claim lock before worktree creation. Hold on claim conflict (`exit 4`). Keep internal current-response subtasks and meta-review on authorized in-turn subagents (`internal-not-sidebar` invariant — never create a persistent user-visible sidebar task). For a separate task, select ownership before launch:
+- **Route once**:
+  - **Internal current-response subtasks & meta-review (`internal-not-sidebar` invariant)**: Use authorized in-turn subagents (`invoke_subagent`, `Agent`, or `spawn_agent`), never a persistent user-visible sidebar task.
+  - **Any multi-run lifecycle (queues, dependency graphs, or maker -> cold-reviewer -> repair -> merge, even for 1 issue)** -> route to `orchestrate-agents`.
+  - **Existing task lookup, read, or message** -> route to `agent-communication` (never create a replacement because discovery failed).
+  - **Historical session forensics** -> route to `agent-session-investigation` for read-only evidence; investigating a failed handoff never authorizes creating a replacement task.
+  - **Explicit history fork** -> route to the provider's native fork operation (fork only completed Codex history — unfinished turns may not be copied; a fork is not fresh-task creation).
+- **Claim before launch**: When dispatching from a repository queue, confirm the issue or slice is unclaimed and run `tracker.claimCommand` (or `track-work` `issue.mjs claim`) before worktree creation. Hold on claim conflict (`exit 4`), incomplete proof (`exit 6`), or unconfirmed ownership (`exit 7`). For a separate task, select ownership before launch:
 
 | Mode | Result owner |
 |---|---|
@@ -46,7 +50,7 @@ Never promise terminal coordination without a supported observer. The [observati
 
 Prefer native same-runtime delegation when its capabilities fit. For CLI/SSH dispatch, verify enabled provider, configured binary, worker cap, live processes, and disk/worktree headroom on the selected host. Inherit the configured model and effort unless an authorized override is needed; never invent model IDs. Match any permitted choice to the uncertainty, scope, and consequences of a missed result.
 
-Load only the chosen provider reference when its launch, setup, review enforcement, or resume mechanics are needed:
+For Tier-2 cross-provider CLI/tmux/SSH dispatch, prefer [scripts/safe_exec.py](scripts/safe_exec.py) (strictly non-Chief: exits `2` if `SKILLS_II_ROLE=chief` and never allowlisted in `chief_guard.py`) with `repo-cmd` and `dispatch`. It validates `fleet.json` (`0600`, no symlinks, safe `binary`), scrubs all 8 metered/role env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_USE_VERTEXAI`, `AGY_ADC_AUTH`, `XAI_API_KEY`, `SKILLS_II_ROLE`), passes briefs via `--brief-file`/`--brief-stdin` with `shell=False`, and quotes SSH hosts via `ssh -n -o BatchMode=yes` + remote `unset`. Manual shell fallbacks in provider docs use POSIX subshell `unset` + single-quoted heredoc `<<'SKILLS_II_BRIEF_EOF'`. Load only the chosen provider reference when its launch, setup, review enforcement, or resume mechanics are needed:
 
 - [Codex / ChatGPT](references/providers/codex.md)
 - [Claude Code](references/providers/claude.md)
@@ -65,7 +69,7 @@ Require [structured attached reports](references/task-contract.md#attached-child
 
 ## 4. Launch a worker
 
-Pass applicable authority, source-access, checkout, writer, capacity, and provider guard gates before launching. Research missing facts; ask only for an unresolved owner decision. No question-asking skill is a prerequisite.
+Pass applicable authority, source-access, checkout, writer, capacity, and provider guard gates before launching: inspect live tool descriptions first (live tool descriptions govern callable behavior), research discoverable facts before asking, refresh affected live metadata after a destination decision or pause, and ask only for an unresolved owner decision (`Decide:` / `ask-smart-questions` when available; no question-asking skill is a prerequisite).
 
 Launch once. Retain the raw result and derive readiness from it:
 
@@ -76,13 +80,24 @@ Launch once. Retain the raw result and derive readiness from it:
 | Uncertain side effect, timeout, or transport loss | Preserve correlation evidence and reconcile read-only; never re-create. |
 | Proven refusal with no task or setup created | Record `rejected`; do not retry silently. |
 
-For asynchronous creation, keep the [pending-create record](references/task-contract.md#creation-result-and-recovery) before the call. Codex setup resolution (`automatic exact-handle setup-resolution gate`, mandatory for every ownership mode and re-run on resume; fail-closed `queued/unmonitorable` until confirmed via native `read_thread`, never inventing a second caller token or resolving by title/path/listing/transcript search) and surface directives live in [the Codex reference](references/providers/codex.md#automatic-exact-handle-setup-resolution), not in the shared prompt.
+For asynchronous creation, keep the [pending-create record](references/task-contract.md#creation-result-and-recovery) before the call. Codex setup resolution (`automatic exact-handle setup-resolution gate`, mandatory for every ownership mode and re-run on resume; fail-closed `queued/unmonitorable` until confirmed via native `read_thread` — do not describe the child as in flight, never invent a second caller token or resolve by title/path/listing/transcript search, and any failed or exhausted bounded attempt remains fail-closed and never retries creation or creates a replacement) and surface directives live in [the Codex reference](references/providers/codex.md#automatic-exact-handle-setup-resolution), not in the shared prompt.
 
 ## 5. Launch a cold reviewer
 
 Use proportionate parent verification for ordinary work. Use one cold read-only review of the **exact candidate revision** when the user, project policy (`review.makerChecker` included), or consequential risk requires independent review. Add another reviewer only for a distinct required assurance question; sensitive paths do not automatically require two reviewers.
 
-Give the reviewer the criteria, exact checkout/commit or artifact revision, raw diff and relevant evidence, and the required disposition (`APPROVE` vs `CHANGES REQUIRED`, mapped criterion-by-criterion to observed checks and files). Do not provide maker reasoning, suspected conclusions, or history forks (`fork_thread`). A reviewer must not have authored or closely steered the candidate. Use supported read-only enforcement from the chosen provider reference; if the runtime cannot enforce it, state the limitation and choose an approved read-only route. Review does not grant merge or publication authority.
+- **Cold context only**: Never use `fork_thread` or session forks, never share maker chain-of-thought or desired conclusions, and never review code you authored or closely steered. Review does not grant merge or publication authority.
+- **Minimal review brief**: Pass only the target checkout or exact commit SHA, prefetched diff/PR (`git range-diff`) + issue/contract + CI log bundle, and required output format (`APPROVE` vs `CHANGES REQUIRED`, mapped criterion-by-criterion to observed checks and files, declaring the profile used).
+- **4-Profile Cold Reviewer Isolation Matrix** (exact verified CLI flags in `references/providers/<provider>.md` and `scripts/safe_exec.py`):
+
+| Profile | Network / MCP | Filesystem scope | When to use |
+|---|---|---|---|
+| **`R0`** *(default)* | Offline; zero MCP, zero WebFetch/WebSearch | Target checkout read-only + prefetched diff/contract/CI bundle | Default for every automated and PR cold review. |
+| **`R0+split`** | Main reviewer: none. Lookup helper: web only, zero MCP | Main reviewer: repo read-only. Lookup helper: **fresh `0700` empty temp dir (zero repo FS)** | Verifying an external spec, library API, or CVE via a **Tier-2 stateless lookup subprocess** (`safe_exec.py dispatch --role lookup`) receiving ONLY the sanitized question — **NEVER** a Tier-1 workspace subagent. |
+| **`R0-runtime`** | Loopback only (`127.0.0.1` / `localhost`); zero outbound web tools, zero MCP | Target checkout read-only + local test server/DB/Playwright logs | Local UI/API/runtime verification (use Claude or approved external harness; Codex `-s read-only` blocks loopback in macOS Seatbelt). |
+| **`R1-curated`** | Explicit per-run human-approved read-only MCP/doc source | Target checkout read-only | Narrow interactive attended sessions only (**refused with exit `2` by `safe_exec.py` and FORBIDDEN in unattended `repo-queue` loops**). |
+
+- **Fail-closed fallback**: If policy requires strict `R0` and neither `claude` nor `codex` is available (only `agy` `R0-soft`), refuse silent downgrade (`safe_exec.py --strict-r0` exits `2`) and escalate via `Decide:`.
 
 ## 6. Track, message and resume
 
@@ -92,4 +107,4 @@ Read, message, wait, and resume by the confirmed native identity and required ho
 
 ## 7. Scale
 
-Respect native concurrency ceilings and any applicable fleet limits. Preserve one writer per shared resource, isolated concurrent checkouts, a named integration owner, and verification of the combined revision. A completed child never grants authority to merge, publish, interrupt, archive, or delete its branch or worktree. When one worker becomes a graph, hand its existing identity and evidence to `orchestrate-agents` without recreating it.
+Respect native concurrency ceilings and any applicable fleet limits. Preserve one writer per shared resource, isolated concurrent checkouts, a named integration owner, and verification of the combined revision. A completed child never grants authority to merge, publish, interrupt, archive, or delete its branch or worktree. When one `coordinated-single` worker grows into a multi-run repair cycle, wave of issues, or dependency graph, hand over its exact ID, host, cursor, and evidence to `orchestrate-agents` without recreating it rather than running loops inside `dispatch-workers`.

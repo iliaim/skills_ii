@@ -8,6 +8,8 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 
 FRONTMATTER_RE = re.compile(r"\A---\n(.*?)\n---\n", re.DOTALL)
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]*)(?:#([^)]+))?\)")
+MAX_ESTIMATED_TOKENS = 5000
+MAX_DESCRIPTION_CHARS = 350
 
 
 def _parse_frontmatter(text: str) -> dict[str, str]:
@@ -50,18 +52,25 @@ def _headings_and_anchors(markdown: str) -> dict[str, str]:
     return anchors
 
 
-def test_skill_line_count_and_frontmatter() -> None:
+def test_skill_token_budget_and_frontmatter() -> None:
     skill_text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
-    lines = skill_text.splitlines()
-    assert len(lines) <= 240, f"SKILL.md exceeds the 240-line entrypoint budget: {len(lines)}"
+    estimated_tokens = len(skill_text) // 4
+    assert estimated_tokens <= MAX_ESTIMATED_TOKENS, (
+        f"SKILL.md estimated tokens {estimated_tokens} exceeds ceiling {MAX_ESTIMATED_TOKENS}"
+    )
 
     fm = _parse_frontmatter(skill_text)
     assert fm.get("name") == "dispatch-workers"
     assert fm.get("license") == "MIT"
     description = fm.get("description", "")
-    assert 1 <= len(description) <= 1024
+    assert 1 <= len(description) <= MAX_DESCRIPTION_CHARS, (
+        f"description length {len(description)} exceeds {MAX_DESCRIPTION_CHARS}"
+    )
     assert "Use " in description
     assert "Not for " in description
+    assert "1 atomic launch or resume" in description
+    assert "0 loops" in description
+    assert not re.search(r"\.\s+[A-Z]", description), f"Expected 1-sentence description: {description!r}"
 
 
 def test_openai_yaml_metadata() -> None:
@@ -79,38 +88,65 @@ def test_entrypoint_links_to_provider_and_contract_references() -> None:
         ".agents/orchestration.json",
         "~/.config/skills-ii/fleet.json",
         ".agents/orchestration-overlay.md",
+        "scripts/safe_exec.py",
         "references/providers/codex.md",
         "references/providers/claude.md",
         "references/providers/agy.md",
         "references/providers/grok.md",
         "references/task-contract.md",
         "references/advanced-delegation.md",
+        "R0+split",
+        "R0-runtime",
+        "R1-curated",
     ):
         assert token in skill_text, f"Missing {token!r} in SKILL.md"
 
 
-def test_tier2_unsets_all_six_metered_api_keys_and_forbids_orphan_worktrees() -> None:
+def test_tier2_posix_unset_heredoc_safe_exec_and_cold_reviewer_profiles() -> None:
     providers_dir = SKILL_ROOT / "references" / "providers"
     agy_text = (providers_dir / "agy.md").read_text(encoding="utf-8")
     claude_text = (providers_dir / "claude.md").read_text(encoding="utf-8")
     codex_text = (providers_dir / "codex.md").read_text(encoding="utf-8")
     grok_text = (providers_dir / "grok.md").read_text(encoding="utf-8")
 
-    # 1. Antigravity: all 4 Google/Vertex metered keys, hooks.json fail-closed guard, --mode plan, stream-json, resume
+    # 0. Universal v2 provider contract: safe_exec.py, POSIX subshell unset + SKILLS_II_ROLE,
+    # single-quoted heredoc <<'SKILLS_II_BRIEF_EOF', zero unescaped "<brief>" interpolation.
+    for name, text in (
+        ("agy.md", agy_text),
+        ("claude.md", claude_text),
+        ("codex.md", codex_text),
+        ("grok.md", grok_text),
+    ):
+        assert "safe_exec.py" in text, f"{name} missing safe_exec.py reference"
+        assert "unset " in text and "SKILLS_II_ROLE" in text, f"{name} missing POSIX unset + SKILLS_II_ROLE"
+        assert "<<'SKILLS_II_BRIEF_EOF'" in text, f"{name} missing single-quoted heredoc fallback"
+        for unsafe_placeholder in ('"<brief>"', '"<review-brief>"', '"<follow-up>"'):
+            assert unsafe_placeholder not in text, f"{name} contains unsafe shell interpolation {unsafe_placeholder}"
+
+    # 1. Antigravity: all 4 Google/Vertex metered keys, hooks.json guard, R0-soft disclosure, --sandbox, --mode plan, stream-json, resume
     for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "AGY_ADC_AUTH"):
         assert key in agy_text, f"agy.md missing metered key unset {key}"
     assert ".agents/hooks.json" in agy_text
     assert "--mode plan" in agy_text
+    assert "--sandbox" in agy_text
     assert "--output-format stream-json" in agy_text
     assert "--conversation" in agy_text
+    assert "R0-soft" in agy_text
+    assert "--strict-r0" in agy_text
 
-    # 2. Claude: ANTHROPIC_API_KEY, forbids isolation: "worktree" on Reviewer subagents, strict MCP, plan vs worker
+    # 2. Claude: ANTHROPIC_API_KEY, forbids isolation: "worktree" on Reviewer subagents, strict MCP, verified R0/R0+split/R0-runtime/R1-curated
     assert "ANTHROPIC_API_KEY" in claude_text
     assert 'isolation: "worktree"' in claude_text
     assert '--strict-mcp-config --mcp-config \'{"mcpServers":{}}\'' in claude_text
     assert "--permission-mode plan" in claude_text
+    assert "--restricted" in claude_text
+    assert "--disallowed-tools WebSearch,WebFetch" in claude_text
+    assert "--tools WebSearch,WebFetch" in claude_text
+    assert "R0+split" in claude_text
+    assert "R0-runtime" in claude_text
+    assert "R1-curated" in claude_text
 
-    # 3. Codex: OPENAI_API_KEY, Tier-1 create_thread/fork_thread + clientThreadId gate, Tier-2 CLI + < /dev/null + -s read-only
+    # 3. Codex: OPENAI_API_KEY, Tier-1 create_thread/fork_thread + clientThreadId gate, Tier-2 CLI + < /dev/null + R0/R0+split flags
     assert "OPENAI_API_KEY" in codex_text
     assert "create_thread" in codex_text
     assert "fork_thread" in codex_text
@@ -119,13 +155,18 @@ def test_tier2_unsets_all_six_metered_api_keys_and_forbids_orphan_worktrees() ->
     assert "codex -C" in codex_text and "resume" in codex_text
     assert "< /dev/null" in codex_text
     assert "-s read-only" in codex_text
+    assert "--ephemeral" in codex_text
+    assert 'web_search="disabled"' in codex_text
+    assert "mcp_servers={}" in codex_text
+    assert "--skip-git-repo-check" in codex_text
+    assert "R0-runtime" in codex_text
 
-    # 4. Grok: label-queued external/remote bot handoff, zero secrets, outcome-label verification, XAI_API_KEY unset guard
+    # 4. Grok: label-queued external/remote bot handoff, zero secrets, outcome-label verification, POSIX unset XAI_API_KEY
     assert "grok-bot" in grok_text
     assert "secret" in grok_text.lower()
     assert "label" in grok_text.lower()
     assert "XAI_API_KEY" in grok_text
-    assert "env -u XAI_API_KEY" in grok_text
+    assert "unset XAI_API_KEY" in grok_text
 
     # 5. Pre-resume safety cross-links to agent-communication references
     assert "../../../agent-communication/references/claude.md" in claude_text
