@@ -185,4 +185,4 @@ Use the structured report only under [Attached-child reporting](#attached-child-
 
 ### Preferred provider creation contract
 
-This heading is retained as a compatibility pointer. The proposed creation/resolver API is non-normative [design research](../research/durable-orchestration-design.md#preferred-provider-creation-contract), not an available tool or launch prerequisite.
+This heading is retained as a compatibility pointer. The proposed creation/resolver API is non-normative upstream design research (`durable-orchestration-design.md`, "Preferred provider creation contract"), not an available tool or launch prerequisite.
