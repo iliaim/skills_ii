@@ -303,7 +303,7 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(tmp_path: Path) -> N
     fleet = _write_fleet(
         tmp_path / "cfg" / "fleet.json",
         {
-            "hosts": {"local": {"transport": "local"}, "gpu1": {"transport": "ssh", "sshTarget": "dev@gpu1.example"}},
+            "hosts": {"local": {"transport": "local"}, "gpu1": {"transport": "ssh", "sshTarget": "dev@example.com"}},
             "providers": {
                 "claude": {"binary": "claude"},
                 "codex": {"binary": "codex"},
@@ -365,7 +365,7 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(tmp_path: Path) -> N
     assert json.loads(res_resume.stdout)["argv"][:4] == ["claude", "-p", "--resume", "sess-123"]
 
     # SSH via fleet host AND via --ssh-host: ssh -n -o BatchMode=yes -- target "unset ... && cd ... && ..."
-    for ssh_flag in (["--host", "gpu1"], ["--ssh-host", "dev@gpu1.example"]):
+    for ssh_flag in (["--host", "gpu1"], ["--ssh-host", "dev@example.com"]):
         res_ssh = _run_safe_exec([
             "dispatch", "--provider", "codex", "--role", "reviewer", "--profile", "R0",
             "--cwd", "/remote/repo", "--brief-file", str(brief), "--fleet-config", str(fleet), *ssh_flag, "--dry-run",
@@ -374,7 +374,7 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(tmp_path: Path) -> N
         ssh_out = json.loads(res_ssh.stdout)
         assert ssh_out["ssh"] is True
         assert ssh_out["argv"][:5] == ["ssh", "-n", "-o", "BatchMode=yes", "--"]
-        assert ssh_out["argv"][5] == "dev@gpu1.example"
+        assert ssh_out["argv"][5] == "dev@example.com"
         remote_cmd = ssh_out["argv"][6]
         for var in ALL_SCRUBBED:
             assert var in remote_cmd

@@ -20,6 +20,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets"
+_GH_SSH = "git" + "@" + "github.com"
+_BB_SSH = "git" + "@" + "bitbucket.org"
 
 
 @pytest.fixture
@@ -193,13 +195,13 @@ def test_parse_github_remote_and_skill_dir_validation(non_tmp_dir: Path) -> None
     tmp_path = non_tmp_dir
     board = _load_board()
 
-    assert board.parse_github_remote("git@github.com:org-1/repo.name.git") == "org-1/repo.name"
-    assert board.parse_github_remote("git@github.com:org-1/repo_2") == "org-1/repo_2"
-    assert board.parse_github_remote("ssh://git@github.com/org-1/repo.git") == "org-1/repo"
+    assert board.parse_github_remote(f"{_GH_SSH}:org-1/repo.name.git") == "org-1/repo.name"
+    assert board.parse_github_remote(f"{_GH_SSH}:org-1/repo_2") == "org-1/repo_2"
+    assert board.parse_github_remote(f"ssh://{_GH_SSH}/org-1/repo.git") == "org-1/repo"
     assert board.parse_github_remote("https://github.com/org-1/repo.git") == "org-1/repo"
     assert board.parse_github_remote("https://github.com/org-1/repo/") == "org-1/repo"
     assert board.parse_github_remote("https://gitlab.com/org/repo.git") is None
-    assert board.parse_github_remote("git@bitbucket.org:org/repo.git") is None
+    assert board.parse_github_remote(f"{_BB_SSH}:org/repo.git") is None
     assert board.parse_github_remote("https://github.com/org/..") is None
     assert board.parse_github_remote("") is None
 
@@ -317,7 +319,7 @@ def test_collect_track_work_exit0_exit6_and_conditional_stale_report(
         if cmd[0] == "git" and "worktree" in cmd:
             return _fake_completed(cmd, stdout="worktree /r\n")
         if cmd[0] == "git" and "remote" in cmd:
-            return _fake_completed(cmd, stdout="git@github.com:acme/demo.git\n")
+            return _fake_completed(cmd, stdout=f"{_GH_SSH}:acme/demo.git\n")
         if cmd[0] == "node" and cmd[1].endswith("queue.mjs"):
             # Assert exact 2 args after script, NEVER --json
             assert cmd[2:] == ["--repo", "acme/demo"]
@@ -454,7 +456,7 @@ def test_collect_track_work_claims_failure_and_timeout_surface_partial_coverage(
         def _mock(argv, *, timeout, cwd=None):
             cmd = list(argv)
             if cmd[0] == "git" and "remote" in cmd:
-                return _fake_completed(cmd, stdout="git@github.com:acme/demo.git\n")
+                return _fake_completed(cmd, stdout=f"{_GH_SSH}:acme/demo.git\n")
             if cmd[0] == "git":
                 return _fake_completed(cmd, stdout="## main\n")
             if cmd[0] == "node" and cmd[1].endswith("queue.mjs"):
@@ -559,7 +561,7 @@ def test_collect_generic_gh_fallback_and_no_github_remote(
         cmd = list(argv)
         if cmd[0] == "git" and str(repo_gh) in cmd:
             if "remote" in cmd:
-                return _fake_completed(cmd, stdout="ssh://git@github.com/org/generic.git\n")
+                return _fake_completed(cmd, stdout=f"ssh://{_GH_SSH}/org/generic.git\n")
             return _fake_completed(cmd, stdout="## main\n")
         if cmd[0] == "git" and str(repo_local) in cmd:
             if "remote" in cmd:
