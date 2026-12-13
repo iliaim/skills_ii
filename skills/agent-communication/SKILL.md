@@ -6,7 +6,7 @@ license: MIT
 
 # Agent Communication
 
-Communicate with an existing owner through its supported route. This skill owns identity resolution, observation, bounded messages, and intentional continuation. It does not own task acceptance, interruption, cleanup, writer transfer, integration, or session retirement.
+Communicate with an existing owner through its supported route. This skill owns identity resolution, observation, bounded messages, and intentional continuation. It does not own launching new scoped workers or cold reviewers across any provider (route all new worker/reviewer launches to `dispatch-workers`), task acceptance, interruption, cleanup, writer transfer, integration, or session retirement.
 
 ## Ordinary native subagent messages
 
@@ -35,7 +35,7 @@ For durable or replayable messages, separate persisted tasks, cross-provider rou
 |---|---|
 | Inspect an existing owner | Exact native identity and read-only evidence. |
 | Send an in-scope update/request | One supported message to that owner; authority comes from the governing task. |
-| Create a worker, background task, or reviewer | [dispatch-workers](../dispatch-workers/SKILL.md), including Claude. |
+| Create a worker, background task, or cold reviewer | [dispatch-workers](../dispatch-workers/SKILL.md), including Claude. |
 | Explicitly open an interactive Claude session with no assigned work | [Claude session opening](references/claude.md#start-a-new-session). |
 | Coordinate or accept several tasks | [orchestrate-agents](../orchestrate-agents/SKILL.md). |
 | Continue a persisted session | Intentional continuation authority, exact identity, and verified idle writer. |
@@ -57,7 +57,7 @@ Choose by the recipient's hosting runtime, not model brand. The sender's runtime
 | Automation or controller-owned mailbox | [Automation contact](references/automation-contact.md), then the selected transport. |
 | Other | Verify a documented native route; do not invent one. |
 
-Read [local Codex transcripts](references/codex-local-transcripts.md) only for an actual filesystem/rollout diagnostic need. Load no provider reference merely to repeat behavior already supplied by a live native subagent tool.
+Read [local Codex transcripts](references/codex-local-transcripts.md) only for an actual filesystem/rollout diagnostic need. Load no provider reference merely to repeat behavior already supplied by a live native subagent tool. Do not borrow another provider's commands or load every recipient reference for a single-recipient request; launching new scoped workers or cold reviewers across all providers still belongs to `dispatch-workers`.
 
 ## Establish identity before contact or continuation
 

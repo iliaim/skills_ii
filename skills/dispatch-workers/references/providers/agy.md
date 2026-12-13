@@ -34,6 +34,7 @@ env -u GEMINI_API_KEY -u GOOGLE_API_KEY -u GOOGLE_GENAI_USE_VERTEXAI -u AGY_ADC_
 ```
 
 - **Resume exact conversation** (idle conversation only; never `--continue`):
+  Before resuming, run the pre-resume safety checks in [agent-communication/references/antigravity.md#local-brain-transcripts](../../../agent-communication/references/antigravity.md#local-brain-transcripts) and [caller-owned workers and exact-ID continuation](../../../agent-communication/references/antigravity.md#caller-owned-workers-and-exact-id-continuation) — verify exact-ID turn state metadata-first (via `inspect_jsonl.py --backend agy`) alongside live process evidence to prove the conversation is idle before continuing:
 
 ```sh
 env -u GEMINI_API_KEY -u GOOGLE_API_KEY -u GOOGLE_GENAI_USE_VERTEXAI -u AGY_ADC_AUTH \

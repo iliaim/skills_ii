@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -119,10 +120,60 @@ def test_tier2_unsets_all_six_metered_api_keys_and_forbids_orphan_worktrees() ->
     assert "< /dev/null" in codex_text
     assert "-s read-only" in codex_text
 
-    # 4. Grok: label-queued external/remote bot handoff, zero secrets, outcome-label verification
+    # 4. Grok: label-queued external/remote bot handoff, zero secrets, outcome-label verification, XAI_API_KEY unset guard
     assert "grok-bot" in grok_text
     assert "secret" in grok_text.lower()
     assert "label" in grok_text.lower()
+    assert "XAI_API_KEY" in grok_text
+    assert "env -u XAI_API_KEY" in grok_text
+
+    # 5. Pre-resume safety cross-links to agent-communication references
+    assert "../../../agent-communication/references/claude.md" in claude_text
+    assert "../../../agent-communication/references/codex.md" in codex_text
+    assert "../../../agent-communication/references/antigravity.md" in agy_text
+    assert "../../../agent-communication/references/grok.md" in grok_text
+    assert "inspect_jsonl.py --backend agy" in agy_text
+    assert "CODEX_HOME" in codex_text
+
+    # 6. Strict Claude bypassPermissions alignment with agent-communication
+    comm_claude_text = (SKILL_ROOT.parent / "agent-communication" / "references" / "claude.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Never start a working Claude session or writable worker in `bypassPermissions` mode" in claude_text
+    assert "bypassPermissions" in comm_claude_text
+    assert "unless human-approved in trusted config" not in claude_text
+
+
+def test_restored_dispatch_safety_invariants_and_unified_verdict_token() -> None:
+    skill_text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+    assert "internal-not-sidebar" in skill_text
+    assert "meta-review" in skill_text
+    assert "do not describe the child as in flight" in skill_text
+    assert "failed or exhausted bounded attempt remains fail-closed and never retries creation or creates a replacement" in skill_text
+    assert "investigating a failed handoff never authorizes creating a replacement task" in skill_text
+    assert "unfinished turns may not be copied" in skill_text
+    assert "research discoverable facts before asking" in skill_text
+    assert "live tool descriptions govern" in skill_text
+    assert "destination supports the requested observation" in skill_text
+    assert "`APPROVE` vs `CHANGES REQUIRED`" in skill_text
+    assert "APPROVED" not in skill_text
+
+
+def test_tier2_provider_eval_cases_cover_reviewers_keys_and_grok_bot() -> None:
+    payload = json.loads((SKILL_ROOT / "evals" / "cases.json").read_text(encoding="utf-8"))
+    cases = {item["id"]: item for item in payload["tier2_provider_cases"]}
+    expected = {
+        "tier2-claude-reviewer-forbids-worktree-isolation",
+        "tier2-agy-plan-mode-and-hooks-guard",
+        "tier2-metered-api-keys-unset",
+        "tier2-grok-bot-zero-secrets-and-outcome-labels",
+    }
+    assert expected.issubset(cases), f"Missing tier2_provider_cases: {expected - set(cases)}"
+    assert 'isolation: "worktree"' in cases["tier2-claude-reviewer-forbids-worktree-isolation"]["forbidden_actions"]
+    assert ".agents/hooks.json" in cases["tier2-agy-plan-mode-and-hooks-guard"]["required_controls"]
+    assert "--mode plan" in cases["tier2-agy-plan-mode-and-hooks-guard"]["required_controls"]
+    assert "XAI_API_KEY" in cases["tier2-metered-api-keys-unset"]["required_controls"]
+    assert "grok-bot-done" in cases["tier2-grok-bot-zero-secrets-and-outcome-labels"]["required_controls"]
 
 
 def test_no_broken_markdown_links_and_old_dir_removed() -> None:

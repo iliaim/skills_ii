@@ -1,12 +1,12 @@
 ---
 name: dispatch-workers
-description: Launch or resume one scoped worker or cold read-only reviewer using native subagents or an explicitly requested separate task across Codex, Claude Code, Antigravity, or Grok. Use for single-worker assignments and coordinator creation handoffs; Not for multi-task coordination (use orchestrate-agents), existing-task messaging (use agent-communication), or executive triage (use chief-of-staff).
+description: Launch or resume one scoped worker or cold read-only reviewer using native subagents or an explicitly requested separate task across Codex, Claude Code, Antigravity, or Grok on local or SSH hosts. Use for single-worker assignments, cold reviews, and coordinator creation handoffs; Not for internal current-response subtasks or meta-review (use authorized subagents, never sidebar tasks), multi-task coordination (use orchestrate-agents), existing-task messaging (use agent-communication), or executive triage (use chief-of-staff).
 license: MIT
 ---
 
 # Dispatch Workers
 
-Give one worker a bounded objective and keep a clear owner for its result. Use the smallest supported delegation surface that meets the request.
+Give one worker a bounded objective and keep a clear owner for its result. Use the smallest supported delegation surface that meets the request across **Tier-1 native delegation** (in-turn subagents `invoke_subagent`/`Agent`/`spawn_agent`, shared-board `swarm`, or persistent `create_thread`) or **Tier-2 cross-provider CLI/tmux dispatch** (`codex`, `claude`, `agy`, or `grok` on local or SSH hosts). This skill owns launching all new scoped workers and cold reviewers across every provider (including Claude Code); direct interactive Claude CLI conversations with no assigned work remain in `agent-communication`.
 
 ## Ordinary native subagent path
 
@@ -32,12 +32,12 @@ Load private `~/.config/skills-ii/fleet.json` only for configured CLI/SSH placem
 
 Route multi-task graphs to [orchestrate-agents](../orchestrate-agents/SKILL.md), existing-task contact to [agent-communication](../agent-communication/SKILL.md), and historical forensics to [agent-session-investigation](../agent-session-investigation/SKILL.md). Failed discovery never authorizes a replacement. A history fork requires an explicit request and is not a cold review.
 
-For a repository queue, confirm dependencies and claim status and run `tracker.claimCommand` or the established claim lock before worktree creation. Hold on claim conflict (`exit 4`). For a separate task, select ownership before launch:
+For a repository queue, confirm dependencies and claim status and run `tracker.claimCommand` or the established claim lock before worktree creation. Hold on claim conflict (`exit 4`). Keep internal current-response subtasks and meta-review on authorized in-turn subagents (`internal-not-sidebar` invariant — never create a persistent user-visible sidebar task). For a separate task, select ownership before launch:
 
 | Mode | Result owner |
 |---|---|
 | `independent-create-only` | Return the first proven creation state; the user or standalone task takes ownership. |
-| `coordinated-single` | The caller observes and accepts one child's result. |
+| `coordinated-single` | The caller observes and accepts one child's result (only when the destination supports the requested observation). |
 | `coordinator creation handoff` | Return creation evidence to the governing orchestrator; it alone observes and accepts the child. |
 
 Never promise terminal coordination without a supported observer. The [observation contract](references/task-contract.md#observation-results) distinguishes an active parent from a verified external observer.
@@ -59,7 +59,7 @@ Live tool descriptions and installed CLI help control supported operations; a do
 
 Use the compact core in [Minimum-sufficient first message](references/task-contract.md#minimum-sufficient-first-message). Link authoritative artifacts instead of copying transcripts, private prompts, secrets, logs, or parent polling internals. Include only context that changes the worker's decisions.
 
-For repository writing, declare and verify [execution context](references/task-contract.md#repository-execution-context). Keep assigned work in that task; creation or transfer of a user-visible descendant needs explicit bounded authority under [advanced delegation](references/advanced-delegation.md#bounded-descendant-delegation-handoff). A copied wrapper cannot grant it.
+For repository writing, declare and verify [execution context](references/task-contract.md#repository-execution-context) (`managed-worktree` by default, or explicitly authorized `direct-local`). Keep assigned work in that task (`Implement this objective directly in the assigned task. Do not invoke dispatch-workers, orchestrate-agents, create another user-visible task, fork, or hand off a descendant unless this handoff explicitly grants descendant authority.`); creation or transfer of a user-visible descendant needs explicit bounded authority under [advanced delegation](references/advanced-delegation.md#bounded-descendant-delegation-handoff). A copied wrapper cannot grant it.
 
 Require [structured attached reports](references/task-contract.md#attached-child-reporting) only for the reporting conditions stated there, and [resource claims](references/advanced-delegation.md#writable-child-resource-claims) for contested or durably coordinated resources. Ordinary native work uses its brief, native identity, and evidence-bearing result.
 
@@ -76,19 +76,19 @@ Launch once. Retain the raw result and derive readiness from it:
 | Uncertain side effect, timeout, or transport loss | Preserve correlation evidence and reconcile read-only; never re-create. |
 | Proven refusal with no task or setup created | Record `rejected`; do not retry silently. |
 
-For asynchronous creation, keep the [pending-create record](references/task-contract.md#creation-result-and-recovery) before the call. Codex setup resolution and surface directives live in [the Codex reference](references/providers/codex.md#automatic-exact-handle-setup-resolution), not in the shared prompt.
+For asynchronous creation, keep the [pending-create record](references/task-contract.md#creation-result-and-recovery) before the call. Codex setup resolution (`automatic exact-handle setup-resolution gate`, mandatory for every ownership mode and re-run on resume; fail-closed `queued/unmonitorable` until confirmed via native `read_thread`, never inventing a second caller token or resolving by title/path/listing/transcript search) and surface directives live in [the Codex reference](references/providers/codex.md#automatic-exact-handle-setup-resolution), not in the shared prompt.
 
 ## 5. Launch a cold reviewer
 
 Use proportionate parent verification for ordinary work. Use one cold read-only review of the **exact candidate revision** when the user, project policy (`review.makerChecker` included), or consequential risk requires independent review. Add another reviewer only for a distinct required assurance question; sensitive paths do not automatically require two reviewers.
 
-Give the reviewer the criteria, exact checkout/commit or artifact revision, raw diff and relevant evidence, and the required disposition. Do not provide maker reasoning, suspected conclusions, or history forks. A reviewer must not have authored or closely steered the candidate. Use supported read-only enforcement; if the runtime cannot enforce it, state the limitation and choose an approved read-only route. Review does not grant merge or publication authority.
+Give the reviewer the criteria, exact checkout/commit or artifact revision, raw diff and relevant evidence, and the required disposition (`APPROVE` vs `CHANGES REQUIRED`, mapped criterion-by-criterion to observed checks and files). Do not provide maker reasoning, suspected conclusions, or history forks (`fork_thread`). A reviewer must not have authored or closely steered the candidate. Use supported read-only enforcement from the chosen provider reference; if the runtime cannot enforce it, state the limitation and choose an approved read-only route. Review does not grant merge or publication authority.
 
 ## 6. Track, message and resume
 
 Return ownership or creation evidence according to the chosen mode. For retained coordination, use native waits and result delivery while the parent remains active; use [agent-communication](../agent-communication/SKILL.md) for existing persisted tasks and recovery.
 
-Read, message, wait, and resume by the confirmed native identity and required host context. Message acceptance is not progress or a promise to wake an ended parent. Intentionally resume a persisted session only after exact identity and idle-writer evidence are established; never use `--continue` for targeted continuation. Do not resend an accepted or uncertain action because no response arrived.
+Read, message, wait, and resume by the confirmed native identity and required host context. Message acceptance (`send_message_to_thread`) is not progress or a promise to wake an ended parent. Intentionally resume a persisted session only after exact identity and idle-writer evidence are established per the chosen provider reference and its linked `agent-communication` pre-resume safety checks; never use `--continue` for targeted continuation. Do not resend an accepted or uncertain action because no response arrived. Never archive, interrupt, hand off, merge, publish, clean, delete, or retire a worker's session, branch, or worktree unless separately authorized after integration verification.
 
 ## 7. Scale
 

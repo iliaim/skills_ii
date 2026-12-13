@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
+  "name": "skills-ii",
+  "description": "Multi-agent workflow skills for executive coordination, orchestration, worker dispatch, cross-provider communication, and session forensics.",
+  "owner": {
+    "name": "Ilia Imerlishvili",
+    "url": "https://github.com/iliaim"
+  },
+  "plugins": [
+    {
+      "name": "skills-ii",
+      "version": "1.0.0",
+      "source": "./",
+      "description": "Multi-agent workflow skills for executive coordination, repository queue and task-graph orchestration, worker dispatch, cross-provider agent communication, and read-only session forensics.",
+      "author": {
+        "name": "Ilia Imerlishvili",
+        "url": "https://github.com/iliaim"
+      },
+      "homepage": "https://github.com/iliaim/skills_ii",
+      "repository": "https://github.com/iliaim/skills_ii",
+      "license": "MIT",
+      "keywords": [
+        "agents",
+        "orchestration",
+        "chief-of-staff",
+        "dispatch",
+        "multi-agent",
+        "session-investigation"
+      ]
+    }
+  ]
+}

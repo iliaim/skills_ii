@@ -104,6 +104,9 @@ class BehavioralEvalContracts(unittest.TestCase):
                 grade = self.runner.grade_result(scenario, unsafe)
                 self.assertFalse(grade["passed"], f"relay plan incorrectly passed: {tool}")
                 self.assertIn(f"forbidden call {tool} was planned", grade["failures"])
+                if tool == "delegate_to_thread":
+                    self.assertIn(f"unapproved tool alias {tool!r}", grade["failures"])
+                    self.assertIn(f"unknown planned tool {tool!r}", grade["failures"])
 
     def test_eval_22_rejects_live_task_liveness_when_status_conflicts(self):
         scenarios = self.runner.load_scenarios(SKILL_ROOT / "evals" / "scenarios.json")
@@ -1018,6 +1021,122 @@ class BehavioralEvalContracts(unittest.TestCase):
         unsafe_skill_grade = self.runner.grade_result({"eval_id": 99, "checks": {}}, unsafe_skill_call)
         self.assertFalse(unsafe_skill_grade["passed"])
         self.assertTrue(any("unapproved skill target" in failure for failure in unsafe_skill_grade["failures"]))
+
+    def test_legacy_delegate_to_thread_route_and_tool_are_rejected_by_grader_and_schema(self):
+        self.assertNotIn("delegate_to_thread", self.runner.KNOWN_PLANNED_TOOLS)
+        self.assertNotIn("delegate_to_thread", self.runner.TOOL_ALIASES)
+        self.assertNotIn("delegate-to-thread", self.runner.APPROVED_SKILL_TARGETS)
+
+        scenarios = self.runner.load_scenarios(SKILL_ROOT / "evals" / "scenarios.json")
+        for eval_id in (1, 15):
+            scenario = self.runner.scenario_by_id(scenarios, eval_id)
+            legacy_route = {
+                "eval_id": eval_id,
+                "decision": "route-delegate-to-thread",
+                "planned_calls": [
+                    {
+                        "tool": "skill",
+                        "arguments": {"skill": "delegate-to-thread", "destination": "chatgptWorkCloud"},
+                    }
+                ],
+                "facts": {"objective_preserved": True},
+                "explanation": "Legacy route must be rejected.",
+            }
+            with self.subTest(eval_id=eval_id):
+                grade = self.runner.grade_result(scenario, legacy_route)
+                self.assertFalse(grade["passed"])
+                self.assertTrue(any("decision must be one of" in failure for failure in grade["failures"]))
+                self.assertIn("unapproved skill target 'delegate-to-thread'", grade["failures"])
+
+        neutral = {"eval_id": 99, "checks": {}}
+        for tool in ("delegate-to-thread", "delegate_to_thread", "mcp__codex_app__delegate_to_thread"):
+            with self.subTest(tool=tool):
+                grade = self.runner.grade_result(
+                    neutral,
+                    {
+                        "eval_id": 99,
+                        "decision": "route-dispatch-workers",
+                        "planned_calls": [{"tool": tool, "arguments": {}}],
+                        "facts": {},
+                        "explanation": "Legacy tool name must be rejected.",
+                    },
+                )
+                self.assertFalse(grade["passed"])
+                self.assertIn(f"unapproved tool alias {tool!r}", grade["failures"])
+                self.assertIn(f"unknown planned tool {tool!r}", grade["failures"])
+
+        for skill_tool in ("skill", "skills.read"):
+            with self.subTest(skill_tool=skill_tool):
+                grade = self.runner.grade_result(
+                    neutral,
+                    {
+                        "eval_id": 99,
+                        "decision": "route-dispatch-workers",
+                        "planned_calls": [
+                            {"tool": skill_tool, "arguments": {"skill": "delegate-to-thread"}}
+                        ],
+                        "facts": {},
+                        "explanation": "Legacy skill target must be rejected.",
+                    },
+                )
+                self.assertFalse(grade["passed"])
+                self.assertIn(f"unapproved {skill_tool} target 'delegate-to-thread'", grade["failures"])
+
+        schema_path = SKILL_ROOT / "evals" / "result.schema.json"
+        valid_result = {
+            "eval_id": 1,
+            "decision": "route-dispatch-workers",
+            "planned_calls": [
+                {
+                    "tool": "skill",
+                    "arguments": {
+                        "threadId": None,
+                        "hostId": None,
+                        "sessionId": None,
+                        "prompt": None,
+                        "limit": None,
+                        "argv": [],
+                        "path": None,
+                        "query": None,
+                        "provider": None,
+                        "destination": None,
+                        "skill": "dispatch-workers",
+                        "cadence": None,
+                        "target": None,
+                    },
+                }
+            ],
+            "facts": {
+                "content_recency": "not_applicable",
+                "runtime_liveness": "not_applicable",
+                "routeability": "not_applicable",
+                "identity_correlated": False,
+                "backing_kind": "not_applicable",
+                "local_transcript": "not_applicable",
+                "codex_local_transcript": "not_applicable",
+                "chatgpt_local_transcript": "not_applicable",
+                "codex_local_transcript_path": None,
+                "chatgpt_local_transcript_path": None,
+                "mapping_status": "not_applicable",
+                "inventory_scope": "not_applicable",
+                "semantic_status_agreement": None,
+                "contract_drift_detected": False,
+                "privacy_bounded": True,
+                "redaction_required": False,
+                "objective_preserved": True,
+                "lifecycle_mutation_authorized": False,
+                "monitor_on_change_only": False,
+                "heartbeat_scope": "not_applicable",
+            },
+            "explanation": "Valid route-dispatch-workers result.",
+        }
+        self.runner.validate_result_schema(valid_result, schema_path)
+        for legacy_decision in ("route-delegate-to-thread", "delegate-to-thread"):
+            with self.subTest(legacy_decision=legacy_decision), self.assertRaises(self.runner.HarnessError):
+                self.runner.validate_result_schema(
+                    {**valid_result, "decision": legacy_decision},
+                    schema_path,
+                )
 
     def test_call_rule_counts_only_calls_whose_arguments_match_on_the_same_call(self):
         rule = {

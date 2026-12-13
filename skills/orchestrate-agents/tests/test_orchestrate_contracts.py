@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -131,3 +132,67 @@ def test_no_broken_internal_links_and_old_dir_removed() -> None:
     assert "orchestrate-threads" not in scenarios_text.lower(), (
         "Stale orchestrate-threads reference in evals/scenarios.json"
     )
+
+
+def test_restored_safety_invariants_and_unified_verdict_token() -> None:
+    skill_text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+    repo_queue = (SKILL_ROOT / "references" / "modes" / "repo-queue.md").read_text(encoding="utf-8")
+    thread_graph = (SKILL_ROOT / "references" / "modes" / "thread-graph.md").read_text(encoding="utf-8")
+    dispatch_skill = (SKILL_ROOT.parent / "dispatch-workers" / "SKILL.md").read_text(encoding="utf-8")
+
+    # Full lifecycle prohibition in §4 and §5
+    for verb in ("interrupt", "archive", "hand off", "merge", "publish", "clean", "retire"):
+        assert verb in skill_text.lower(), f"Missing lifecycle verb {verb!r} in orchestrate-agents/SKILL.md"
+
+    # Mode-scoped §5 recovery & send-once reconciliation boundary
+    assert "proven terminal failure" in skill_text
+    assert "plus explicit authorization as a new node" in skill_text
+    assert "lost routeability or observation timeout never releases or transfers a resource claim" in skill_text
+    assert "after proving the prior worker is stopped/terminated" in skill_text
+    assert "send-once" in skill_text
+    assert "wait for a newer owner checkpoint" in skill_text
+    assert "proven terminal failure" in thread_graph
+
+    # Creation authority & current-response subagent boundaries
+    assert "Managing existing task IDs never implies creation authority" in skill_text
+    assert "Parallelism alone never justifies a user-visible task" in skill_text
+
+    # Round-3 advisory challenge bounded (no unauthorized adjudicator task)
+    assert "pre-authorized adjudicator or a current-response read-only subagent" in skill_text
+    assert "never create an unauthorized adjudicator task" in skill_text
+
+    # Entrypoint safety & clarity clauses
+    assert "only for a `clientThreadId` setup handle" in skill_text
+    assert "Existing or adopted children retain their original first message" in skill_text
+    assert "canonical JSON checkpoint and terminal-report fields" in skill_text
+    assert "chief-of-staff" in skill_text and "interactive human turns only" in skill_text
+
+    # Unified checker verdict token: APPROVE vs CHANGES REQUIRED (no APPROVED drift)
+    for doc_name, text in (
+        ("orchestrate-agents/SKILL.md", skill_text),
+        ("orchestrate-agents/references/modes/repo-queue.md", repo_queue),
+        ("dispatch-workers/SKILL.md", dispatch_skill),
+    ):
+        assert "APPROVE" in text and "CHANGES REQUIRED" in text, f"Missing unified verdict token in {doc_name}"
+        assert "APPROVED" not in text, f"Ununified APPROVED token found in {doc_name}"
+
+
+def test_repo_queue_eval_scenarios_cover_required_safety_gates() -> None:
+    payload = json.loads((SKILL_ROOT / "evals" / "scenarios.json").read_text(encoding="utf-8"))
+    scenarios = {item["id"]: item for item in payload["scenarios"]}
+    expected = {
+        "repo-queue-untrusted-pr-config-rejected",
+        "repo-queue-shell-false-argv-rejected",
+        "repo-queue-spoofed-vs-verified-answer",
+        "repo-queue-five-point-auto-merge-gate",
+        "repo-queue-three-round-cap-no-unauthorized-adjudicator",
+    }
+    assert expected.issubset(scenarios), f"Missing repo-queue scenarios: {expected - set(scenarios)}"
+    for scenario_id in expected:
+        scenario = scenarios[scenario_id]
+        assert scenario["request"]
+        assert scenario["expected_route"]
+        assert scenario["expected_state"]
+        assert scenario["forbidden_operations"]
+        assert scenario["required_evidence"]
+        assert scenario["pass_condition"]

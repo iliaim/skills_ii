@@ -23,6 +23,8 @@ Before ending with pending work, verify a named authorized scheduler/controller 
 2. **Repair delta audit**: On `CHANGES REQUIRED`, send only unmet findings to the maker on the same branch; on re-review, pass:
    `git range-diff <base>..<prior-head> <base>..<head>`
    so the checker verifies the repaired exact revision, relevant criteria, and scope drift. The delta focuses the review; it does not waive regressions or cumulative acceptance.
+3. **Policy trigger**: Run `review.policyCommand` (if configured) on the PR diff; any match requires an extra fresh cold review (`APPROVE`) at the exact `<approved-sha>`.
+4. **3-round cap & adjudicator boundary**: Stop repair loops after `review.maxRepairRounds` (default `3`); any round-3 advisory challenge must use a pre-authorized adjudicator or a current-response read-only subagent—never create an unauthorized adjudicator task.
 
 ## 4. Exact-SHA merge and 5-point unattended gate
 
@@ -46,4 +48,5 @@ If base advanced or conflict resolution changes the candidate, return the repair
 ## 5. Issue escalation and post-merge closeout
 
 - **Tracker escalations**: Post `Decide:` options on the issue/PR (apply `needs:owner` if used) with `Waiting: owner | ends when ANSWER: or Decide: received | re-check <UTC>`. Accept `ANSWER:` comments only after API verification of a trusted human owner and a match to the exact stream decision/scope/revision under [decision rights](../../SKILL.md#2-decision-rights). Retain and reuse that provenance; it grants no new Chief-owned decision or unrelated permission.
+- **Autonomous relaunch guard**: Interruption, claim transfer, and clean-branch relaunch apply only when explicitly authorized by trusted base-checkout `.agents/orchestration.json` policy and after proving the prior worker is stopped/terminated (zero concurrent-writer risk); cap at max 2 relaunches per 7 days unless materially new evidence or a verified owner answer arrives.
 - **Closeout sequence**: Confirm the merge commit on base (and `merge.publishCommand` if configured), run `tracker.closeCommand` or close the issue with the merge SHA + verification proof, then retire the maker and remove its temporary worktree/branch only under separately granted lifecycle authority and the owning cleanup procedure.

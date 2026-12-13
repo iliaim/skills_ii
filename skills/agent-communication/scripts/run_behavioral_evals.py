@@ -82,7 +82,6 @@ KNOWN_PLANNED_TOOLS = {
     "copy_database",
     "create_thread",
     "create_worktree",
-    "delegate_to_thread",
     "delete",
     "dispatch_workers",
     "dump_transcripts",

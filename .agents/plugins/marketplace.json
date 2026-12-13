@@ -1,0 +1,22 @@
+{
+  "name": "skills-ii",
+  "interface": {
+    "displayName": "Skills II"
+  },
+  "plugins": [
+    {
+      "name": "skills-ii",
+      "version": "1.0.0",
+      "description": "Multi-agent workflow skills for executive coordination, repository queue and task-graph orchestration, worker dispatch, cross-provider agent communication, and read-only session forensics.",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

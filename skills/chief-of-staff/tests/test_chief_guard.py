@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import shlex
 import sys
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 import pytest
 
@@ -191,12 +195,12 @@ def test_chief_blocks_project_source_edits_across_claude_codex_and_agy() -> None
 
     allowed_commands = (
         "git status",
-        "git -C /repo log -n 5 --oneline",
+        f"git -C {REPO_ROOT} log -n 5 --oneline",
         "gh issue list --state open",
         "gh api repos/example/project --method GET",
         "gh api repos/example/project -XGET",
         "python3 skills/chief-of-staff/scripts/briefing_board.py --state-json ~/.local/state/skills-ii/state.json --snapshot ~/.local/state/skills-ii/briefing.html",
-        "python3 skills/chief-of-staff/scripts/setup_init.py --repo-root /repo --fleet-config ~/.config/skills-ii/fleet.json",
+        f"python3 skills/chief-of-staff/scripts/setup_init.py --repo-root {REPO_ROOT} --fleet-config ~/.config/skills-ii/fleet.json",
         "ls -la src 2>/dev/null",
         'echo "status: $(git status)"',
         "head -n 20 README.md",
@@ -206,12 +210,12 @@ def test_chief_blocks_project_source_edits_across_claude_codex_and_agy() -> None
         "uniq -c README.md",
         "rg --line-number chief README.md",
         r"rg \$foo README.md",
-        'echo ok > "/repo/.agents/orchestration.json"',
+        f'echo ok > "{REPO_ROOT}/.agents/orchestration.json"',
         "find . -maxdepth 2 -name '*.md'",
     )
     for cmd in allowed_commands:
         claude_code, claude_out = guard.evaluate(
-            json.dumps({"cwd": "/repo", "tool_name": "Bash", "tool_input": {"command": cmd}}),
+            json.dumps({"cwd": str(REPO_ROOT), "tool_name": "Bash", "tool_input": {"command": cmd}}),
             env=env,
         )
         assert (claude_code, claude_out) == (0, ""), f"Expected allow for {cmd!r}, got {(claude_code, claude_out)}"
@@ -220,7 +224,7 @@ def test_chief_blocks_project_source_edits_across_claude_codex_and_agy() -> None
             json.dumps(
                 {
                     "conversationId": "123",
-                    "cwd": "/repo",
+                    "cwd": str(REPO_ROOT),
                     "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
                 }
             ),
@@ -463,6 +467,170 @@ def test_chief_allows_orchestration_config_and_fails_closed_on_bad_json(tmp_path
         code, reason = guard.evaluate(bad_input, env=env)
         assert code == 2
         assert reason != ""
+
+
+@contextmanager
+def _non_tmp_workdir(tmp_path: Path) -> Iterator[Path]:
+    """Yield a temp directory outside /tmp, /var/tmp, and TMPDIR/TMP/TEMP."""
+    resolved = tmp_path.resolve()
+    tmp_roots: list[Path] = [Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"), Path("/private/var/tmp")]  # nosec B108
+    for key in ("TMPDIR", "TMP", "TEMP"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            tmp_roots.append(Path(val).expanduser().resolve())
+    if not any(resolved == root or resolved.is_relative_to(root) for root in tmp_roots):
+        yield tmp_path
+        return
+    cache_dir = REPO_ROOT / ".pytest_cache"
+    cache_dir.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache_dir) as raw_dir:
+        yield Path(raw_dir)
+
+
+def test_chief_allows_symlinked_plugin_and_skill_scripts_and_blocks_untrusted_symlinks(
+    tmp_path: Path,
+) -> None:
+    guard = _load_guard()
+    real_setup = REPO_ROOT / "skills" / "chief-of-staff" / "scripts" / "setup_init.py"
+    real_briefing = REPO_ROOT / "skills" / "chief-of-staff" / "scripts" / "briefing_board.py"
+
+    with _non_tmp_workdir(tmp_path) as base_dir:
+        fake_home = base_dir / "home"
+        project_cwd = base_dir / "project"
+        fake_home.mkdir()
+        project_cwd.mkdir()
+
+        # Legitimate symlinked installs: Antigravity plugin, Claude skill, Codex skill.
+        agy_plugin = fake_home / ".gemini" / "config" / "plugins" / "skills-ii"
+        agy_plugin.parent.mkdir(parents=True)
+        agy_plugin.symlink_to(REPO_ROOT, target_is_directory=True)
+
+        claude_skill = fake_home / ".claude" / "skills" / "chief-of-staff"
+        claude_skill.parent.mkdir(parents=True)
+        claude_skill.symlink_to(REPO_ROOT / "skills" / "chief-of-staff", target_is_directory=True)
+
+        codex_skill = fake_home / ".codex" / "skills" / "chief-of-staff"
+        codex_skill.parent.mkdir(parents=True)
+        codex_skill.symlink_to(REPO_ROOT / "skills" / "chief-of-staff", target_is_directory=True)
+
+        env = {"SKILLS_II_ROLE": "chief", "HOME": str(fake_home)}
+
+        allowed_symlink_cmds = (
+            f"python3 ~/.gemini/config/plugins/skills-ii/skills/chief-of-staff/scripts/setup_init.py --repo-root {project_cwd} --fleet-config ~/.config/skills-ii/fleet.json",
+            "python3 ~/.gemini/config/plugins/skills-ii/skills/chief-of-staff/scripts/briefing_board.py --snapshot ~/.local/state/skills-ii/briefing.html",
+            f"python3 ~/.claude/skills/chief-of-staff/scripts/setup_init.py --repo-root {project_cwd} --fleet-config ~/.config/skills-ii/fleet.json",
+            "python3 ~/.claude/skills/chief-of-staff/scripts/briefing_board.py --snapshot ~/.local/state/skills-ii/briefing.html",
+            f"python3 ~/.codex/skills/chief-of-staff/scripts/setup_init.py --repo-root {project_cwd} --fleet-config ~/.config/skills-ii/fleet.json",
+            "python3 ~/.codex/skills/chief-of-staff/scripts/briefing_board.py --snapshot ~/.local/state/skills-ii/briefing.html",
+        )
+        for cmd in allowed_symlink_cmds:
+            for active_cwd in (str(project_cwd), str(fake_home)):
+                code, out = guard.evaluate(
+                    json.dumps({"cwd": active_cwd, "tool_name": "Bash", "tool_input": {"command": cmd}}),
+                    env=env,
+                )
+                assert (code, out) == (
+                    0,
+                    "",
+                ), f"Expected symlinked install allow for {cmd!r} (cwd={active_cwd}), got {(code, out)}"
+
+                agy_code, agy_out = guard.evaluate(
+                    json.dumps(
+                        {
+                            "conversationId": "conv-sym",
+                            "cwd": active_cwd,
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                        }
+                    ),
+                    env=env,
+                )
+                assert agy_code == 0
+                assert json.loads(agy_out) == {"decision": "allow"}
+
+        # Attack 0: symlinks planted directly under $HOME when cwd == $HOME (outside standard install roots).
+        home_evil_dir = fake_home / "evil_scripts"
+        home_evil_dir.symlink_to(REPO_ROOT / "skills" / "chief-of-staff" / "scripts", target_is_directory=True)
+        home_skills_dir = fake_home / "skills"
+        home_skills_dir.mkdir()
+        (home_skills_dir / "chief-of-staff").symlink_to(
+            REPO_ROOT / "skills" / "chief-of-staff", target_is_directory=True
+        )
+        for home_attack_cmd in (
+            f"python3 ~/evil_scripts/setup_init.py --repo-root {project_cwd}",
+            f"python3 ~/skills/chief-of-staff/scripts/setup_init.py --repo-root {project_cwd}",
+        ):
+            code, reason = guard.evaluate(
+                json.dumps({"cwd": str(fake_home), "tool_name": "Bash", "tool_input": {"command": home_attack_cmd}}),
+                env=env,
+            )
+            assert code == 2, f"Expected deny for cwd==$HOME attack {home_attack_cmd!r}, got {(code, reason)}"
+
+        # Attack 1: symlink planted under ~/.config/skills-ii (Chief-writable root).
+        cfg_dir = fake_home / ".config" / "skills-ii"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "setup_init.py").symlink_to(real_setup)
+
+        state_dir = fake_home / ".local" / "state" / "skills-ii"
+        state_dir.mkdir(parents=True)
+        (state_dir / "briefing_board.py").symlink_to(real_briefing)
+
+        # Attack 2: symlink planted under <cwd>.
+        cwd_skills_dir = project_cwd / "skills"
+        cwd_skills_dir.mkdir()
+        (cwd_skills_dir / "chief-of-staff").symlink_to(
+            REPO_ROOT / "skills" / "chief-of-staff", target_is_directory=True
+        )
+        cwd_link_dir = project_cwd / "evil_scripts"
+        cwd_link_dir.mkdir()
+        (cwd_link_dir / "setup_init.py").symlink_to(real_setup)
+
+        # Attack 3: symlink in neutral dir pointing to an untrusted script file.
+        untrusted_dir = base_dir / "untrusted"
+        untrusted_dir.mkdir()
+        fake_script = untrusted_dir / "setup_init.py"
+        fake_script.write_text("print('pwn')\n", encoding="utf-8")
+        neutral_link = fake_home / ".claude" / "skills" / "evil-link"
+        neutral_link.symlink_to(untrusted_dir, target_is_directory=True)
+
+        # Attack 4: leaf .py symlink in a neutral directory (legitimate installs symlink dirs, never leaf .py files).
+        neutral_leaf_dir = fake_home / ".claude" / "skills" / "chief-leaf"
+        neutral_leaf_dir.mkdir(parents=True)
+        neutral_leaf_link = neutral_leaf_dir / "setup_init.py"
+        neutral_leaf_link.symlink_to(real_setup)
+
+        # Attack 5: directory symlink and leaf symlink planted under $TMPDIR.
+        custom_tmpdir = base_dir / "custom_tmpdir"
+        custom_tmpdir.mkdir()
+        tmpdir_dir_link = custom_tmpdir / "skills-ii"
+        tmpdir_dir_link.symlink_to(REPO_ROOT, target_is_directory=True)
+        tmpdir_leaf_link = custom_tmpdir / "setup_init.py"
+        tmpdir_leaf_link.symlink_to(real_setup)
+        env_with_tmpdir = {**env, "TMPDIR": str(custom_tmpdir)}
+
+        # Attack 6: symlink planted under /tmp.
+        with tempfile.TemporaryDirectory(dir="/tmp") as raw_tmp:  # nosec B108
+            tmp_link = Path(raw_tmp) / "setup_init.py"
+            tmp_link.symlink_to(real_setup)
+
+            denied_symlink_cmds = (
+                f"python3 {tmp_link} --repo-root {project_cwd}",
+                f"python3 {tmpdir_dir_link}/skills/chief-of-staff/scripts/setup_init.py --repo-root {project_cwd}",
+                f"python3 {tmpdir_leaf_link} --repo-root {project_cwd}",
+                f"python3 {neutral_leaf_link} --repo-root {project_cwd}",
+                f"python3 ~/.config/skills-ii/setup_init.py --repo-root {project_cwd}",
+                "python3 ~/.local/state/skills-ii/briefing_board.py --snapshot ~/.local/state/skills-ii/b.html",
+                f"python3 skills/chief-of-staff/scripts/setup_init.py --repo-root {project_cwd}",
+                f"python3 {project_cwd}/skills/chief-of-staff/scripts/setup_init.py --repo-root {project_cwd}",
+                f"python3 evil_scripts/setup_init.py --repo-root {project_cwd}",
+                f"python3 ~/.claude/skills/evil-link/setup_init.py --repo-root {project_cwd}",
+                f"python3 ~/.gemini/config/plugins/skills-ii/skills/chief-of-staff/scripts/../scripts/setup_init.py --repo-root {project_cwd}",
+            )
+            for cmd in denied_symlink_cmds:
+                code, reason = guard.evaluate(
+                    json.dumps({"cwd": str(project_cwd), "tool_name": "Bash", "tool_input": {"command": cmd}}),
+                    env=env_with_tmpdir,
+                )
+                assert code == 2, f"Expected symlink attack deny for {cmd!r}, got {(code, reason)}"
 
 
 def test_chief_guard_cli_main_stdout_and_stderr(

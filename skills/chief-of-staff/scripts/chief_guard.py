@@ -21,6 +21,7 @@ REASON = (
 )
 _ROLE_ENV_VAR, _CHIEF_ROLE = "SKILLS_II_ROLE", "chief"
 _DARWIN_SYSTEM_SYMLINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})  # nosec B108
+_TMP_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")  # nosec B108
 _TRUSTED_SCRIPTS_DIR = posixpath.normpath(str(Path(__file__).resolve().parent))
 _TRUSTED_BIN_DIRS = frozenset({"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"})
 
@@ -164,6 +165,17 @@ def _resolve_lexical_path(raw_path: str, cwd: str | None, env: Mapping[str, str]
     return None if _has_traversal(norm) else norm
 
 
+def _gemini_roots(env: Mapping[str, str] | None) -> list[str]:
+    source_env, home = (env if env is not None else os.environ), _home_dir(env)
+    gemini_roots = [f"{home}/.gemini"]
+    for key in ("GEMINI_ROOT", "GEMINI_HOME", "AGY_GEMINI_ROOT"):
+        if (val := source_env.get(key)) and "\x00" not in val and not _has_traversal(val):
+            g_norm = _norm_posix(_expand_home(val.strip(), home))
+            if g_norm.startswith("/"):
+                gemini_roots.extend((g_norm, f"{g_norm}/.gemini"))
+    return gemini_roots
+
+
 def _chief_writable_user_roots(env: Mapping[str, str] | None) -> tuple[list[str], list[str]]:
     source_env, home = (env if env is not None else os.environ), _home_dir(env)
     cfg_roots, st_roots = [f"{home}/.config"], [f"{home}/.local/state"]
@@ -171,12 +183,21 @@ def _chief_writable_user_roots(env: Mapping[str, str] | None) -> tuple[list[str]
         if (val := source_env.get(var)) and not _has_traversal(val):
             target.append(_norm_posix(_expand_home(val, home)))
     user_roots = [f"{root}/{ns}" for root in cfg_roots + st_roots for ns in _ALLOWED_CONFIG_NAMESPACES]
-    gemini_roots = [f"{home}/.gemini"]
-    for key in ("GEMINI_ROOT", "GEMINI_HOME", "AGY_GEMINI_ROOT"):
-        if (val := source_env.get(key)) and not _has_traversal(val):
-            g_norm = _norm_posix(_expand_home(val, home))
-            gemini_roots.extend((g_norm, f"{g_norm}/.gemini"))
-    return user_roots, [f"{g}/{p}/brain" for g in gemini_roots for p in _ALLOWED_GEMINI_PRODUCTS]
+    return user_roots, [f"{g}/{p}/brain" for g in _gemini_roots(env) for p in _ALLOWED_GEMINI_PRODUCTS]
+
+
+def _standard_install_roots(env: Mapping[str, str] | None, untrusted_roots: list[str]) -> list[str]:
+    """Return non-Chief-writable standard user plugin/skill install roots."""
+    source_env, home = (env if env is not None else os.environ), _home_dir(env)
+    candidates: list[str] = [f"{g}/config/plugins" for g in _gemini_roots(env)]
+    candidates.extend((f"{home}/.claude/skills", f"{home}/.codex/skills", f"{home}/.agents/skills"))
+    for key in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+        if (val := source_env.get(key)) and val.strip() and "\x00" not in val and not _has_traversal(val):
+            expanded = _norm_posix(_expand_home(val.strip(), home))
+            if expanded.startswith("/"):
+                candidates.append(f"{expanded}/skills")
+    expanded_roots = _expand_root_variants(candidates)
+    return [r for r in expanded_roots if not any(_is_under_dir(r, bad) for bad in untrusted_roots)]
 
 
 def _allowed_chief_path(raw_path: str, cwd: str | None = None, env: Mapping[str, str] | None = None) -> bool:
@@ -422,21 +443,114 @@ def _check_gh_tokens(args: list[str]) -> bool:
     return True
 
 
+def _expand_root_variants(roots: list[str]) -> list[str]:
+    """Include lexical and canonical forms of existing roots so platform symlinks (e.g. /var -> /private/var) match."""
+    expanded: list[str] = []
+    for root in roots:
+        norm = _norm_posix(root)
+        if norm not in expanded:
+            expanded.append(norm)
+        real: str | None = None
+        try:
+            candidate = Path(norm)
+            if candidate.exists():
+                real = _norm_posix(str(candidate.resolve()))
+        except OSError:
+            real = None
+        if real and real not in expanded:
+            expanded.append(real)
+    return expanded
+
+
+def _has_symlink_under_roots(
+    abs_posix_path: str, forbidden_roots: list[str], exempt_roots: list[str] | tuple[str, ...] = ()
+) -> bool:
+    """Return True if any non-system symlink component of abs_posix_path resides under forbidden_roots
+    (unless strictly inside an exempt standard install root)."""
+    target = Path(abs_posix_path)
+    for current in list(reversed(target.parents)) + [target]:
+        try:
+            if current.is_symlink():
+                if (
+                    current != target and sys.platform == "darwin"
+                    and current in _DARWIN_SYSTEM_SYMLINKS and os.lstat(current).st_uid == 0
+                ):
+                    continue
+                cur_norm = _norm_posix(str(current))
+                if any(_is_under_dir(cur_norm, root) for root in forbidden_roots):
+                    if exempt_roots and any(
+                        _is_under_dir(cur_norm, exempt) and cur_norm != exempt for exempt in exempt_roots
+                    ):
+                        continue
+                    return True
+            elif current != target and current.exists() and not current.is_dir():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _untrusted_tmp_roots(env: Mapping[str, str] | None) -> list[str]:
+    """Return canonicalizable temp roots including TMPDIR/TMP/TEMP from env."""
+    source_env, home = (env if env is not None else os.environ), _home_dir(env)
+    roots = list(_TMP_ROOTS)
+    for key in ("TMPDIR", "TMP", "TEMP"):
+        val = source_env.get(key)
+        if isinstance(val, str) and val.strip() and "\x00" not in val and not _has_traversal(val):
+            expanded = _expand_home(val.strip(), home)
+            if expanded.startswith("/"):
+                roots.append(_norm_posix(expanded))
+    return roots
+
+
 def _is_trusted_chief_script(raw_script: str, cwd: str | None, env: Mapping[str, str] | None) -> tuple[bool, str]:
     resolved = _resolve_lexical_path(raw_script, cwd=cwd, env=env)
-    if resolved is None or _has_unsafe_symlink(resolved):
+    if resolved is None:
         return (False, "")
     script_name = posixpath.basename(resolved)
     if script_name not in _ALLOWED_CHIEF_SCRIPTS:
         return (False, "")
-    user_roots, brain_roots = _chief_writable_user_roots(env)
-    if any(_is_under_dir(resolved, p) for p in user_roots + brain_roots + ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"]):  # nosec B108
+    try:
+        if Path(resolved).is_symlink():
+            return (False, "")
+    except OSError:
         return (False, "")
-    trusted_dirs = {_TRUSTED_SCRIPTS_DIR}
+    user_roots, brain_roots = _chief_writable_user_roots(env)
+    untrusted_roots = _expand_root_variants(user_roots + brain_roots + _untrusted_tmp_roots(env))
+    if any(_is_under_dir(resolved, p) for p in untrusted_roots):
+        return (False, "")
+    if _has_symlink_under_roots(resolved, untrusted_roots):
+        return (False, "")
+    try:
+        real_path = Path(resolved).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return (False, "")
+    if not real_path.is_file() or real_path.name not in _ALLOWED_CHIEF_SCRIPTS:
+        return (False, "")
+    real_norm = _norm_posix(str(real_path))
+    if any(_is_under_dir(real_norm, p) for p in untrusted_roots):
+        return (False, "")
+    real_parent = _norm_posix(str(real_path.parent))
     cwd_norm = _resolve_valid_cwd(cwd, env)
-    if cwd_norm is not None and not _has_unsafe_symlink(cwd_norm):
-        trusted_dirs.update({f"{cwd_norm}/skills/chief-of-staff/scripts", f"{cwd_norm}/.agents/skills/chief-of-staff/scripts"})
-    return (True, script_name) if posixpath.dirname(resolved) in trusted_dirs else (False, "")
+    if cwd_norm is not None:
+        cwd_roots = _expand_root_variants([cwd_norm])
+        exempt = _standard_install_roots(env, untrusted_roots) if real_parent == _TRUSTED_SCRIPTS_DIR else ()
+        if _has_symlink_under_roots(resolved, cwd_roots, exempt_roots=exempt):
+            return (False, "")
+    trusted_dirs = {_TRUSTED_SCRIPTS_DIR}
+    if (
+        cwd_norm is not None
+        and not _has_unsafe_symlink(cwd_norm)
+        and not any(_is_under_dir(cwd_norm, p) for p in untrusted_roots)
+    ):
+        try:
+            cwd_real = _norm_posix(str(Path(cwd_norm).resolve(strict=True)))
+        except (OSError, RuntimeError):
+            cwd_real = cwd_norm
+        trusted_dirs.update(
+            {f"{cwd_real}/skills/chief-of-staff/scripts", f"{cwd_real}/.agents/skills/chief-of-staff/scripts"}
+        )
+    return (True, real_path.name) if real_parent in trusted_dirs else (False, "")
 
 
 def _validate_chief_script_flags(

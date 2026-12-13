@@ -14,7 +14,7 @@ Read only for Codex/ChatGPT launch, setup, observation, or resume mechanics. Sha
 
 For an ordinary subtask returning to the same active parent, use exposed native collaboration tools such as `spawn_agent`, `send_message`, `followup_task`, and `wait_agent`. Retain their exact native child identity and result delivery; no user-visible creation contract or setup procedure applies. [Current-task communication](../../../agent-communication/references/codex.md#current-task-subagents) distinguishes queued context from an idle-agent trigger.
 
-For an authorized fresh user-visible task, call the exposed `create_thread` operation once and preserve its raw result. Use `fork_thread` only for an explicitly requested history fork; it is never a fresh or cold reviewer launch. A setup-only result must pass the gate below before task operations. Do not silently substitute a user-visible task for an unavailable native subagent.
+For an authorized fresh user-visible task, call the exposed `create_thread` operation once and preserve its raw result. Use `fork_thread` only for an explicitly requested history fork (forking completed Codex history — unfinished turns may not be copied); it is never a fresh or cold reviewer launch. A setup-only result must pass the gate below before task operations. Do not silently substitute a user-visible task for an unavailable native subagent.
 
 ## Automatic exact-handle setup resolution
 
@@ -62,6 +62,7 @@ env -u OPENAI_API_KEY codex exec --cd <worktree> -s read-only "<review-brief>" <
 ```
 
 - **Resume exact persisted session** (idle writer only, verified rollout under `CODEX_HOME`):
+  Before resuming, run the full pre-resume safety checks in [agent-communication/references/codex.md#continue-an-idle-persisted-session](../../../agent-communication/references/codex.md#continue-an-idle-persisted-session) and [reconcile a queue when another server may own the thread](../../../agent-communication/references/codex.md#reconcile-a-queue-when-another-server-may-own-the-thread) — resolve the owning `CODEX_HOME` state root, corroborate writer-lock / owning-controller turn activity (a lock file or `notLoaded` alone is insufficient), and forbid resuming any ephemeral session, active writer, or unresolved ID:
 
 ```sh
 env -u OPENAI_API_KEY codex -C <cwd> resume <session-id>

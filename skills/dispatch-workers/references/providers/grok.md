@@ -27,8 +27,13 @@ When a task requires privileges or consoles unavailable on local worker hosts (e
 When `~/.config/skills-ii/fleet.json` or `.agents/orchestration.json` enables direct `grok` CLI execution:
 
 - **Feature-detect first**: Verify the installed `grok` binary (`grok --help`, `grok agent stdio`) on the target host before first dispatch; installed flags can differ from web docs.
-- **Metered spend & keys**: Unset metered API keys when subscription/OAuth auth is configured; require explicit owner spend authorization before running metered `XAI_API_KEY` API dispatches.
-- **Headless / stdin discipline**: Pass `< /dev/null` on one-shot headless invocations (`grok -p "<brief>" < /dev/null`) so background shells never hang waiting on stdin; use structured ACP/stdio only when the caller explicitly manages that stream.
-- **Idle-only resume**: Resume an idle persisted session strictly by exact ID (`grok --resume <session-id>`), never `--continue`.
+- **Metered spend & `XAI_API_KEY` unset guard**: Unset `XAI_API_KEY` before every subscription/OAuth launch so metered API credits are never billed implicitly; require explicit owner spend authorization before running any metered `XAI_API_KEY` API dispatch:
+
+```sh
+env -u XAI_API_KEY grok -p "<brief>" < /dev/null
+```
+
+- **Headless / stdin discipline**: Pass `< /dev/null` on one-shot headless invocations (`env -u XAI_API_KEY grok -p "<brief>" < /dev/null`) so background shells never hang waiting on stdin; use structured ACP/stdio only when the caller explicitly manages that stream.
+- **Idle-only resume & pre-resume checks**: Follow [agent-communication/references/grok.md#grok-build](../../../agent-communication/references/grok.md#grok-build) before resuming — verify the session is idle and persisted, resume strictly by exact ID (`env -u XAI_API_KEY grok --resume <session-id>`), never `--continue`, and never probe private leader sockets or start a second writer.
 - **Session-creation distinction**: Never treat `--session-id` as resume; local CLI `--session-id` starts a new conversation unless paired with `--fork-session`.
 - **Cold review**: Run read-only checks against the exact commit SHA without passing maker reasoning or reusing a writable session.

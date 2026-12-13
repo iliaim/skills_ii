@@ -1,0 +1,17 @@
+{
+  "description": "Enforce Chief of Staff read/coordinate-only boundaries when SKILLS_II_ROLE=chief; pass through all other sessions.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh -c 'unset IFS; set -f; set -- ${SKILLS_II_ROLE:-}; if [ \"$#\" -ne 1 ]; then exit 0; fi; case \"$1\" in [cC][hH][iI][eE][fF]) ;; *) exit 0 ;; esac; root=\"${CODEX_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-}}}\"; case \"$root\" in /*) ;; *) printf \"%s\\n\" \"Chief of Staff guard unavailable: plugin root env var unset.\" >&2; exit 2 ;; esac; hook=\"$root/skills/chief-of-staff/scripts/chief_guard_hook.sh\"; if [ ! -f \"$hook\" ]; then printf \"%s\\n\" \"Chief of Staff guard unavailable: hook wrapper missing.\" >&2; exit 2; fi; exec /bin/sh \"$hook\"'",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

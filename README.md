@@ -58,29 +58,66 @@ The Chief tool hook is a supplementary guard for recognized operations, not a fi
 Use provider-native restrictions for a hard execution boundary. Hook installation does not install a
 scheduler or wake a coordinator; see [observer setup](skills/chief-of-staff/references/wake-hooks.md).
 
-## Installation and migration
+## Installation and updates
 
 Install the five coordination and investigation skill directories together to preserve their relative references. These are
 instructions and local helper scripts; installation does not start a background daemon, queue consumer,
 or unattended watcher on its own. Changes here do not automatically update external repositories that vendor copies of these skills.
 
-For a shared local checkout, symlink each complete skill package into the provider's skill directory:
-`$CODEX_HOME/skills` (default `~/.codex/skills`) or `$CLAUDE_CONFIG_DIR/skills` (default `~/.claude/skills`).
-Afterward, verify each entrypoint and sibling reference resolves to the intended checkout, and verify discovery in a fresh conversation.
+### 1. Universal Skills CLI (`npx skills`)
+
+For any agent supporting the [Agent Skills](https://agentskills.io) standard (Claude Code, Codex, Antigravity, Cursor, and others):
+
+```sh
+npx skills add iliaim/skills_ii --all -g
+npx skills update
+```
+
+Use `--all` so the five coordinated workflow skills and their relative cross-skill references are installed together. (`npx skills` installs skill folders only; configure [wake hooks](skills/chief-of-staff/references/wake-hooks.md) separately if you use `SKILLS_II_ROLE=chief`.)
+
+### 2. Native plugin marketplaces (skills + `chief_guard` hook)
+
+The repository publishes native plugin and marketplace manifests for atomic installs and updates:
+
+- **Claude Code** ([.claude-plugin/marketplace.json](.claude-plugin/marketplace.json)):
+  ```sh
+  claude plugin marketplace add iliaim/skills_ii
+  claude plugin install skills-ii@skills-ii
+  claude plugin update skills-ii@skills-ii
+  ```
+  (You can also install in one step via `claude plugin install skills-ii --marketplace iliaim/skills_ii`, or load a local checkout directly with `claude --plugin-dir .`.)
+- **Codex** ([.agents/plugins/marketplace.json](.agents/plugins/marketplace.json), [.codex-plugin/plugin.json](.codex-plugin/plugin.json)):
+  ```sh
+  codex plugin marketplace add iliaim/skills_ii
+  codex plugin add skills-ii@skills-ii
+  codex plugin marketplace upgrade
+  ```
+- **Antigravity** ([plugin.json](plugin.json), [hooks.json](hooks.json)):
+  ```sh
+  agy plugin validate . --strict
+  ```
+  Install or symlink the repository into `~/.gemini/config/plugins/skills-ii` (see local checkout below). Avoid installing the five coordinated workflow skills into both `~/.gemini/config/plugins/skills-ii` (or `$CODEX_HOME/skills/`) and `~/.agents/skills/` so Antigravity and Codex do not discover duplicates.
+
+### 3. Local checkout / live development
+
+Use [install.py](scripts/install.py) to symlink (or `--mode copy`) the Antigravity plugin and the five coordinated workflow skills from a local checkout:
+
+```sh
+python3 scripts/install.py              # symlink Antigravity plugin + Claude & Codex skills
+python3 scripts/install.py --check      # verify all targets resolve cleanly
+python3 scripts/install.py --mode copy  # standalone copy instead of symlinks
+python3 scripts/install.py --uninstall  # remove installed entries
+```
+
+`scripts/install.py` wires Antigravity plugin hooks ([hooks.json](hooks.json)) automatically, while Claude Code and Codex skill-symlink/copy installs wire skill directories only—use plugin mode (such as `claude --plugin-dir .`) or follow [wake-hooks.md](skills/chief-of-staff/references/wake-hooks.md) for mechanical `chief_guard` enforcement. If you have a pre-existing standalone `~/.claude/skills/chief-of-staff` directory, move it outside `~/.claude/skills/` before running `scripts/install.py` so the symlink install does not conflict.
+
+### 4. Standalone `agent-skills-refactoring` discovery & audit
 
 In this checkout, Claude Code and Codex discover `agent-skills-refactoring` through project links to the same [canonical package](skills/agent-skills-refactoring/SKILL.md). Check the host's skill list if it is missing. For another workspace, another host, or a checkout without symlink support, place `SKILL.md`, `references/`, and `LICENSE` together in a folder named `agent-skills-refactoring` in the host's skill directory. With ordinary file access, you can also open its `SKILL.md` by path and ask it to audit or refactor a named skill.
-
-### Audit an existing skill
 
 > Audit the existing Agent Skill at `path/to/skill/SKILL.md` for unnecessary reference reads. Report the findings, the smallest safe fix, and how to verify it. Leave the files untouched.
 
 To select the installed skill explicitly, start the request with `/agent-skills-refactoring` in Claude Code or select `$agent-skills-refactoring` in Codex and append the same request. With file access alone, ask the agent to open [the refactoring entrypoint](skills/agent-skills-refactoring/SKILL.md) and follow it for the audit.
-
-### Migrating from earlier layouts
-
-- `orchestrate-threads` is now **`orchestrate-agents`** (unifying `repo-queue` and `thread-graph` modes).
-- `delegate-to-thread` is now **`dispatch-workers`** (unifying Tier-1 native delegation and Tier-2 CLI/SSH worker and cold-reviewer dispatch).
-- Before symlinking `chief-of-staff` (or replacing `orchestrate-threads` / `delegate-to-thread`), **move any pre-existing standalone `~/.claude/skills/chief-of-staff` directory** and retired skill symlinks/backups **outside** `~/.claude/skills/` and `~/.codex/skills/`. A backup directory left inside `skills/` is still scanned during skill discovery and can expose conflicting instructions.
 
 ## Offline validation
 

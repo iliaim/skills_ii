@@ -1,0 +1,17 @@
+{
+  "description": "Enforce Chief of Staff read/coordinate-only boundaries when SKILLS_II_ROLE=chief; pass through all other sessions.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/skills/chief-of-staff/scripts/chief_guard_hook.sh\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
