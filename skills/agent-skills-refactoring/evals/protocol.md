@@ -61,6 +61,8 @@ For each host, confirm the intended package path and description in its inventor
 
 Count implicit activation only when a successful tool result delivers the entrypoint body or the host trace confirms that the native invoke action loaded it. A direct read of the target, a reference read alone, and agent narration do not establish entrypoint activation. Record unavailable telemetry and timeouts as unverified. Report positive hits and near-miss activations separately by host and model. Check the per-query results for regressions before accepting a higher aggregate hit rate.
 
+Use the [native eval runner](native/README.md) to replay the shipment-summary discovery prompts with and without three nearby skills. Its audit suite runs the same task with the refactoring skill absent, available for implicit selection, and supplied in the host's instruction context. Grade the audit independently of activation.
+
 ## Record results
 
 Run `python3 -m json.tool evals/evals.json` from the package and confirm case IDs 1–12 are present exactly once. Keep the actual observations in scratch. Record case, variant, input and output evidence, host version and model, result, and any coverage gap. Report a harness error or absent observable as unverified.

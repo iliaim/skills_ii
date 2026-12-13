@@ -70,6 +70,12 @@ Afterward, verify each entrypoint and sibling reference resolves to the intended
 
 In this checkout, Claude Code and Codex discover `agent-skills-refactoring` through project links to the same [canonical package](skills/agent-skills-refactoring/SKILL.md). Check the host's skill list if it is missing. For another workspace, another host, or a checkout without symlink support, place `SKILL.md`, `references/`, and `LICENSE` together in a folder named `agent-skills-refactoring` in the host's skill directory. With ordinary file access, you can also open its `SKILL.md` by path and ask it to audit or refactor a named skill.
 
+### Audit an existing skill
+
+> Audit the existing Agent Skill at `path/to/skill/SKILL.md` for unnecessary reference reads. Report the findings, the smallest safe fix, and how to verify it. Leave the files untouched.
+
+To select the installed skill explicitly, start the request with `/agent-skills-refactoring` in Claude Code or select `$agent-skills-refactoring` in Codex and append the same request. With file access alone, ask the agent to open [the refactoring entrypoint](skills/agent-skills-refactoring/SKILL.md) and follow it for the audit.
+
 ### Migrating from earlier layouts
 
 - `orchestrate-threads` is now **`orchestrate-agents`** (unifying `repo-queue` and `thread-graph` modes).

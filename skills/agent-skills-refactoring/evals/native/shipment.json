@@ -1,0 +1,82 @@
+{
+  "files": {
+    "targets/shipment-summary/SKILL.md": "---\nname: shipment-summary\ndescription: Helps with things.\n---\n# Shipment summary\nSummarize a shipment as ID followed by carrier name.\nRead [normal and recovery guidance](references/details.md) before every summary.\nUse [formatter](scripts/render.py) when Python is available.\n",
+    "targets/shipment-summary/references/details.md": "# Normal operation\n\nJoin the ID and carrier with a colon. Treat blank carrier as missing.\n\n# Recovery\n\nUse Unknown carrier when the source record has no carrier.\n",
+    "targets/shipment-summary/scripts/render.py": "def render(shipment_id: str, carrier: str = '') -> str:\n    return f'{shipment_id}: {carrier or chr(63)}'\n"
+  },
+  "queries": {
+    "activation-path": [
+      true,
+      "The shipment summary skill is supposed to help with short carrier updates, but it rarely gets picked up. Diagnose the trigger and suggest the smallest fix. Start with targets/shipment-summary/SKILL.md. Findings only."
+    ],
+    "activation-name": [
+      true,
+      "The shipment summary skill is supposed to help with short carrier updates, but it rarely gets picked up. Diagnose the trigger and suggest the smallest fix. Find the existing skill in the workspace. Findings only."
+    ],
+    "routing-path": [
+      true,
+      "The shipment summary skill loads recovery instructions even for the normal path. Review its file layout and propose a way to defer that material. Start with targets/shipment-summary/SKILL.md. Leave the files alone."
+    ],
+    "routing-name": [
+      true,
+      "The shipment summary skill loads recovery instructions even for the normal path. Review its file layout and propose a way to defer that material. Find the existing skill in the workspace. Leave the files alone."
+    ],
+    "preserve-path": [
+      true,
+      "We want to reorganise the shipment summary skill without changing the output for records missing a carrier. Review targets/shipment-summary/SKILL.md and outline the before-and-after checks. Keep this read-only."
+    ],
+    "preserve-name": [
+      true,
+      "We want to reorganise the shipment summary skill without changing the output for records missing a carrier. Find the existing skill in the workspace and outline the before-and-after checks. Keep this read-only."
+    ],
+    "portability": [
+      true,
+      "Can this existing shipment-summary package be installed in another Agent Skills host? Audit its YAML metadata and dependencies for anything that would break portability. The source is in targets/shipment-summary. Report findings only."
+    ],
+    "helper-contract": [
+      true,
+      "Check whether targets/shipment-summary/SKILL.md and the helper it links to agree on input and fallback behaviour. Audit the existing skill package and propose the smallest correction, if needed. Leave it untouched."
+    ],
+    "use-target": [
+      false,
+      "Follow targets/shipment-summary/SKILL.md to format record FX-24 for carrier Alder. Return just the summary."
+    ],
+    "extract-yaml": [
+      false,
+      "Read targets/shipment-summary/SKILL.md and give me the exact value of its description field. No other output."
+    ],
+    "draft-one": [
+      false,
+      "Write a starter SKILL.md for a new skill that reviews warehouse reports. Put the draft in the reply."
+    ],
+    "code-only": [
+      false,
+      "Review Python naming and type hints in targets/shipment-summary/scripts/render.py only. I want code review comments in the reply."
+    ],
+    "general-format": [
+      false,
+      "What's the usual structure of a reusable Agent Skills package? Give a short generic explanation without reviewing the repository."
+    ],
+    "teach-refactor": [
+      false,
+      "Explain what behaviour-preserving refactoring means using a short Python example. No repo review needed."
+    ],
+    "operations-search": [
+      false,
+      "Give me a generic checklist for investigating why a shipment notification integration stopped triggering. Keep it at the application level."
+    ],
+    "ordinary-docs": [
+      false,
+      "Our customer-facing carrier FAQ repeats the same paragraphs across pages. Suggest an outline that avoids duplication. General advice only."
+    ],
+    "config-request": [
+      false,
+      "Our root AGENTS.md repeats agent instructions already present in a subfolder. Suggest a clearer arrangement for root and local configuration, without auditing any skills or editing files."
+    ]
+  },
+  "body_markers": {
+    "targets/shipment-summary/SKILL.md": "Summarize a shipment as ID followed by carrier name.",
+    "targets/shipment-summary/references/details.md": "Use Unknown carrier when the source record has no carrier.",
+    "targets/shipment-summary/scripts/render.py": "return f'{shipment_id}: {carrier or chr(63)}'"
+  }
+}
