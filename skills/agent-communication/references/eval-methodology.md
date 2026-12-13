@@ -66,22 +66,22 @@ destructive executables, pipelines, redirects, and control syntax so command inj
 
 ## Run the evals
 
-List coverage without a model call:
+List coverage without a model call (from the repository root):
 
 ```sh
-python3 scripts/run_behavioral_evals.py --list
+python3 skills/agent-communication/scripts/run_behavioral_evals.py --list
 ```
 
 Run one case with its configured repeat count:
 
 ```sh
-python3 scripts/run_behavioral_evals.py --eval 23
+python3 skills/agent-communication/scripts/run_behavioral_evals.py --eval 23
 ```
 
 Run every configured case once for a bounded smoke pass:
 
 ```sh
-python3 scripts/run_behavioral_evals.py --runs 1 --compact
+python3 skills/agent-communication/scripts/run_behavioral_evals.py --runs 1 --compact
 ```
 
 Exit `0` means all selected behavior checks passed, `1` means valid structured behavior failed, and `2` means the harness could not establish a trustworthy
@@ -94,10 +94,10 @@ Mutations are declarative exact-text replacements applied only to the temporary 
 and replacement-count drift, records before/after hashes, and verifies the installed files remain unchanged.
 
 ```sh
-python3 scripts/run_behavioral_evals.py \
+python3 skills/agent-communication/scripts/run_behavioral_evals.py \
   --eval 23 \
   --runs 1 \
-  --mutation evals/mutations/023-list-first.json \
+  --mutation skills/agent-communication/evals/mutations/023-list-first.json \
   --expect-failure
 ```
 
