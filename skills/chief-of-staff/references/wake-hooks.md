@@ -5,19 +5,22 @@ Wire [chief_guard_hook.sh](../scripts/chief_guard_hook.sh) (the ~1ms pure-shell 
 ## Behavior by `SKILLS_II_ROLE`
 
 - **Non-chief (`SKILLS_II_ROLE` unset or `!= "chief"`)**:
-  - `chief_guard_hook.sh` exits `0` immediately in pure POSIX shell without starting Python.
+  - `chief_guard_hook.sh` (and the plugin hook shell wrappers) exits `0` immediately in pure POSIX shell without starting Python.
   - Claude Code / Codex hooks return exit code `0` with empty output.
   - Antigravity hooks (`--agy`) return exit code `0` with `{"decision":"allow"}` on stdout so global plugin/hook installation never disrupts worker or orchestrator sessions.
 - **Chief (`SKILLS_II_ROLE=chief`)**:
+  - Plugin hooks validate that the plugin root env var (`CLAUDE_PLUGIN_ROOT` for Claude Code; `CODEX_PLUGIN_ROOT` / `CLAUDE_PLUGIN_ROOT` / `PLUGIN_ROOT` for Codex) is set to an absolute path containing `chief_guard_hook.sh` and fail closed (`exit 2`, stderr diagnostic) if unset, non-absolute, or missing — never falling back to `.`.
   - `chief_guard_hook.sh` resolves [chief_guard.py](../scripts/chief_guard.py) relative to its own directory (never falling back to `.`) and fails closed if `python3` or `chief_guard.py` is unavailable or exits unexpectedly (`{"decision":"deny",...}` + exit `0` under `--agy`; stderr + exit `2` otherwise).
-  - Denies project source edits (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `write_to_file`, `write_file`, `edit_file`, `create_file`, `replace_file_content`, `multi_replace_file_content`, `apply_patch`) and destructive file tools (`delete_file`, `remove_file`, `move_file`, `rename_file`).
+  - Denies project source edits (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `write_to_file`, `write_file`, `edit_file`, `create_file`, `replace_file_content`, `multi_replace_file_content`, `apply_patch`), destructive file tools (`delete_file`, `remove_file`, `move_file`, `rename_file`), and unrecognized tools fail-closed.
   - Allows writes only to `.agents/orchestration.json`, `.agents/orchestration-overlay.md`, `~/.config/{skills-ii,chief-of-staff}/...`, `~/.local/state/{skills-ii,chief-of-staff}/...`, and `<gemini-root>/{antigravity,antigravity-cli,antigravity-ide}/brain/...`, rejecting `..` traversal and symlinks.
-  - Restricts recognized shell commands: denies git mutations, builds, project-file redirections, all `sed` invocations, inline Python, command-local environment overrides/wrappers, and stdin injection (`write_stdin`, `send_command_input`). Allows supported read-only inspection (`git status`, `gh issue list`) and scoped Chief helper scripts (including symlinked plugin/skill installs).
+  - Denies mutating shell commands (`git commit/push/merge/rebase/reset/checkout`, inline env hijacks outside `LC_ALL`/`LANG`/`TZ`/`NO_COLOR`, `env`/`command` wrappers, redirections into repo files, `sed` writes/expressions outside `sed -n '<N>,<M|$>p'`, `track-work` mutations, `safe_exec.py`) and stdin injection (`write_stdin`, `send_command_input`), while allowing read-only inspection (`git status`, `gh issue list`, read-only `track-work` queries) and trusted Chief/cross-skill helper scripts (including symlinked plugin/skill installs).
   - Fails closed on malformed stdin JSON (`exit 2`).
 
 ## Claude Code (`.claude/settings.json` or `.claude-plugin/hooks.json`)
 
-Plugin installs wire `.claude-plugin/hooks.json` automatically using `"${CLAUDE_PLUGIN_ROOT}/skills/chief-of-staff/scripts/chief_guard_hook.sh"`. For manual wiring in `.claude/settings.json`:
+Plugin installs wire `.claude-plugin/hooks.json` automatically with a pure-shell non-chief fast path and strict absolute-path `CLAUDE_PLUGIN_ROOT` verification: non-chief sessions exit `0` without spawning Python even when `CLAUDE_PLUGIN_ROOT` is unset, while `SKILLS_II_ROLE=chief` fails closed (`exit 2`) if `CLAUDE_PLUGIN_ROOT` is unset, non-absolute, or missing `chief_guard_hook.sh`.
+
+For manual wiring in `.claude/settings.json`:
 
 ```json
 {
@@ -40,14 +43,14 @@ Plugin installs wire `.claude-plugin/hooks.json` automatically using `"${CLAUDE_
 
 ## Codex (`.codex/hooks.json` or `.codex-plugin/hooks.json`)
 
-Plugin installs wire `.codex-plugin/hooks.json` with a pure-shell non-chief fast path and strict plugin-root resolution (never falling back to `.`). For manual wiring in `.codex/hooks.json`, use `"matcher": "*"` to send all hook-supported tools through the guard. It recognizes the listed file-mutation and shell payloads (`Edit`, `Write`, `MultiEdit`, `Bash`, `exec_command`, `shell_command`, `apply_patch`, `write_stdin`); unknown tools are not a proven read-only boundary:
+Plugin installs wire `.codex-plugin/hooks.json` with a pure-shell non-chief fast path, strict plugin-root resolution (never falling back to `.`), and a tightened `matcher` covering every write, shell, and destructive tool so read-only Codex tools avoid shell-spawn overhead while mutations stay mechanically gated (unknown tools are not a proven read-only boundary). For manual wiring in `.codex/hooks.json`:
 
 ```json
 {
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "*",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|bash|Shell|shell|exec_command|shell_command|write_stdin|delete_file|remove_file|move_file|rename_file",
         "hooks": [
           {
             "type": "command",
@@ -63,7 +66,7 @@ Plugin installs wire `.codex-plugin/hooks.json` with a pure-shell non-chief fast
 
 ## Antigravity (plugin `hooks.json` or `.agents/hooks.json`)
 
-Antigravity uses top-level named hook objects with grouped `{matcher, hooks}` entries for `PreToolUse` (no `SessionStart` or `Stop` commands are needed to install the tool guard). Plugin installs wire root `hooks.json` automatically with `skills/chief-of-staff/scripts/chief_guard_hook.sh --agy`. For standalone wiring in `.agents/hooks.json`:
+Antigravity uses top-level named hook objects with grouped `{matcher, hooks}` entries for `PreToolUse` (no `SessionStart` or `Stop` commands are needed to install the tool guard; only add them when bound to real stateful commands, never no-ops). Plugin installs wire root `hooks.json` automatically with `skills/chief-of-staff/scripts/chief_guard_hook.sh --agy`. For standalone wiring in `.agents/hooks.json`:
 
 ```json
 {
@@ -83,6 +86,21 @@ Antigravity uses top-level named hook objects with grouped `{matcher, hooks}` en
   }
 }
 ```
+
+## Diagnostics (`scripts/install.py --doctor`)
+
+Run read-only installation diagnostics from the repository root to verify hook wiring and skill roots:
+
+```sh
+python3 scripts/install.py --doctor
+python3 scripts/install.py --doctor --json
+```
+
+`--doctor` reports:
+- Cross-root duplicate skill installations (for example, the same skill installed in both Antigravity or Codex and `~/.agents/skills/`).
+- Inactive `chief_guard` hooks (skill-only Claude/Codex installs lacking active plugin or hook wiring, non-executable `chief_guard_hook.sh`, or missing `python3`).
+- Broken or mismatched symlinks, incomplete copy-mode plugins, and legacy removed skill directories (`delegate-to-thread`, `orchestrate-threads`).
+- Cross-provider manifest drift via `scripts/sync_manifests.py` (skipped gracefully when invoked from a copied standalone install without `scripts/sync_manifests.py`).
 
 ## Observation and waking
 

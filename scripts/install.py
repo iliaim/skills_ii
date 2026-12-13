@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Install, link, check, or uninstall skills-ii across Antigravity, Claude Code, Codex, and universal .agents."""
+"""Install, link, check, doctor, or uninstall skills-ii across Antigravity, Claude Code, Codex, and universal .agents."""
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import json
 import os
 import shutil
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 PLUGIN_NAME = "skills-ii"
 DEFAULT_PROVIDERS = ("antigravity", "claude", "codex")
+ALL_DOCTOR_PROVIDERS = ("antigravity", "claude", "codex", "universal")
 VALID_PROVIDERS = ("all", "antigravity", "claude", "codex", "universal")
+LEGACY_SKILLS = ("delegate-to-thread", "orchestrate-threads")
 ANTIGRAVITY_RUNTIME_ENTRIES = (
     "plugin.json",
     "hooks.json",
@@ -29,6 +35,27 @@ class TargetSpec:
     dest: Path
     source: Path
     is_plugin: bool = False
+
+
+@dataclass(frozen=True)
+class DoctorFinding:
+    severity: str  # "error" | "warning"
+    code: str
+    message: str
+    provider: str | None = None
+    path: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "severity": self.severity,
+            "code": self.code,
+            "message": self.message,
+        }
+        if self.provider is not None:
+            payload["provider"] = self.provider
+        if self.path is not None:
+            payload["path"] = self.path
+        return payload
 
 
 def discover_skills(repo_root: Path) -> list[Path]:
@@ -255,9 +282,326 @@ def _check_target(spec: TargetSpec) -> tuple[bool, str]:
     return False, f"[missing] {spec.provider}: {dest}"
 
 
+def _file_mentions_any(path: Path, needles: tuple[str, ...]) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if path.suffix == ".json":
+            json.loads(text)
+    except (OSError, ValueError):
+        return False
+    return any(needle in text for needle in needles)
+
+
+def _has_claude_hook_wiring(claude_skills_dir: Path) -> bool:
+    claude_home = claude_skills_dir.parent
+    for settings_name in ("settings.json", "settings.local.json"):
+        if _file_mentions_any(claude_home / settings_name, ("chief_guard_hook.sh", "chief_guard.py")):
+            return True
+    plugins_dir = claude_home / "plugins"
+    if (plugins_dir / PLUGIN_NAME).exists():
+        return True
+    if _file_mentions_any(plugins_dir / "installed_plugins.json", (PLUGIN_NAME,)):
+        return True
+    return False
+
+
+def _has_codex_hook_wiring(codex_skills_dir: Path) -> bool:
+    codex_home = codex_skills_dir.parent
+    if _file_mentions_any(codex_home / "hooks.json", ("chief_guard_hook.sh", "chief_guard.py")):
+        return True
+    plugins_dir = codex_home / "plugins"
+    if (plugins_dir / PLUGIN_NAME).exists():
+        return True
+    if plugins_dir.is_dir():
+        for manifest in sorted(plugins_dir.glob("*.json")):
+            if _file_mentions_any(manifest, (PLUGIN_NAME,)):
+                return True
+    return False
+
+
+def _run_manifest_sync_check(repo_root: Path) -> tuple[str, DoctorFinding | None]:
+    sync_script = repo_root / "scripts" / "sync_manifests.py"
+    if not sync_script.is_file() or not (repo_root / "plugin.json").is_file():
+        return "skipped", None
+    try:
+        spec = importlib.util.spec_from_file_location("_skills_ii_sync_manifests", sync_script)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Unable to load {sync_script}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        rc, drifted, _diffs = module.sync_manifests(repo_root, check=True)
+    except Exception as exc:  # noqa: BLE001
+        return "error", DoctorFinding(
+            severity="error",
+            code="manifest_drift",
+            message=f"Manifest sync check failed: {exc}",
+            path=str(sync_script),
+        )
+    if rc != 0:
+        return "drifted", DoctorFinding(
+            severity="error",
+            code="manifest_drift",
+            message=(
+                f"Manifest drift detected in {', '.join(drifted)}; "
+                "run `python3 scripts/sync_manifests.py` to synchronize."
+            ),
+            path=str(repo_root / "plugin.json"),
+        )
+    return "ok", None
+
+
+def run_doctor(
+    repo_root: Path,
+    providers: list[str],
+    dirs: dict[str, Path],
+    *,
+    env: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Run read-only diagnostics across skill roots, hooks, symlinks, legacy dirs, and manifests."""
+    source_env = env if env is not None else os.environ
+    findings: list[DoctorFinding] = []
+    canonical_skills = discover_skills(repo_root)
+    canonical_names = [s.name for s in canonical_skills]
+
+    # 1. Inspect installed entries for broken/mismatched symlinks, incomplete installs, and partial roots.
+    installed_by_root: dict[str, dict[str, Path]] = {}
+    for provider in providers:
+        targets = build_targets(repo_root, [provider], dirs)
+        present_skills: dict[str, Path] = {}
+        missing_skills: list[str] = []
+        for spec in targets:
+            exists = spec.dest.is_symlink() or spec.dest.exists()
+            if not exists:
+                if not spec.is_plugin:
+                    missing_skills.append(spec.dest.name)
+                continue
+            ok, message = _check_target(spec)
+            if not ok:
+                if message.startswith("[broken]"):
+                    code = "broken_symlink"
+                elif message.startswith("[mismatch]"):
+                    code = "mismatched_symlink"
+                elif message.startswith("[incomplete]"):
+                    code = "incomplete_install"
+                else:
+                    code = "invalid_install"
+                findings.append(
+                    DoctorFinding(
+                        severity="error",
+                        code=code,
+                        provider=provider,
+                        path=str(spec.dest),
+                        message=message,
+                    )
+                )
+            if spec.is_plugin:
+                if spec.dest.is_dir():
+                    for skill_name in canonical_names:
+                        skill_path = spec.dest / "skills" / skill_name
+                        if skill_path.exists():
+                            present_skills[skill_name] = skill_path
+            else:
+                present_skills[spec.dest.name] = spec.dest
+        installed_by_root[provider] = present_skills
+        if provider != "antigravity" and present_skills and missing_skills:
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="partial_install",
+                    provider=provider,
+                    path=str(dirs[provider]),
+                    message=(
+                        f"{provider} has {len(present_skills)}/{len(canonical_names)} skills-ii skills "
+                        f"installed (missing: {', '.join(missing_skills)})"
+                    ),
+                )
+            )
+
+    # Also check sibling Antigravity standalone skills dir (~/.gemini/config/skills) if distinct.
+    agy_standalone_dir = dirs["antigravity"].parent / "skills" if "antigravity" in providers else None
+    other_resolved_dirs = {
+        dirs[p].resolve() for p in providers if p != "antigravity" and dirs[p].exists()
+    }
+    if (
+        agy_standalone_dir is not None
+        and agy_standalone_dir.is_dir()
+        and agy_standalone_dir.resolve() not in other_resolved_dirs
+    ):
+        installed_by_root["antigravity_standalone"] = {
+            name: agy_standalone_dir / name
+            for name in canonical_names
+            if (agy_standalone_dir / name).is_symlink() or (agy_standalone_dir / name).exists()
+        }
+
+    # 2. Cross-root duplicate skill detection.
+    overlap_pairs = (
+        ("antigravity", "universal", "Antigravity discovers both plugin and ~/.agents/skills"),
+        ("codex", "universal", "Codex discovers both $CODEX_HOME/skills and ~/.agents/skills"),
+        ("claude", "universal", "Skills installed in both $CLAUDE_CONFIG_DIR/skills and ~/.agents/skills"),
+        ("antigravity", "antigravity_standalone", "Antigravity discovers both plugin and standalone skills dir"),
+    )
+    for left, right, detail in overlap_pairs:
+        left_skills = installed_by_root.get(left, {})
+        right_skills = installed_by_root.get(right, {})
+        dups = sorted(set(left_skills) & set(right_skills))
+        if dups:
+            left_root = dirs[left] / PLUGIN_NAME if left == "antigravity" else dirs[left]
+            right_root = agy_standalone_dir if right == "antigravity_standalone" else dirs[right]
+            findings.append(
+                DoctorFinding(
+                    severity="error",
+                    code="duplicate_skill_root",
+                    provider=f"{left}+{right}",
+                    path=f"{left_root} | {right_root}",
+                    message=f"Duplicate skills ({', '.join(dups)}) across {left} ({left_root}) and {right} ({right_root}): {detail}.",
+                )
+            )
+
+    # 3. Legacy removed skill directories.
+    legacy_scan_dirs: list[tuple[str, Path]] = []
+    seen_scan_dirs: set[Path] = set()
+    for provider in providers:
+        candidates = (
+            [dirs["antigravity"].parent / "skills", dirs["antigravity"] / PLUGIN_NAME / "skills"]
+            if provider == "antigravity"
+            else [dirs[provider]]
+        )
+        for cand in candidates:
+            if not cand.is_dir():
+                continue
+            resolved_cand = cand.resolve()
+            if resolved_cand in seen_scan_dirs:
+                continue
+            seen_scan_dirs.add(resolved_cand)
+            legacy_scan_dirs.append((provider, cand))
+
+    for provider, scan_dir in legacy_scan_dirs:
+        for legacy_name in LEGACY_SKILLS:
+            legacy_path = scan_dir / legacy_name
+            if legacy_path.is_symlink() or legacy_path.exists():
+                findings.append(
+                    DoctorFinding(
+                        severity="error",
+                        code="legacy_skill_dir",
+                        provider=provider,
+                        path=str(legacy_path),
+                        message=f"Legacy removed skill '{legacy_name}' found at {legacy_path}; remove it to prevent stale routing.",
+                    )
+                )
+
+    # 4. Guard prerequisites and inactive chief_guard hooks.
+    env_path = source_env["PATH"] if "PATH" in source_env else os.environ.get("PATH", "")
+    if not shutil.which("python3", path=env_path):
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="missing_python3",
+                message="python3 was not found on PATH; chief_guard_hook.sh will fail closed for SKILLS_II_ROLE=chief.",
+            )
+        )
+
+    repo_hook = repo_root / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh"
+    if not repo_hook.is_file():
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="missing_guard_hook",
+                path=str(repo_hook),
+                message=f"Missing chief_guard hook wrapper at {repo_hook}.",
+            )
+        )
+    elif not (repo_hook.stat().st_mode & stat.S_IXUSR):
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="non_executable_guard_hook",
+                path=str(repo_hook),
+                message=f"Hook wrapper is not executable (missing +x): {repo_hook}.",
+            )
+        )
+
+    if "antigravity" in providers:
+        agy_plugin = dirs["antigravity"] / PLUGIN_NAME
+        if agy_plugin.is_dir():
+            inst_hook = agy_plugin / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh"
+            same_as_repo = repo_hook.is_file() and inst_hook.exists() and inst_hook.resolve() == repo_hook.resolve()
+            if not same_as_repo:
+                if not inst_hook.is_file():
+                    findings.append(
+                        DoctorFinding(
+                            severity="error",
+                            code="missing_guard_hook",
+                            provider="antigravity",
+                            path=str(inst_hook),
+                            message=f"Installed Antigravity plugin is missing chief_guard_hook.sh at {inst_hook}.",
+                        )
+                    )
+                elif not (inst_hook.stat().st_mode & stat.S_IXUSR):
+                    findings.append(
+                        DoctorFinding(
+                            severity="error",
+                            code="non_executable_guard_hook",
+                            provider="antigravity",
+                            path=str(inst_hook),
+                            message=f"Installed Antigravity chief_guard_hook.sh is not executable: {inst_hook}.",
+                        )
+                    )
+
+    if "claude" in providers and "chief-of-staff" in installed_by_root.get("claude", {}):
+        if not _has_claude_hook_wiring(dirs["claude"]):
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="inactive_chief_guard_hook",
+                    provider="claude",
+                    path=str(dirs["claude"]),
+                    message=(
+                        "Claude has a skill-only install without active chief_guard hook wiring; "
+                        "run Claude with `--plugin-dir .` or wire chief_guard_hook.sh in settings.json "
+                        "(see skills/chief-of-staff/references/wake-hooks.md)."
+                    ),
+                )
+            )
+
+    if "codex" in providers and "chief-of-staff" in installed_by_root.get("codex", {}):
+        if not _has_codex_hook_wiring(dirs["codex"]):
+            findings.append(
+                DoctorFinding(
+                    severity="warning",
+                    code="inactive_chief_guard_hook",
+                    provider="codex",
+                    path=str(dirs["codex"]),
+                    message=(
+                        "Codex has a skill-only install without active chief_guard hook wiring; "
+                        "enable the Codex plugin or wire chief_guard_hook.sh in $CODEX_HOME/hooks.json "
+                        "(see skills/chief-of-staff/references/wake-hooks.md)."
+                    ),
+                )
+            )
+
+    # 5. Manifest sync parity (gracefully skipped when sync_manifests.py is absent).
+    manifest_sync_status, manifest_finding = _run_manifest_sync_check(repo_root)
+    if manifest_finding is not None:
+        findings.append(manifest_finding)
+
+    error_count = sum(1 for item in findings if item.severity == "error")
+    warning_count = sum(1 for item in findings if item.severity == "warning")
+    report = {
+        "healthy": error_count == 0,
+        "error_count": error_count,
+        "warning_count": warning_count,
+        "manifest_sync": manifest_sync_status,
+        "checked_providers": list(providers),
+        "findings": [item.to_dict() for item in findings],
+    }
+    return (0 if error_count == 0 else 1), report
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Install, link, check, or uninstall skills-ii across AI coding providers."
+        description="Install, link, check, doctor, or uninstall skills-ii across AI coding providers."
     )
     parser.add_argument(
         "--providers",
@@ -272,7 +616,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--check", action="store_true", help="Verify installed targets without modifying anything.")
+    action.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run read-only diagnostics for duplicate roots, inactive hooks, broken links, legacy dirs, and manifest drift.",
+    )
     action.add_argument("--uninstall", action="store_true", help="Remove installed skills-ii entries.")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output (supported with --doctor).",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print planned filesystem changes without applying them.")
     parser.add_argument(
         "--force",
@@ -292,14 +646,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.json and not args.doctor:
+        print("Error: --json is only supported with --doctor.", file=sys.stderr)
+        return 2
+
     repo_root = Path(__file__).resolve().parent.parent
     try:
-        providers = parse_providers(args.providers)
+        if args.doctor and args.providers is None:
+            providers = list(ALL_DOCTOR_PROVIDERS)
+        else:
+            providers = parse_providers(args.providers)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    if not args.uninstall and "universal" in providers:
+    if not args.uninstall and not args.doctor and "universal" in providers:
         if "antigravity" in providers:
             print(
                 "Warning: both 'antigravity' (~/.gemini/config/plugins/skills-ii) and "
@@ -325,6 +686,23 @@ def main(argv: list[str] | None = None) -> int:
     for key, override in overrides.items():
         if override is not None:
             dirs[key] = override.expanduser()
+
+    if args.doctor:
+        rc, report = run_doctor(repo_root, providers, dirs)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            for item in report["findings"]:
+                tag = "error" if item["severity"] == "error" else "warn"
+                prov = f" ({item['provider']})" if "provider" in item else ""
+                print(f"[{tag}] {item['code']}{prov}: {item['message']}")
+            status = "OK" if report["healthy"] else "FAILED"
+            print(
+                f"[doctor] {status} "
+                f"({report['error_count']} error(s), {report['warning_count']} warning(s); "
+                f"manifests: {report['manifest_sync']})"
+            )
+        return rc
 
     targets = build_targets(repo_root, providers, dirs)
 

@@ -16,8 +16,10 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SCRIPT = REPO_ROOT / "scripts" / "install.py"
+SYNC_MANIFESTS_SCRIPT = REPO_ROOT / "scripts" / "sync_manifests.py"
 GUARD_PY = REPO_ROOT / "skills" / "chief-of-staff" / "scripts" / "chief_guard.py"
 GUARD_HOOK_SH = REPO_ROOT / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh"
+WAKE_HOOKS_MD = REPO_ROOT / "skills" / "chief-of-staff" / "references" / "wake-hooks.md"
 EXPECTED_SKILLS = [
     "agent-communication",
     "agent-session-investigation",
@@ -196,6 +198,7 @@ def test_manifests_and_hooks_are_consistent() -> None:
         assert "skills/chief-of-staff/scripts/chief_guard_hook.sh" in hook_cmd["command"], label
         assert hook_cmd.get("timeout") == 10, f"{label} missing timeout=10"
 
+    assert ":-.}" not in claude_entry["hooks"][0]["command"], "Claude hook must never fall back to '.'"
     assert ":-.}" not in codex_entry["hooks"][0]["command"], "Codex hook must never fall back to '.'"
     assert not (REPO_ROOT / "hooks" / "hooks.json").exists(), "Top-level hooks/hooks.json breaks strict agy validation"
 
@@ -206,6 +209,28 @@ def test_manifests_and_hooks_are_consistent() -> None:
     matcher_re = re.compile(f"^(?:{agy_entry['matcher']})$")
     missing_from_matcher = sorted(tool for tool in agy_tools if not matcher_re.match(tool))
     assert not missing_from_matcher, f"Antigravity hooks.json matcher missing tools: {missing_from_matcher}"
+
+    # Codex matcher is tightened (not wildcard '*') and covers all guarded write/shell/destructive tools.
+    codex_matcher = codex_entry["matcher"]
+    assert codex_matcher != "*", "Codex hooks.json matcher must be tightened instead of '*'"
+    codex_re = re.compile(f"^(?:{codex_matcher})$")
+    expected_codex_tools = NON_AGY_GUARDED_TOOLS | {
+        "apply_patch",
+        "delete_file",
+        "remove_file",
+        "move_file",
+        "rename_file",
+    }
+    missing_codex = sorted(tool for tool in expected_codex_tools if not codex_re.match(tool))
+    assert not missing_codex, f"Codex hooks.json matcher missing tools: {missing_codex}"
+    for readonly_tool in ("Read", "Grep", "Glob", "WebFetch"):
+        assert not codex_re.match(readonly_tool), f"Codex matcher should not match read-only tool {readonly_tool}"
+
+    # wake-hooks.md omits no-op SessionStart/Stop snippets and documents --doctor.
+    wake_text = WAKE_HOOKS_MD.read_text(encoding="utf-8")
+    assert "briefing_board.py --help" not in wake_text, "Remove no-op SessionStart snippet from wake-hooks.md"
+    assert '"command": "true"' not in wake_text, "Remove no-op Stop snippet from wake-hooks.md"
+    assert "install.py --doctor" in wake_text, "wake-hooks.md must document install.py --doctor"
 
 
 def test_hook_configs_execute_in_real_subprocesses(tmp_path: Path) -> None:
@@ -283,6 +308,10 @@ def test_hook_configs_execute_in_real_subprocesses(tmp_path: Path) -> None:
         )
         assert res.returncode == 0 and res.stdout == "" and res.stderr == ""
 
+        # Non-chief fast allow in Claude even when CLAUDE_PLUGIN_ROOT is completely unset.
+        res = _run_shell_hook(claude_cmd, stdin_text=claude_edit_payload, cwd=outside_cwd, env=no_py_env)
+        assert res.returncode == 0 and res.stdout == "" and res.stderr == ""
+
         res = _run_shell_hook(codex_cmd, stdin_text=claude_edit_payload, cwd=outside_cwd, env=no_py_env)
         assert res.returncode == 0 and res.stdout == "" and res.stderr == ""
 
@@ -338,7 +367,20 @@ def test_hook_configs_execute_in_real_subprocesses(tmp_path: Path) -> None:
         )
         assert res.returncode == 0 and res.stdout == "" and res.stderr == ""
 
-        # 4. Chief fail-closed in Codex when plugin root env vars are unset (decoy in CWD must NOT be used).
+        # 4. Chief fail-closed in Claude & Codex when plugin root env vars are unset/non-absolute/missing hook
+        # (decoy in CWD must NOT be used).
+        for bad_claude_env in (
+            chief_env,
+            {**chief_env, "CLAUDE_PLUGIN_ROOT": ""},
+            {**chief_env, "CLAUDE_PLUGIN_ROOT": "."},
+            {**chief_env, "CLAUDE_PLUGIN_ROOT": "relative/path"},
+            {**chief_env, "CLAUDE_PLUGIN_ROOT": str(base_dir / "missing-plugin-root")},
+        ):
+            res = _run_shell_hook(claude_cmd, stdin_text=claude_edit_payload, cwd=outside_cwd, env=bad_claude_env)
+            assert res.returncode == 2 and res.stderr.strip() != "", (
+                f"Expected Claude hook fail-closed exit 2 for env={bad_claude_env}, got {res}"
+            )
+
         res = _run_shell_hook(codex_cmd, stdin_text=claude_edit_payload, cwd=outside_cwd, env=chief_env)
         assert res.returncode == 2 and res.stderr.strip() != ""
 
@@ -650,3 +692,199 @@ def test_install_script_foreign_symlink_self_overwrite_and_atomicity(tmp_path: P
     for earlier_skill in EXPECTED_SKILLS[:-1]:
         assert not (atomic_claude / earlier_skill).exists(), f"Earlier target {earlier_skill} was created despite conflict"
     assert (blocker / "sentinel.txt").read_text(encoding="utf-8") == "keep"
+
+
+def test_sync_manifests_check_drift_and_write_mode(tmp_path: Path) -> None:
+    assert SYNC_MANIFESTS_SCRIPT.is_file()
+    assert SYNC_MANIFESTS_SCRIPT.stat().st_mode & stat.S_IXUSR
+
+    # 1. Clean repository passes --check with exit 0.
+    clean = subprocess.run(
+        [sys.executable, str(SYNC_MANIFESTS_SCRIPT), "--check"],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+
+    # 2. Isolated copy with drifted fields fails --check with exit 1 + unified diff, then syncs cleanly.
+    sandbox = tmp_path / "repo"
+    for rel in (
+        "plugin.json",
+        ".claude-plugin/plugin.json",
+        ".claude-plugin/marketplace.json",
+        ".codex-plugin/plugin.json",
+        ".agents/plugins/marketplace.json",
+    ):
+        dst = sandbox / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text((REPO_ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8")
+
+    # Introduce drift in root plugin.json and verify all 4 downstream manifests are flagged & synced
+    # while preserving provider-specific keys ($schema, skills, hooks, source, policy, category).
+    root_manifest = json.loads((sandbox / "plugin.json").read_text(encoding="utf-8"))
+    root_manifest["version"] = "2.1.0"
+    root_manifest["extensions"]["com.openai"]["interface"]["displayName"] = "Skills II Pro"
+    (sandbox / "plugin.json").write_text(json.dumps(root_manifest, indent=2) + "\n", encoding="utf-8")
+
+    drifted = subprocess.run(
+        [sys.executable, str(SYNC_MANIFESTS_SCRIPT), "--check", "--repo-root", str(sandbox)],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert drifted.returncode == 1
+    for rel in (
+        ".claude-plugin/plugin.json",
+        ".claude-plugin/marketplace.json",
+        ".codex-plugin/plugin.json",
+        ".agents/plugins/marketplace.json",
+    ):
+        assert rel in drifted.stderr, f"Expected {rel} in drift diff stderr: {drifted.stderr}"
+
+    synced = subprocess.run(
+        [sys.executable, str(SYNC_MANIFESTS_SCRIPT), "--repo-root", str(sandbox)],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert synced.returncode == 0, synced.stdout + synced.stderr
+
+    recheck = subprocess.run(
+        [sys.executable, str(SYNC_MANIFESTS_SCRIPT), "--check", "--repo-root", str(sandbox)],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert recheck.returncode == 0, recheck.stdout + recheck.stderr
+
+    # Provider-specific keys preserved and shared fields updated.
+    claude_mp = json.loads((sandbox / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
+    assert "$schema" in claude_mp
+    assert claude_mp["plugins"][0]["source"] == "./"
+    assert claude_mp["plugins"][0]["version"] == "2.1.0"
+
+    codex_p = json.loads((sandbox / ".codex-plugin/plugin.json").read_text(encoding="utf-8"))
+    assert codex_p["skills"] == "./skills/"
+    assert codex_p["hooks"] == "./.codex-plugin/hooks.json"
+    assert codex_p["version"] == "2.1.0"
+    assert codex_p["interface"]["displayName"] == "Skills II Pro"
+
+    univ_mp = json.loads((sandbox / ".agents/plugins/marketplace.json").read_text(encoding="utf-8"))
+    assert univ_mp["interface"]["displayName"] == "Skills II Pro"
+    assert univ_mp["plugins"][0]["version"] == "2.1.0"
+    assert univ_mp["plugins"][0]["policy"]["installation"] == "AVAILABLE"
+    assert univ_mp["plugins"][0]["category"] == "Developer Tools"
+
+
+def test_install_doctor_detects_duplicates_inactive_hooks_broken_links_legacy_and_standalone(tmp_path: Path) -> None:
+    install_mod = _load_module("packaging_install_doctor_test", INSTALL_SCRIPT)
+
+    agy_plugins = tmp_path / "gemini" / "config" / "plugins"
+    claude_home = tmp_path / "claude"
+    claude_skills = claude_home / "skills"
+    codex_home = tmp_path / "codex"
+    codex_skills = codex_home / "skills"
+    univ_skills = tmp_path / "agents" / "skills"
+
+    base_args = [
+        "--antigravity-plugins-dir", str(agy_plugins),
+        "--claude-skills-dir", str(claude_skills),
+        "--codex-skills-dir", str(codex_skills),
+        "--universal-skills-dir", str(univ_skills),
+    ]
+
+    # Mutually exclusive flags and --json validation.
+    assert _run_install(["--doctor", "--check"]).returncode == 2
+    assert _run_install(["--check", "--json"]).returncode == 2
+
+    # 1. Install default providers (antigravity, claude, codex) without hook wiring for claude/codex.
+    assert _run_install([*base_args[:6], "--mode", "link"]).returncode == 0
+    doc_unwired = _run_install([*base_args, "--doctor", "--json"])
+    assert doc_unwired.returncode == 0, doc_unwired.stdout + doc_unwired.stderr
+    report = json.loads(doc_unwired.stdout)
+    assert report["healthy"] is True
+    assert report["manifest_sync"] == "ok"
+    unwired_providers = {
+        f["provider"] for f in report["findings"] if f["code"] == "inactive_chief_guard_hook"
+    }
+    assert unwired_providers == {"claude", "codex"}
+
+    # 2. Wire Claude settings.json & Codex hooks.json -> inactive hook warnings clear cleanly.
+    (claude_home / "settings.json").write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"command": "chief_guard_hook.sh"}]}}),
+        encoding="utf-8",
+    )
+    (codex_home / "hooks.json").write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"command": "chief_guard_hook.sh"}]}}),
+        encoding="utf-8",
+    )
+    doc_wired = _run_install([*base_args, "--doctor", "--json"])
+    assert doc_wired.returncode == 0, doc_wired.stdout + doc_wired.stderr
+    wired_report = json.loads(doc_wired.stdout)
+    assert wired_report["healthy"] is True
+    assert wired_report["error_count"] == 0
+    assert wired_report["warning_count"] == 0
+
+    # 3. Cross-root duplicate skills (antigravity/codex/claude + universal) -> exit 1.
+    assert _run_install(["--providers", "universal", "--universal-skills-dir", str(univ_skills)]).returncode == 0
+    doc_dup = _run_install([*base_args, "--doctor", "--json"])
+    assert doc_dup.returncode == 1
+    dup_report = json.loads(doc_dup.stdout)
+    dup_findings = [f for f in dup_report["findings"] if f["code"] == "duplicate_skill_root"]
+    assert any("antigravity+universal" == f["provider"] for f in dup_findings)
+    assert any("codex+universal" == f["provider"] for f in dup_findings)
+    assert _run_install(["--providers", "universal", "--universal-skills-dir", str(univ_skills), "--uninstall"]).returncode == 0
+
+    # 4. Legacy removed skill directory + broken symlink -> exit 1.
+    (claude_skills / "delegate-to-thread").mkdir()
+    (codex_skills / "orchestrate-threads").mkdir()
+    (claude_skills / "chief-of-staff").unlink()
+    (claude_skills / "chief-of-staff").symlink_to(tmp_path / "does-not-exist", target_is_directory=True)
+    doc_bad = _run_install([*base_args, "--doctor", "--json"])
+    assert doc_bad.returncode == 1
+    bad_codes = {f["code"] for f in json.loads(doc_bad.stdout)["findings"]}
+    assert "legacy_skill_dir" in bad_codes
+    assert "broken_symlink" in bad_codes
+
+    # Clean up legacy dirs & restore link.
+    (claude_skills / "delegate-to-thread").rmdir()
+    (codex_skills / "orchestrate-threads").rmdir()
+    assert _run_install(["--providers", "claude", "--claude-skills-dir", str(claude_skills), "--force"]).returncode == 0
+
+    # 5. Non-executable chief_guard_hook.sh in copied Antigravity plugin -> exit 1.
+    assert _run_install(
+        ["--providers", "antigravity", "--antigravity-plugins-dir", str(agy_plugins), "--mode", "copy", "--force"]
+    ).returncode == 0
+    copied_hook = agy_plugins / "skills-ii" / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh"
+    copied_hook.chmod(0o644)
+    doc_noexec = _run_install([*base_args, "--doctor", "--json"])
+    assert doc_noexec.returncode == 1
+    assert any(f["code"] == "non_executable_guard_hook" for f in json.loads(doc_noexec.stdout)["findings"])
+    copied_hook.chmod(0o755)
+
+    # 6. Missing python3 on PATH -> error reported via run_doctor.
+    dirs = {
+        "antigravity": agy_plugins,
+        "claude": claude_skills,
+        "codex": codex_skills,
+        "universal": univ_skills,
+    }
+    rc_nopy, rep_nopy = install_mod.run_doctor(
+        REPO_ROOT, list(install_mod.ALL_DOCTOR_PROVIDERS), dirs, env={"PATH": str(tmp_path / "empty-bin")}
+    )
+    assert rc_nopy == 1
+    assert any(f["code"] == "missing_python3" for f in rep_nopy["findings"])
+
+    # 7. Standalone copied plugin without scripts/sync_manifests.py skips manifest sync gracefully.
+    standalone_root = agy_plugins / "skills-ii"
+    assert not (standalone_root / "scripts" / "sync_manifests.py").exists()
+    rc_standalone, rep_standalone = install_mod.run_doctor(
+        standalone_root, ["antigravity"], {"antigravity": agy_plugins}
+    )
+    assert rc_standalone == 0, rep_standalone
+    assert rep_standalone["manifest_sync"] == "skipped"

@@ -447,3 +447,185 @@ def test_agy_truncated_scan_reports_unknown_turn_state(tmp_path: Path, monkeypat
     unstable_report = run(ended_log, backend="agy")
     assert unstable_report["scan"]["stable"] is False
     assert unstable_report["turn_state"] == "unknown"
+
+
+def test_tail_bytes_window_and_agy_turn_state_classification(tmp_path: Path):
+    log = tmp_path / "large-agy.jsonl"
+    # Build > 50 KB of early records + final ended record at tail
+    early_line = json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "status": "RUNNING", "pad": "a" * 500}) + "\n"
+    tail_rows = [
+        {"step_index": 98, "type": "USER_INPUT", "status": "DONE"},
+        {"step_index": 99, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": []},
+    ]
+    log.write_text((early_line * 120) + "".join(json.dumps(r) + "\n" for r in tail_rows), encoding="utf-8")
+    file_size = log.stat().st_size
+
+    report = run(log, backend="agy", tail_bytes=2048)
+    scan = report["scan"]
+    assert scan["window"] == "tail"
+    assert scan["file_size_bytes"] == file_size
+    assert scan["start_byte_offset"] == file_size - 2048
+    assert scan["complete"] is False
+    assert scan["tail_complete"] is True
+    assert scan["stable"] is True
+    assert report["turn_state"] == "ended"
+    assert report["turn_state_window"] == "tail"
+
+    # Auto-tail activates when file_size > max_total_bytes and max_total_bytes >= DEFAULT_TAIL_BYTES
+    big_log = tmp_path / "auto-tail.jsonl"
+    big_pad = json.dumps({"step_index": 0, "type": "GENERIC", "status": "DONE", "pad": "b" * 4000}) + "\n"
+    # ~4.2 MB file (> 4_000_000)
+    big_log.write_text((big_pad * 1050) + json.dumps({"step_index": 1050, "type": "PLANNER_RESPONSE", "status": "RUNNING"}) + "\n", encoding="utf-8")
+    assert big_log.stat().st_size > inspector.DEFAULT_TAIL_BYTES
+
+    auto_report = run(big_log, backend="agy", max_total_bytes=inspector.DEFAULT_TAIL_BYTES)
+    assert auto_report["scan"]["window"] == "tail"
+    assert auto_report["scan"]["start_byte_offset"] > 0
+    assert auto_report["scan"]["complete"] is False
+    assert auto_report["scan"]["tail_complete"] is True
+    assert auto_report["turn_state"] == "mid-turn"
+    assert auto_report["turn_state_window"] == "tail"
+
+    # --tail-bytes 0 explicitly disables auto-tail
+    head_only = run(big_log, backend="agy", max_total_bytes=inspector.DEFAULT_TAIL_BYTES, tail_bytes=0)
+    assert head_only["scan"]["window"] == "full"
+    assert head_only["scan"]["start_byte_offset"] == 0
+    assert head_only["scan"]["complete"] is False
+    assert head_only["turn_state"] == "unknown"
+
+    # Single giant line exceeding tail_bytes cannot yield a complete tail or turn_state
+    giant_line = tmp_path / "giant-one-line.jsonl"
+    giant_line.write_bytes(b'{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","pad":"' + b"x" * 10_000 + b'"}')
+    giant_report = run(giant_line, backend="agy", tail_bytes=2048)
+    assert giant_report["scan"]["window"] == "tail"
+    assert giant_report["scan"]["tail_complete"] is False
+    assert giant_report["turn_state"] == "unknown"
+
+
+def test_tail_mode_enforces_budgeted_file_underlying_io_cap(tmp_path: Path, monkeypatch):
+    source = tmp_path / "tail-budget.jsonl"
+    source.write_bytes((b'{"type":"message","pad":"' + b"x" * 200 + b'"}\n') * 300)
+    file_size = source.stat().st_size
+    tail_budget = 2048
+    expected_start = file_size - tail_budget
+    real_open = inspector._open_regular
+    offsets: list[int] = []
+
+    class ObservedTailReader:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def readline(self, limit):
+            result = self.handle.readline(limit)
+            offsets.append(os.lseek(self.handle.fileno(), 0, os.SEEK_CUR))
+            return result
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.handle.close()
+
+    def observed_open(*args, **kwargs):
+        handle, before_fd, absolute, parent_fd, basename = real_open(*args, **kwargs)
+        return ObservedTailReader(handle), before_fd, absolute, parent_fd, basename
+
+    monkeypatch.setattr(inspector, "_open_regular", observed_open)
+    report = run(source, tail_bytes=tail_budget)
+    assert report["scan"]["window"] == "tail"
+    assert report["scan"]["start_byte_offset"] == expected_start
+    assert offsets
+    assert min(offsets) >= expected_start
+    assert max(offsets) - expected_start <= tail_budget
+
+
+def test_slice_lines_redaction_byte_cap_and_mutual_exclusion(tmp_path: Path, monkeypatch):
+    source = tmp_path / "slice-secret.jsonl"
+    fake_gh = "ghp_" + ("a" * 24)
+    fake_sk = "sk-proj-" + ("b" * 24)
+    rows = [
+        {"line": 1, "text": "hello line one"},
+        {"line": 2, "text": f"leak {fake_gh} and {fake_sk}", "api_key": "raw-api-secret"},
+        {"line": 3, "text": "bearer Bearer supersecrettoken12345"},
+        {"line": 4, "text": "long " + ("z" * 400)},
+    ]
+    _write_jsonl(source, rows)
+
+    # CLI slice extraction with sibling redact.py
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), str(source), "--slice-lines", "2:3", "--max-output-bytes", "32768"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    payload = json.loads(proc.stdout)
+    assert payload["provenance"]["window"] == "full"
+    assert payload["provenance"]["line_range"] == [2, 3]
+    assert payload["provenance"]["stable"] is True
+    assert payload["provenance"]["truncated"] is False
+    assert payload["untrusted_content_warning"] == inspector.UNTRUSTED_CONTENT_WARNING
+    assert len(payload["lines"]) == 2
+    assert payload["lines"][0]["line"] == 2
+    assert payload["lines"][1]["line"] == 3
+    encoded = json.dumps(payload)
+    assert fake_gh not in encoded
+    assert fake_sk not in encoded
+    assert "raw-api-secret" not in encoded
+    assert "supersecrettoken12345" not in encoded
+    assert str(source) not in encoded
+
+    # Fallback standalone scrubber (when sibling redact.py is unavailable)
+    monkeypatch.setattr(inspector, "_load_sibling_scrubber", lambda: None)
+    fallback_res = inspector.inspect_slice(source, 2, 3)
+    fallback_encoded = json.dumps(fallback_res)
+    assert fake_gh not in fallback_encoded
+    assert fake_sk not in fallback_encoded
+    assert "raw-api-secret" not in fallback_encoded
+    assert "supersecrettoken12345" not in fallback_encoded
+
+    # Byte cap truncates strictly at max_output_bytes
+    capped = inspector.inspect_slice(source, 1, 4, max_output_bytes=80)
+    assert capped["provenance"]["truncated"] is True
+    total_text_bytes = sum(len(item["text"].encode("utf-8")) for item in capped["lines"])
+    assert total_text_bytes <= 80
+
+    # Mutual exclusion: --slice-lines + --tail-bytes > 0 exits 2 without leaking path
+    conflict = subprocess.run(
+        [sys.executable, str(SCRIPT), str(source), "--slice-lines", "1:2", "--tail-bytes", "1024"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert conflict.returncode == 2
+    assert json.loads(conflict.stderr) == {"error": "invalid or unsafe input"}
+    assert str(source) not in conflict.stderr
+
+    # --slice-lines + --tail-bytes 0 is allowed
+    ok_zero = subprocess.run(
+        [sys.executable, str(SCRIPT), str(source), "--slice-lines", "1:1", "--tail-bytes", "0"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_zero.returncode == 0
+
+    # Malformed ranges & over-cap --max-output-bytes fail closed with exit 2
+    for bad_args in (
+        ["--slice-lines", "0:2"],
+        ["--slice-lines", "3:1"],
+        ["--slice-lines", "abc"],
+        ["--slice-lines", "1:2", "--max-output-bytes", "131073"],
+    ):
+        bad = subprocess.run(
+            [sys.executable, str(SCRIPT), str(source), *bad_args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad.returncode == 2, f"Expected exit 2 for {bad_args}"
+        assert json.loads(bad.stderr) == {"error": "invalid or unsafe input"}
+        assert str(source) not in bad.stderr

@@ -2,17 +2,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import http.client
 import importlib.util
 import json
+import os
 import re
 import stat
+import subprocess
 import sys
-import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -32,25 +29,29 @@ def _load_board():
     return module
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+def _load_journal():
+    path = SCRIPTS_DIR / "chief_journal.py"
+    spec = importlib.util.spec_from_file_location("chief_of_staff_journal_for_board_test", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
-def _read_sse_data_frame(resp: http.client.HTTPResponse) -> dict[str, Any]:
-    data_lines: list[str] = []
-    while True:
-        raw_line = resp.readline()
-        assert raw_line, "SSE stream closed unexpectedly before delivering a data frame"
-        line = raw_line.decode("utf-8").rstrip("\r\n")
-        if line == "":
-            if data_lines:
-                return json.loads("\n".join(data_lines))
-            continue
-        if line.startswith(":"):
-            continue
-        if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip(" "))
+def _fake_completed(argv: list[str], stdout: str = "", stderr: str = "", returncode: int = 0) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=argv, returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+def test_live_sse_server_completely_removed() -> None:
+    board = _load_board()
+    assert not hasattr(board, "LiveBriefingServer")
+    assert not hasattr(board, "_BriefingRequestHandler")
+    assert not hasattr(board, "_parse_cookie_value")
+    template_text = (ASSETS_DIR / "briefing-template.html").read_text(encoding="utf-8")
+    assert "EventSource" not in template_text
+    assert "./events" not in template_text
+    assert "Live SSE" not in template_text
 
 
 def test_snapshot_0600_escapes_script_and_matches_exact_static_csp_hashes(tmp_path: Path) -> None:
@@ -58,7 +59,9 @@ def test_snapshot_0600_escapes_script_and_matches_exact_static_csp_hashes(tmp_pa
     fake_tok = "sk-ant-api03-" + ("z" * 24)
     state = {
         "goal": "</script><script>alert(1)</script>&\u2028\u2029",
-        "attention": [{"title": f'Leak "quoted" {fake_tok}'}],
+        "stale": True,
+        "partialCoverage": True,
+        "attention": [{"title": f'Leak "quoted" {fake_tok}', "stale": True, "partialCoverage": True}],
         "tree": {
             "name": "Chief",
             "role": "chief",
@@ -70,7 +73,7 @@ def test_snapshot_0600_escapes_script_and_matches_exact_static_csp_hashes(tmp_pa
                 }
             ],
         },
-        "quotas": {"codex": {"remaining": 3, "cap": 3}},
+        "quotas": {"codex": {"remaining": 3, "cap": 3, "stale": True}},
     }
 
     out = tmp_path / "briefing.html"
@@ -87,6 +90,7 @@ def test_snapshot_0600_escapes_script_and_matches_exact_static_csp_hashes(tmp_pa
     assert fake_tok[:10] not in html_text
     assert "[REDACTED_API_KEY]" in html_text
     assert "frame-ancestors" not in html_text
+    assert "connect-src" not in html_text
     assert "innerHTML" not in html_text
 
     meta_match = re.search(
@@ -95,6 +99,8 @@ def test_snapshot_0600_escapes_script_and_matches_exact_static_csp_hashes(tmp_pa
     )
     assert meta_match is not None, "Missing Content-Security-Policy meta tag in snapshot"
     csp = meta_match.group(1)
+    assert "connect-src" not in csp
+    assert "default-src 'none'" in csp
 
     style_blocks = re.findall(r"<style>(.*?)</style>", html_text, flags=re.DOTALL)
     script_blocks = re.findall(r"<script>(.*?)</script>", html_text, flags=re.DOTALL)
@@ -118,326 +124,8 @@ def test_snapshot_0600_escapes_script_and_matches_exact_static_csp_hashes(tmp_pa
     embedded = json.loads(state_match.group(1))
     assert embedded["goal"] == "</script><script>alert(1)</script>&\u2028\u2029"
     assert embedded["attention"][0]["title"] == 'Leak "quoted" [REDACTED_API_KEY]'
-
-
-def test_live_server_security_sse_concurrency_and_clean_shutdown(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    board = _load_board()
-    url_file = tmp_path / "bootstrap.url"
-    initial_tok = "ghp_" + ("a" * 24)
-    initial_state = {
-        "goal": f"Initial Goal {initial_tok}",
-        "attention": [{"title": "Review PR #42", "severity": "high"}],
-        "tree": {"name": "Chief", "role": "chief", "children": []},
-        "quotas": {"codex": {"remaining": 2, "cap": 3}},
-    }
-
-    srv = board.LiveBriefingServer(
-        initial_state=initial_state,
-        bootstrap_url_path=url_file,
-        max_sse_clients=2,
-    )
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
-    thread.start()
-
-    sse_conns: list[http.client.HTTPConnection] = []
-    sse_resps: list[http.client.HTTPResponse] = []
-    try:
-        assert url_file.is_file()
-        assert stat.S_IMODE(url_file.stat().st_mode) == 0o600
-        auth_url = url_file.read_text(encoding="utf-8").strip()
-        expected_prefix = f"http://127.0.0.1:{srv.port}/b/{srv.slug}/auth?t="
-        assert auth_url.startswith(expected_prefix)
-        parsed_auth = urllib.parse.urlsplit(auth_url)
-
-        # 1. DNS rebinding Host header -> 403
-        conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
-        try:
-            conn.putrequest("GET", f"/b/{srv.slug}/", skip_host=True)
-            conn.putheader("Host", "evil.example")
-            conn.endheaders()
-            resp = conn.getresponse()
-            try:
-                resp.read()
-                assert resp.status == 403
-            finally:
-                resp.close()
-        finally:
-            conn.close()
-
-        # 2. Cross-site Sec-Fetch-Site -> 403
-        conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
-        try:
-            conn.request("GET", f"/b/{srv.slug}/", headers={"Sec-Fetch-Site": "cross-site"})
-            resp = conn.getresponse()
-            try:
-                resp.read()
-                assert resp.status == 403
-            finally:
-                resp.close()
-        finally:
-            conn.close()
-
-        # 3. Non-GET methods -> 405
-        for method in ("POST", "HEAD", "PUT", "DELETE", "PATCH"):
-            conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
-            try:
-                conn.request(method, f"/b/{srv.slug}/")
-                resp = conn.getresponse()
-                try:
-                    resp.read()
-                    assert resp.status == 405
-                finally:
-                    resp.close()
-            finally:
-                conn.close()
-
-        # 4. Unauthenticated GET /b/<slug>/ and /b/<slug>/events -> 401
-        for path in (f"/b/{srv.slug}/", f"/b/{srv.slug}/events"):
-            conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
-            try:
-                conn.request("GET", path)
-                resp = conn.getresponse()
-                try:
-                    resp.read()
-                    assert resp.status == 401
-                finally:
-                    resp.close()
-            finally:
-                conn.close()
-
-        # 5. First GET to auth_url -> 302 + Set-Cookie + immediate unlink of bootstrap.url
-        opener = urllib.request.build_opener(_NoRedirect())
-        with pytest.raises(urllib.error.HTTPError) as exc_info:
-            opener.open(auth_url, timeout=5)
-        auth_err = exc_info.value
-        try:
-            assert auth_err.code == 302
-            assert auth_err.headers.get("Location") == f"/b/{srv.slug}/"
-            set_cookie = auth_err.headers.get("Set-Cookie", "")
-        finally:
-            auth_err.close()
-        assert set_cookie.startswith(f"__skills_ii_{srv.slug}=")
-        assert f"Path=/b/{srv.slug}/" in set_cookie
-        assert "HttpOnly" in set_cookie
-        assert "SameSite=Strict" in set_cookie
-        assert not url_file.exists()
-
-        cookie_pair = set_cookie.split(";", 1)[0]
-
-        # 6. Replay of auth_url -> 401
-        with pytest.raises(urllib.error.HTTPError) as replay_exc:
-            opener.open(auth_url, timeout=5)
-        try:
-            assert replay_exc.value.code == 401
-        finally:
-            replay_exc.value.close()
-
-        # 7. Open SSE stream #1 and read initial frame
-        sse1 = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
-        sse_conns.append(sse1)
-        sse1.request(
-            "GET",
-            f"/b/{srv.slug}/events",
-            headers={"Cookie": cookie_pair, "Sec-Fetch-Site": "same-origin"},
-        )
-        sse1_resp = sse1.getresponse()
-        sse_resps.append(sse1_resp)
-        assert sse1_resp.status == 200
-        assert "text/event-stream" in sse1_resp.headers.get("Content-Type", "")
-        frame1 = _read_sse_data_frame(sse1_resp)
-        assert initial_tok not in json.dumps(frame1)
-        assert "[REDACTED_GH_TOKEN]" in frame1["goal"]
-
-        # 8. Concurrent GET /b/<slug>/ while SSE stream #1 stays open
-        page_conn = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
-        try:
-            page_conn.request(
-                "GET",
-                f"/b/{srv.slug}/",
-                headers={"Cookie": cookie_pair, "Sec-Fetch-Site": "none"},
-            )
-            page_resp = page_conn.getresponse()
-            try:
-                page_body = page_resp.read().decode("utf-8")
-                assert page_resp.status == 200
-                http_csp = page_resp.headers.get("Content-Security-Policy", "")
-            finally:
-                page_resp.close()
-        finally:
-            page_conn.close()
-        assert "frame-ancestors 'none'" in http_csp
-        assert '<meta http-equiv="Content-Security-Policy"' not in page_body
-
-        # 9. Publish updated state and read pushed SSE frame
-        srv.publish_state(
-            {
-                "goal": "Updated",
-                "attention": [],
-                "tree": {"name": "Chief", "role": "chief", "children": []},
-                "quotas": {"codex": {"remaining": 1, "cap": 3}},
-            }
-        )
-        pushed = _read_sse_data_frame(sse1_resp)
-        assert pushed["goal"] == "Updated"
-
-        # 10. Open SSE stream #2, then 3rd client hits max_sse_clients cap -> 503
-        sse2 = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
-        sse_conns.append(sse2)
-        sse2.request("GET", f"/b/{srv.slug}/events", headers={"Cookie": cookie_pair})
-        sse2_resp = sse2.getresponse()
-        sse_resps.append(sse2_resp)
-        assert sse2_resp.status == 200
-        frame2 = _read_sse_data_frame(sse2_resp)
-        assert frame2["goal"] == "Updated"
-
-        sse3 = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
-        try:
-            sse3.request("GET", f"/b/{srv.slug}/events", headers={"Cookie": cookie_pair})
-            sse3_resp = sse3.getresponse()
-            try:
-                sse3_resp.read()
-                assert sse3_resp.status == 503
-            finally:
-                sse3_resp.close()
-        finally:
-            sse3.close()
-    finally:
-        for r in sse_resps:
-            try:
-                r.close()
-            except OSError:
-                pass
-        for c in sse_conns:
-            try:
-                c.close()
-            except OSError:
-                pass
-        srv.shutdown()
-        srv.server_close()
-        thread.join(timeout=3)
-        assert not thread.is_alive()
-        assert not url_file.exists()
-        captured = capsys.readouterr()
-        assert captured.err == ""
-
-
-def test_live_server_heartbeat_slow_client_drop_and_idle_shutdown(tmp_path: Path) -> None:
-    board = _load_board()
-    url_file = tmp_path / "idle-bootstrap.url"
-    srv = board.LiveBriefingServer(
-        initial_state={"goal": "Heartbeat check"},
-        bootstrap_url_path=url_file,
-        max_sse_clients=2,
-        idle_timeout_seconds=0.15,
-        heartbeat_seconds=0.05,
-    )
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
-    thread.start()
-    sse: http.client.HTTPConnection | None = None
-    resp: http.client.HTTPResponse | None = None
-    try:
-        auth_url = url_file.read_text(encoding="utf-8").strip()
-        opener = urllib.request.build_opener(_NoRedirect())
-        with pytest.raises(urllib.error.HTTPError) as exc_info:
-            opener.open(auth_url, timeout=5)
-        try:
-            cookie_pair = exc_info.value.headers.get("Set-Cookie", "").split(";", 1)[0]
-        finally:
-            exc_info.value.close()
-
-        sse = http.client.HTTPConnection("127.0.0.1", srv.port, timeout=5)
-        sse.request("GET", f"/b/{srv.slug}/events", headers={"Cookie": cookie_pair})
-        resp = sse.getresponse()
-        assert resp.status == 200
-        _ = _read_sse_data_frame(resp)
-
-        # Confirm heartbeat comment frame arrives
-        saw_heartbeat = False
-        for _ in range(10):
-            line = resp.readline().decode("utf-8")
-            if line.startswith(": heartbeat"):
-                saw_heartbeat = True
-                break
-        assert saw_heartbeat
-
-        # Publish >64 frames without reading from SSE to verify non-blocking slow-client drop
-        for idx in range(70):
-            srv.publish_state({"goal": f"Update {idx}"})
-        resp.close()
-        resp = None
-        sse.close()
-        sse = None
-
-        # With 0 connected SSE clients, idle_timeout_seconds=0.15 cleanly terminates serve_forever
-        thread.join(timeout=3)
-        assert not thread.is_alive()
-    finally:
-        if resp is not None:
-            resp.close()
-        if sse is not None:
-            sse.close()
-        srv.shutdown()
-        srv.server_close()
-        thread.join(timeout=3)
-        assert not url_file.exists()
-
-
-def test_publish_state_eviction_rearms_idle_timer_without_unregister_and_preserves_rejected_symlink(
-    tmp_path: Path,
-) -> None:
-    board = _load_board()
-
-    # Rejecting a symlinked bootstrap_url_path must raise ValueError without unlinking the symlink
-    real_target = tmp_path / "real-target.txt"
-    real_target.write_text("keep", encoding="utf-8")
-    sym_bootstrap = tmp_path / "sym-bootstrap.url"
-    sym_bootstrap.symlink_to(real_target)
-    with pytest.raises(ValueError, match="symlink"):
-        board.LiveBriefingServer(
-            initial_state={"goal": "Reject symlink"},
-            bootstrap_url_path=sym_bootstrap,
-        )
-    assert sym_bootstrap.is_symlink()
-    assert real_target.read_text(encoding="utf-8") == "keep"
-
-    url_file = tmp_path / "evict-bootstrap.url"
-    srv = board.LiveBriefingServer(
-        initial_state={"goal": "Eviction idle timer check"},
-        bootstrap_url_path=url_file,
-        max_sse_clients=1,
-        idle_timeout_seconds=0.15,
-    )
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
-    thread.start()
-    try:
-        deadline = time.monotonic() + 2.0
-        while not srv._serving and time.monotonic() < deadline:
-            time.sleep(0.005)
-        assert srv._serving
-
-        q = srv.register_sse_client()
-        assert q is not None
-        assert srv._idle_timer is None
-
-        # Overflow client queue (maxsize=64) without calling unregister_sse_client
-        for idx in range(70):
-            srv.publish_state({"goal": f"Burst {idx}"})
-
-        assert not srv._sse_clients
-        assert srv._idle_timer is not None
-        assert q.get_nowait() is None
-
-        # Re-armed idle timer fires idle shutdown even without unregister_sse_client
-        thread.join(timeout=3)
-        assert not thread.is_alive()
-    finally:
-        srv.shutdown()
-        srv.server_close()
-        thread.join(timeout=3)
-        assert not url_file.exists()
+    assert embedded["stale"] is True
+    assert embedded["partialCoverage"] is True
 
 
 def test_cli_snapshot_mode(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -472,4 +160,455 @@ def test_cli_snapshot_mode(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
     list_state.write_text('["not", "a", "dict"]', encoding="utf-8")
     assert board.main(["--state-json", str(list_state), "--snapshot", str(bad_snap)]) != 0
     assert not bad_snap.exists()
+
+    # Removed --live-bootstrap-file flag fails argparse
+    with pytest.raises(SystemExit) as exc_info:
+        board.main(["--live-bootstrap-file", str(tmp_path / "url.txt")])
+    assert exc_info.value.code == 2
     capsys.readouterr()
+
+
+def test_parse_github_remote_and_skill_dir_validation(tmp_path: Path) -> None:
+    board = _load_board()
+
+    assert board.parse_github_remote("git@github.com:org-1/repo.name.git") == "org-1/repo.name"
+    assert board.parse_github_remote("git@github.com:org-1/repo_2") == "org-1/repo_2"
+    assert board.parse_github_remote("ssh://git@github.com/org-1/repo.git") == "org-1/repo"
+    assert board.parse_github_remote("https://github.com/org-1/repo.git") == "org-1/repo"
+    assert board.parse_github_remote("https://github.com/org-1/repo/") == "org-1/repo"
+    assert board.parse_github_remote("https://gitlab.com/org/repo.git") is None
+    assert board.parse_github_remote("git@bitbucket.org:org/repo.git") is None
+    assert board.parse_github_remote("https://github.com/org/..") is None
+    assert board.parse_github_remote("") is None
+
+    fake_home = tmp_path / "home"
+    fake_tmp = tmp_path / "sys_tmp"
+    fake_tmp.mkdir()
+    tw = fake_home / ".agents" / "skills" / "track-work"
+    (tw / "scripts").mkdir(parents=True)
+    (tw / "scripts" / "queue.mjs").write_text("// q\n", encoding="utf-8")
+    (tw / "scripts" / "issue.mjs").write_text("// i\n", encoding="utf-8")
+
+    env = {"HOME": str(fake_home), "TMPDIR": str(fake_tmp)}
+    resolved, q_script, i_script = board.validate_track_work_skill_dir("~/.agents/skills/track-work", env=env)
+    assert resolved == tw.resolve()
+    assert q_script.name == "queue.mjs"
+    assert i_script.name == "issue.mjs"
+
+    # Reject traversal
+    with pytest.raises(ValueError, match="traversal"):
+        board.validate_track_work_skill_dir("~/.agents/skills/../track-work", env=env)
+
+    # Reject under TMPDIR
+    bad_tmp_tw = fake_tmp / "tw"
+    (bad_tmp_tw / "scripts").mkdir(parents=True)
+    (bad_tmp_tw / "scripts" / "queue.mjs").write_text("// q\n", encoding="utf-8")
+    (bad_tmp_tw / "scripts" / "issue.mjs").write_text("// i\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="forbidden"):
+        board.validate_track_work_skill_dir(str(bad_tmp_tw), env=env)
+
+    # Reject under Chief-writable state root
+    chief_tw = fake_home / ".local" / "state" / "skills-ii" / "evil-tw"
+    (chief_tw / "scripts").mkdir(parents=True)
+    (chief_tw / "scripts" / "queue.mjs").write_text("// q\n", encoding="utf-8")
+    (chief_tw / "scripts" / "issue.mjs").write_text("// i\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="forbidden"):
+        board.validate_track_work_skill_dir(str(chief_tw), env=env)
+
+    # Reject leaf .mjs symlink
+    real_evil = tmp_path / "evil.mjs"
+    real_evil.write_text("// evil\n", encoding="utf-8")
+    sym_tw = fake_home / ".agents" / "skills" / "tw-sym"
+    (sym_tw / "scripts").mkdir(parents=True)
+    (sym_tw / "scripts" / "queue.mjs").symlink_to(real_evil)
+    (sym_tw / "scripts" / "issue.mjs").write_text("// i\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="symlink"):
+        board.validate_track_work_skill_dir(str(sym_tw), env=env)
+
+
+def _setup_tw_env(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path, dict[str, str]]:
+    fake_home = tmp_path / "home"
+    fake_tmp = tmp_path / "sys_tmp"
+    fake_tmp.mkdir()
+    tw = fake_home / ".agents" / "skills" / "track-work"
+    (tw / "scripts").mkdir(parents=True)
+    (tw / "scripts" / "queue.mjs").write_text("// q\n", encoding="utf-8")
+    (tw / "scripts" / "issue.mjs").write_text("// i\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    (repo / ".agents").mkdir(parents=True)
+    (repo / ".agents" / "orchestration.json").write_text(
+        json.dumps({"tracker": {"kind": "track-work"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    fleet_path = fake_home / ".config" / "skills-ii" / "fleet.json"
+    fleet_path.parent.mkdir(parents=True, mode=0o700)
+    fleet_path.write_text(
+        json.dumps(
+            {
+                "providers": {"codex": {"enabled": True, "binary": "codex", "workerCap": 3}},
+                "trackWork": {
+                    "installed": True,
+                    "nodeBinary": "node",
+                    "skillDir": "~/.agents/skills/track-work",
+                    "hasIssueScript": True,
+                    "hasQueueScript": True,
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(fleet_path, 0o600)
+
+    journal_path = fake_home / ".local" / "state" / "skills-ii" / "chief-journal.jsonl"
+    cache_path = fake_home / ".local" / "state" / "skills-ii" / "briefing-cache.json"
+    env = {"HOME": str(fake_home), "TMPDIR": str(fake_tmp)}
+    return repo, fleet_path, journal_path, cache_path, tw, env
+
+
+def test_collect_track_work_exit0_exit6_and_conditional_stale_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    board = _load_board()
+    journal = _load_journal()
+    repo, fleet_path, journal_path, cache_path, _, env = _setup_tw_env(tmp_path)
+
+    journal.append_event("mode", {"mode": "quiet", "reason": "focus"}, journal_path=journal_path)
+    journal.append_event(
+        "wait",
+        {"repo": "acme/demo", "issue": 9, "who": "release", "ends_when": "CI green"},
+        journal_path=journal_path,
+    )
+
+    calls: list[list[str]] = []
+    secret_tok = "ghp_" + ("9" * 24)
+
+    def mock_run_exit0(argv, *, timeout, cwd=None):
+        cmd = list(argv)
+        calls.append(cmd)
+        if cmd[0] == "git" and "status" in cmd:
+            return _fake_completed(cmd, stdout="## main\n M a.py\n")
+        if cmd[0] == "git" and "worktree" in cmd:
+            return _fake_completed(cmd, stdout="worktree /r\n")
+        if cmd[0] == "git" and "remote" in cmd:
+            return _fake_completed(cmd, stdout="git@github.com:acme/demo.git\n")
+        if cmd[0] == "node" and cmd[1].endswith("queue.mjs"):
+            # Assert exact 2 args after script, NEVER --json
+            assert cmd[2:] == ["--repo", "acme/demo"]
+            return _fake_completed(
+                cmd,
+                stdout=json.dumps(
+                    {
+                        "repo": "acme/demo",
+                        "coverage": "complete",
+                        "rows": [
+                            {"number": 7, "title": f"Decide: ship key {secret_tok}", "labels": ["type:decision"], "eligibility": {"eligible": False, "reasons": [], "reviewDue": False}},
+                        ],
+                    }
+                ),
+                returncode=0,
+            )
+        if cmd[0] == "node" and cmd[1].endswith("issue.mjs") and cmd[2] == "claims":
+            return _fake_completed(
+                cmd,
+                stdout=json.dumps(
+                    {
+                        "claims": [{"number": 12, "title": "Build feature", "identity": "worker-1", "state": "live", "ageHours": 1}],
+                        "coverage": {"complete": True},
+                    }
+                ),
+                returncode=0,
+            )
+        if cmd[0] == "codex":
+            return _fake_completed(cmd, stdout="codex-cli 0.177.4\n")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", mock_run_exit0)
+    state = board.collect_briefing(
+        [repo],
+        fleet_config_path=fleet_path,
+        journal_path=journal_path,
+        cache_path=cache_path,
+        env=env,
+    )
+    assert state["mode"] == "quiet"
+    assert state["partialCoverage"] is False
+    assert state["stale"] is False
+    assert state["repos"][0]["tracker"]["mode"] == "track-work"
+    assert not any("report" in c for c in calls), "report --claims-only should not run when all claims are live"
+    md = board.render_markdown(state)
+    assert secret_tok not in md
+    assert "[REDACTED_GH_TOKEN]" in md
+    assert "## Needs Your Decision" in md
+    assert "## In Flight" in md
+    assert "Build feature" in md
+
+    # Now test exit 6 (partial coverage) + stale claim triggering report --claims-only
+    calls.clear()
+
+    def mock_run_exit6_stale(argv, *, timeout, cwd=None):
+        cmd = list(argv)
+        calls.append(cmd)
+        if cmd[0] == "git" and "status" in cmd:
+            return _fake_completed(cmd, stdout="## main\n")
+        if cmd[0] == "git" and "worktree" in cmd:
+            return _fake_completed(cmd, stdout="worktree /r\n")
+        if cmd[0] == "git" and "remote" in cmd:
+            return _fake_completed(cmd, stdout="https://github.com/acme/demo.git\n")
+        if cmd[0] == "node" and cmd[1].endswith("queue.mjs"):
+            assert cmd[2:] == ["--repo", "acme/demo"]
+            return _fake_completed(
+                cmd,
+                stdout=json.dumps({"repo": "acme/demo", "coverage": "partial", "rows": []}),
+                returncode=6,
+            )
+        if cmd[0] == "node" and cmd[1].endswith("issue.mjs") and cmd[2] == "claims":
+            return _fake_completed(
+                cmd,
+                stdout=json.dumps(
+                    {
+                        "claims": [{"number": 15, "title": "Quiet task", "identity": "w-old", "state": "quiet", "ageHours": 30}],
+                        "coverage": {"complete": True},
+                    }
+                ),
+                returncode=0,
+            )
+        if cmd[0] == "node" and cmd[1].endswith("issue.mjs") and cmd[2] == "report":
+            assert cmd[2:] == ["report", "--claims-only", "--json", "--repo", "acme/demo"]
+            return _fake_completed(
+                cmd,
+                stdout=json.dumps({"auditScope": "quiet-claims", "claimedButQuiet": [{"number": 15}]}),
+                returncode=0,
+            )
+        if cmd[0] == "codex":
+            return _fake_completed(cmd, stdout="codex-cli 0.177.4\n")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", mock_run_exit6_stale)
+    state6 = board.collect_briefing(
+        [repo],
+        fleet_config_path=fleet_path,
+        journal_path=journal_path,
+        cache_path=cache_path,
+        env=env,
+    )
+    assert state6["partialCoverage"] is True
+    assert state6["repos"][0]["tracker"]["partialCoverage"] is True
+    assert state6["repos"][0]["tracker"]["claimsReport"]["claimedButQuiet"] == [{"number": 15}]
+    assert any("[partial coverage]" in item["title"] for item in state6["attention"])
+    assert "[partial coverage]" in board.render_markdown(state6)
+    snap = tmp_path / "partial.html"
+    board.write_snapshot(snap, state6)
+    assert "[partial coverage]" in snap.read_text(encoding="utf-8")
+
+    # When remaining budget is below 2.0s threshold, skip report --claims-only
+    calls.clear()
+    state_tight = board.collect_briefing(
+        [repo],
+        fleet_config_path=fleet_path,
+        journal_path=journal_path,
+        cache_path=cache_path,
+        env=env,
+        global_timeout=1.5,
+        min_stale_report_budget=2.0,
+    )
+    assert state_tight["partialCoverage"] is True
+    assert not any("report" in c for c in calls)
+
+
+def test_collect_track_work_claims_failure_and_timeout_surface_partial_coverage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    board = _load_board()
+    repo, fleet_path, journal_path, cache_path, _, env = _setup_tw_env(tmp_path)
+
+    def make_mock(claims_behavior: str):
+        def _mock(argv, *, timeout, cwd=None):
+            cmd = list(argv)
+            if cmd[0] == "git" and "remote" in cmd:
+                return _fake_completed(cmd, stdout="git@github.com:acme/demo.git\n")
+            if cmd[0] == "git":
+                return _fake_completed(cmd, stdout="## main\n")
+            if cmd[0] == "node" and cmd[1].endswith("queue.mjs"):
+                return _fake_completed(
+                    cmd,
+                    stdout=json.dumps({"repo": "acme/demo", "coverage": "complete", "rows": []}),
+                    returncode=0,
+                )
+            if cmd[0] == "node" and cmd[1].endswith("issue.mjs") and cmd[2] == "claims":
+                if claims_behavior == "fail":
+                    return _fake_completed(cmd, stderr="rate limit exceeded", returncode=1)
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+            if cmd[0] == "codex":
+                return _fake_completed(cmd, stdout="codex-cli 0.177.4\n")
+            raise AssertionError(f"Unexpected command: {cmd}")
+        return _mock
+
+    # 1. issue.mjs claims non-zero exit must surface partialCoverage + claimsError
+    monkeypatch.setattr(board, "_run_readonly_cmd", make_mock("fail"))
+    state_fail = board.collect_briefing(
+        [repo],
+        fleet_config_path=fleet_path,
+        journal_path=journal_path,
+        cache_path=cache_path,
+        env=env,
+    )
+    tracker_fail = state_fail["repos"][0]["tracker"]
+    assert state_fail["partialCoverage"] is True
+    assert tracker_fail["status"] == "partial"
+    assert tracker_fail["partialCoverage"] is True
+    assert tracker_fail["coverage"] != "complete"
+    assert "rate limit exceeded" in tracker_fail["claimsError"]
+    assert any("[partial coverage]" in item["title"] for item in state_fail["attention"])
+    assert "[partial coverage]" in board.render_markdown(state_fail)
+
+    # 2. issue.mjs claims TimeoutExpired must surface partialCoverage + claimsTimedOut
+    monkeypatch.setattr(board, "_run_readonly_cmd", make_mock("timeout"))
+    state_to = board.collect_briefing(
+        [repo],
+        fleet_config_path=fleet_path,
+        journal_path=journal_path,
+        cache_path=cache_path,
+        env=env,
+    )
+    tracker_to = state_to["repos"][0]["tracker"]
+    assert state_to["partialCoverage"] is True
+    assert tracker_to["status"] == "partial"
+    assert tracker_to["partialCoverage"] is True
+    assert tracker_to["claimsTimedOut"] is True
+    assert any("[partial coverage]" in item["title"] for item in state_to["attention"])
+    assert "[partial coverage]" in board.render_markdown(state_to)
+
+
+def test_collect_cli_json_and_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    board = _load_board()
+    repo = tmp_path / "cli_repo"
+    repo.mkdir()
+    snap = tmp_path / "out" / "cli-briefing.html"
+    cache_path = tmp_path / "state" / "cache.json"
+
+    def mock_run(argv, *, timeout, cwd=None):
+        cmd = list(argv)
+        if cmd[0] == "git" and "remote" in cmd:
+            return _fake_completed(cmd, stdout="", returncode=2)
+        return _fake_completed(cmd, stdout="## main\n")
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", mock_run)
+    rc = board.main(
+        [
+            "--collect",
+            "--repo-root", str(repo),
+            "--fleet-config", str(tmp_path / "missing.json"),
+            "--journal", str(tmp_path / "missing.jsonl"),
+            "--cache", str(cache_path),
+            "--snapshot", str(snap),
+            "--format", "json",
+        ]
+    )
+    assert rc == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["repos"][0]["tracker"]["status"] == "no-github-remote"
+    assert snap.is_file()
+    assert stat.S_IMODE(snap.stat().st_mode) == 0o600
+    assert stat.S_IMODE(cache_path.stat().st_mode) == 0o600
+
+
+def test_collect_generic_gh_fallback_and_no_github_remote(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    board = _load_board()
+    repo_gh = tmp_path / "generic_repo"
+    repo_gh.mkdir()
+    repo_local = tmp_path / "local_only_repo"
+    repo_local.mkdir()
+
+    def mock_run(argv, *, timeout, cwd=None):
+        cmd = list(argv)
+        if cmd[0] == "git" and str(repo_gh) in cmd:
+            if "remote" in cmd:
+                return _fake_completed(cmd, stdout="ssh://git@github.com/org/generic.git\n")
+            return _fake_completed(cmd, stdout="## main\n")
+        if cmd[0] == "git" and str(repo_local) in cmd:
+            if "remote" in cmd:
+                return _fake_completed(cmd, stdout="", returncode=2)
+            return _fake_completed(cmd, stdout="## main\n")
+        if cmd[0] == "gh" and cmd[1] == "issue":
+            return _fake_completed(cmd, stdout=json.dumps([{"number": 3, "title": "Decide: auth flow"}]))
+        if cmd[0] == "gh" and cmd[1] == "pr":
+            return _fake_completed(cmd, stdout=json.dumps([{"number": 4, "title": "Add auth", "isDraft": False}]))
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", mock_run)
+    state = board.collect_briefing(
+        [repo_gh, repo_local],
+        fleet_config_path=tmp_path / "missing_fleet.json",
+        journal_path=tmp_path / "missing_journal.jsonl",
+        cache_path=tmp_path / "state" / "cache.json",
+    )
+    assert state["repos"][0]["tracker"]["mode"] == "github"
+    assert len(state["repos"][0]["tracker"]["issues"]) == 1
+    assert len(state["repos"][0]["tracker"]["prs"]) == 1
+    assert state["repos"][1]["tracker"]["status"] == "no-github-remote"
+    assert state["stale"] is False
+
+
+def test_collect_global_timeout_merges_display_only_stale_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    board = _load_board()
+    repo = tmp_path / "slow_repo"
+    repo.mkdir()
+    cache_path = tmp_path / "state" / "briefing-cache.json"
+    cache_path.parent.mkdir(parents=True, mode=0o700)
+    cache_path.write_text(
+        json.dumps(
+            {
+                "updatedAt": "2026-12-13T09:00:00Z",
+                "repos": {
+                    str(repo.resolve()): {
+                        "repoRoot": str(repo.resolve()),
+                        "name": "slow_repo",
+                        "repoSlug": "acme/slow",
+                        "git": {"status": "ok", "branch": "main", "dirtyCount": 0},
+                        "tracker": {"status": "ok", "mode": "github", "issues": [], "prs": [{"number": 99, "title": "Cached PR"}]},
+                    }
+                },
+                "providers": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(cache_path, 0o600)
+
+    def slow_run(argv, *, timeout, cwd=None):
+        time.sleep(1.5)
+        return _fake_completed(list(argv), stdout="")
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", slow_run)
+    t0 = time.monotonic()
+    state = board.collect_briefing(
+        [repo],
+        fleet_config_path=tmp_path / "none.json",
+        journal_path=tmp_path / "none.jsonl",
+        cache_path=cache_path,
+        global_timeout=0.25,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0, f"Global ceiling failed to return promptly: {elapsed:.2f}s"
+    assert state["stale"] is True
+    assert state["repos"][0]["stale"] is True
+    assert state["repos"][0]["displayOnly"] is True
+    assert any("[stale]" in item["title"] for item in state["attention"])
+    md = board.render_markdown(state)
+    assert "[stale]" in md
+    assert "Cached PR" in md

@@ -1,40 +1,41 @@
 #!/usr/bin/env python3
-"""Portable /briefing HTML snapshots and an experimental localhost-only SSE server.
-
-The CLI loads state once at startup. Live updates require an in-process call to
-LiveBriefingServer.publish_state(); no file watching or provider bridge is included.
-"""
+"""Parallel executive /briefing collector and static 0600 strict-CSP HTML snapshot writer."""
 from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import hashlib
-import hmac
-import http.cookies
-import http.server
 import importlib.util
 import json
 import os
-import queue
+import posixpath
 import re
-import secrets
 import stat
+import subprocess
 import sys
-import threading
-import urllib.parse
+import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
-_REDACT_MODULE_NAME = "chief_of_staff_redact"
-_REDACT = sys.modules.get(_REDACT_MODULE_NAME)
-if _REDACT is None:
-    _REDACT_PATH = Path(__file__).resolve().with_name("redact.py")
-    _REDACT_SPEC = importlib.util.spec_from_file_location(_REDACT_MODULE_NAME, _REDACT_PATH)
-    if _REDACT_SPEC is None or _REDACT_SPEC.loader is None:
-        raise ImportError(f"Unable to load redact module from {_REDACT_PATH}")
-    _REDACT = importlib.util.module_from_spec(_REDACT_SPEC)
-    sys.modules[_REDACT_MODULE_NAME] = _REDACT
-    _REDACT_SPEC.loader.exec_module(_REDACT)
+
+def _load_sibling(module_name: str, filename: str) -> Any:
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        return existing
+    path = Path(__file__).resolve().with_name(filename)
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load {filename} from {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_REDACT = _load_sibling("chief_of_staff_redact", "redact.py")
+_JOURNAL = _load_sibling("chief_of_staff_journal", "chief_journal.py")
 
 TEMPLATE_PATH = Path(__file__).resolve().parents[1] / "assets" / "briefing-template.html"
 
@@ -42,6 +43,48 @@ _CSP_META_PLACEHOLDER = "<!--CSP_META-->"
 _STATE_JSON_PLACEHOLDER = "<!--STATE_JSON-->"
 _STATIC_SCRIPT_RE = re.compile(r"<script>(.*?)</script>", flags=re.DOTALL)
 _STATIC_STYLE_RE = re.compile(r"<style>(.*?)</style>", flags=re.DOTALL)
+
+GIT_TIMEOUT_SECONDS = 2.0
+NATIVE_TIMEOUT_SECONDS = 3.0
+TRACKER_TIMEOUT_SECONDS = 5.0
+GLOBAL_TIMEOUT_SECONDS = 8.0
+STALE_REPORT_MIN_REMAINING_SECONDS = 2.0
+
+_GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$")
+_GITHUB_REMOTE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^git@github\.com:([^/\s]+)/([^/\s]+?)(?:\.git)?/?$"),
+    re.compile(r"^ssh://(?:[^@\s/]+@)?github\.com/([^/\s]+)/([^/\s]+?)(?:\.git)?/?$"),
+    re.compile(r"^https?://(?:[^@\s/]+@)?github\.com/([^/\s]+)/([^/\s]+?)(?:\.git)?/?$"),
+)
+_SHELL_META_RE = re.compile(r"[\s;|&$`<>()'\"\\\r\n\x00]")
+_TMP_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")  # nosec B108
+_CHIEF_NAMESPACES = ("skills-ii", "chief-of-staff")
+_STALE_CLAIM_STATES = frozenset({"quiet", "stale", "expired", "escalated", "abandoned"})
+
+
+def default_fleet_config_path(env: Mapping[str, str] | None = None) -> Path:
+    source_env = os.environ if env is None else env
+    cfg_home = source_env.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(cfg_home) if cfg_home else (Path(source_env.get("HOME") or str(Path.home())) / ".config")
+    return base / "skills-ii" / "fleet.json"
+
+
+def default_journal_path(env: Mapping[str, str] | None = None) -> Path:
+    source_env = os.environ if env is None else env
+    state_home = source_env.get("XDG_STATE_HOME", "").strip()
+    base = Path(state_home) if state_home else (Path(source_env.get("HOME") or str(Path.home())) / ".local" / "state")
+    return base / "skills-ii" / "chief-journal.jsonl"
+
+
+def default_cache_path(env: Mapping[str, str] | None = None) -> Path:
+    source_env = os.environ if env is None else env
+    state_home = source_env.get("XDG_STATE_HOME", "").strip()
+    base = Path(state_home) if state_home else (Path(source_env.get("HOME") or str(Path.home())) / ".local" / "state")
+    return base / "skills-ii" / "briefing-cache.json"
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _safe_json_for_html(state: dict[str, Any]) -> str:
@@ -63,8 +106,8 @@ def _sha256_csp_token(text: str) -> str:
     return f"'sha256-{encoded}'"
 
 
-def _static_csp(template_html: str, *, include_frame_ancestors: bool) -> str:
-    """Build strict CSP from SHA-256 digests of static <script> and <style> blocks."""
+def _static_csp(template_html: str) -> str:
+    """Build strict static snapshot CSP from SHA-256 digests of <script> and <style> blocks."""
     script_blocks = _STATIC_SCRIPT_RE.findall(template_html)
     style_blocks = _STATIC_STYLE_RE.findall(template_html)
     if not script_blocks:
@@ -78,13 +121,10 @@ def _static_csp(template_html: str, *, include_frame_ancestors: bool) -> str:
         "default-src 'none'",
         f"script-src {script_hashes}",
         f"style-src {style_hashes}",
-        "connect-src 'self'",
         "img-src 'self' data:",
         "base-uri 'none'",
         "form-action 'none'",
     ]
-    if include_frame_ancestors:
-        directives.append("frame-ancestors 'none'")
     return "; ".join(directives)
 
 
@@ -92,455 +132,51 @@ def _load_template(template_path: Path = TEMPLATE_PATH) -> str:
     return template_path.read_text(encoding="utf-8")
 
 
-def _render_html_from_json(state_json: str, *, for_http: bool = False) -> str:
+def render_html(state: dict[str, Any]) -> str:
+    """Render portable briefing HTML with strict static SHA-256 CSP and scrubbed state."""
+    if not isinstance(state, dict):
+        raise ValueError(f"Briefing state must be a dict, got {type(state).__name__}")
     template_html = _load_template()
     if _CSP_META_PLACEHOLDER not in template_html or _STATE_JSON_PLACEHOLDER not in template_html:
         raise ValueError("Briefing template is missing required placeholders")
 
-    if for_http:
-        csp_meta = ""
-    else:
-        snapshot_csp = _static_csp(template_html, include_frame_ancestors=False)
-        csp_meta = f'<meta http-equiv="Content-Security-Policy" content="{snapshot_csp}">'
-
+    snapshot_csp = _static_csp(template_html)
+    csp_meta = f'<meta http-equiv="Content-Security-Policy" content="{snapshot_csp}">'
     rendered = template_html.replace(_CSP_META_PLACEHOLDER, csp_meta, 1)
-    return rendered.replace(_STATE_JSON_PLACEHOLDER, state_json, 1)
-
-
-def render_html(state: dict[str, Any], *, for_http: bool = False) -> str:
-    """Render portable or HTTP-served briefing HTML with strict static CSP and scrubbed state."""
-    if not isinstance(state, dict):
-        raise ValueError(f"Briefing state must be a dict, got {type(state).__name__}")
-    return _render_html_from_json(_safe_json_for_html(state), for_http=for_http)
+    return rendered.replace(_STATE_JSON_PLACEHOLDER, _safe_json_for_html(state), 1)
 
 
 def write_snapshot(output_path: Path, state: dict[str, Any]) -> Path:
     """Write a 0600 self-contained briefing HTML snapshot atomically without following symlinks."""
     target = Path(output_path)
-    html_text = render_html(state, for_http=False)
+    html_text = render_html(state)
     _REDACT.safe_atomic_write_0600(target, html_text)
     return target
 
 
-def _parse_cookie_value(cookie_header: str, cookie_name: str) -> str | None:
-    if not cookie_header:
-        return None
-    jar = http.cookies.SimpleCookie()
-    try:
-        jar.load(cookie_header)
-    except http.cookies.CookieError:
-        jar = http.cookies.SimpleCookie()
-    if cookie_name in jar:
-        return jar[cookie_name].value
-    for chunk in cookie_header.split(";"):
-        name, sep, value = chunk.strip().partition("=")
-        if sep and name.strip() == cookie_name:
-            return value.strip()
-    return None
-
-
-class _BriefingRequestHandler(http.server.BaseHTTPRequestHandler):
-    """Hardened localhost-only HTTP + SSE handler for LiveBriefingServer."""
-
-    protocol_version = "HTTP/1.1"
-    timeout = 5.0
-    server: LiveBriefingServer
-
-    def log_message(self, format: str, *args: Any) -> None:
-        """Suppress default stderr logging so tokens and paths never leak."""
-        return
-
-    def _send_text(
-        self,
-        status: int,
-        body: str,
-        *,
-        content_type: str = "text/plain; charset=utf-8",
-        extra_headers: dict[str, str] | None = None,
-        suppress_body: bool = False,
-    ) -> None:
-        encoded = body.encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(encoded)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Connection", "close")
-        if extra_headers:
-            for key, value in extra_headers.items():
-                self.send_header(key, value)
-        self.end_headers()
-        self.close_connection = True
-        if not suppress_body and encoded:
-            self.wfile.write(encoded)
-
-    def _check_origin_guards(self) -> bool:
-        expected_host = f"127.0.0.1:{self.server.port}"
-        host = self.headers.get("Host", "")
-        if host != expected_host:
-            self._send_text(403, "Forbidden: invalid Host\n", suppress_body=(self.command == "HEAD"))
-            return False
-
-        sec_fetch_site = self.headers.get("Sec-Fetch-Site")
-        if sec_fetch_site is not None and sec_fetch_site.strip().lower() not in ("same-origin", "none"):
-            self._send_text(403, "Forbidden: cross-site request\n", suppress_body=(self.command == "HEAD"))
-            return False
-        return True
-
-    def _reject_non_get(self) -> None:
-        if not self._check_origin_guards():
-            return
-        self._send_text(
-            405,
-            "Method Not Allowed\n",
-            extra_headers={"Allow": "GET"},
-            suppress_body=(self.command == "HEAD"),
-        )
-
-    def do_POST(self) -> None:
-        self._reject_non_get()
-
-    def do_PUT(self) -> None:
-        self._reject_non_get()
-
-    def do_DELETE(self) -> None:
-        self._reject_non_get()
-
-    def do_PATCH(self) -> None:
-        self._reject_non_get()
-
-    def do_HEAD(self) -> None:
-        self._reject_non_get()
-
-    def do_OPTIONS(self) -> None:
-        self._reject_non_get()
-
-    def _is_authenticated(self) -> bool:
-        cookie_val = _parse_cookie_value(self.headers.get("Cookie", ""), self.server.cookie_name)
-        if cookie_val is None:
-            return False
-        return self.server.verify_cookie(cookie_val)
-
-    def do_GET(self) -> None:
-        if not self._check_origin_guards():
-            return
-
-        parsed = urllib.parse.urlsplit(self.path)
-        base_prefix = f"/b/{self.server.slug}"
-        if parsed.path == f"{base_prefix}/auth":
-            query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-            tokens = query.get("t", [])
-            if len(tokens) == 1 and self.server.consume_bootstrap(tokens[0]):
-                cookie_header = (
-                    f"{self.server.cookie_name}={self.server.cookie_value}; "
-                    f"Path={base_prefix}/; HttpOnly; SameSite=Strict"
-                )
-                self._send_text(
-                    302,
-                    "",
-                    extra_headers={
-                        "Location": f"{base_prefix}/",
-                        "Set-Cookie": cookie_header,
-                    },
-                )
-            else:
-                self._send_text(401, "Unauthorized\n")
-            return
-
-        if not self._is_authenticated():
-            self._send_text(401, "Unauthorized\n")
-            return
-
-        if parsed.path == f"{base_prefix}/":
-            html_body = self.server.render_current_http_html()
-            self._send_text(
-                200,
-                html_body,
-                content_type="text/html; charset=utf-8",
-                extra_headers={"Content-Security-Policy": self.server.http_csp},
-            )
-            return
-
-        if parsed.path == f"{base_prefix}/events":
-            self._handle_sse()
-            return
-
-        self._send_text(404, "Not Found\n")
-
-    def _handle_sse(self) -> None:
-        client_queue = self.server.register_sse_client()
-        if client_queue is None:
-            self._send_text(
-                503,
-                "Too many concurrent SSE clients\n",
-                extra_headers={"Retry-After": "5"},
-            )
-            return
-
-        self.close_connection = True
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-store, no-cache")
-            self.send_header("Connection", "close")
-            self.send_header("X-Accel-Buffering", "no")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
-            self.end_headers()
-            self.wfile.flush()
-
-            while not self.server.is_shutting_down:
-                try:
-                    payload = client_queue.get(timeout=self.server.heartbeat_seconds)
-                except queue.Empty:
-                    self.wfile.write(b": heartbeat\n\n")
-                    self.wfile.flush()
-                    continue
-                if payload is None:
-                    break
-                frame = f"data: {payload}\n\n".encode("utf-8")
-                self.wfile.write(frame)
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-            pass
-        finally:
-            self.server.unregister_sse_client(client_queue)
-
-
-class LiveBriefingServer(http.server.ThreadingHTTPServer):
-    """Experimental localhost HTML/SSE server updated only through publish_state()."""
-
-    daemon_threads = True
-    allow_reuse_address = True
-
-    def __init__(
-        self,
-        initial_state: dict[str, Any],
-        bootstrap_url_path: Path | None = None,
-        max_sse_clients: int = 16,
-        *,
-        idle_timeout_seconds: float = 1800.0,
-        heartbeat_seconds: float = 15.0,
-    ) -> None:
-        if not isinstance(initial_state, dict):
-            raise ValueError(f"initial_state must be a dict, got {type(initial_state).__name__}")
-        if max_sse_clients < 1:
-            raise ValueError("max_sse_clients must be >= 1")
-        if heartbeat_seconds <= 0:
-            raise ValueError("heartbeat_seconds must be > 0")
-
-        self._lock = threading.Lock()
-        self._latest_payload: str = _safe_json_for_html(initial_state)
-        self._sse_clients: set[queue.Queue[str | None]] = set()
-        self._shutting_down = False
-        self._serving = False
-        self._idle_timer: threading.Timer | None = None
-        self._bootstrap_file_written = False
-
-        self.max_sse_clients = max_sse_clients
-        self.heartbeat_seconds = heartbeat_seconds
-        self.idle_timeout_seconds = idle_timeout_seconds
-
-        template_html = _load_template()
-        self.http_csp = _static_csp(template_html, include_frame_ancestors=True)
-
-        self.slug = secrets.token_urlsafe(12)
-        self.cookie_name = f"__skills_ii_{self.slug}"
-        self.session_secret = secrets.token_urlsafe(32)
-        self._session_id = secrets.token_urlsafe(16)
-        self._cookie_mac = hmac.new(
-            self.session_secret.encode("utf-8"),
-            self._session_id.encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
-        self.cookie_value = f"{self._session_id}.{self._cookie_mac}"
-        self._bootstrap_token: str | None = secrets.token_urlsafe(24)
-        self.bootstrap_url_path: Path | None = Path(bootstrap_url_path) if bootstrap_url_path is not None else None
-
-        super().__init__(("127.0.0.1", 0), _BriefingRequestHandler)
-        self.port: int = int(self.server_address[1])
-        self.auth_url = f"http://127.0.0.1:{self.port}/b/{self.slug}/auth?t={self._bootstrap_token}"
-
-        try:
-            if self.bootstrap_url_path is not None:
-                _REDACT.safe_atomic_write_0600(self.bootstrap_url_path, self.auth_url)
-                self._bootstrap_file_written = True
-        except Exception:
-            self._unlink_bootstrap_file()
-            super().server_close()
-            raise
-
-    @property
-    def is_shutting_down(self) -> bool:
-        with self._lock:
-            return self._shutting_down
-
-    def _unlink_bootstrap_file(self) -> None:
-        with self._lock:
-            if not self._bootstrap_file_written or self.bootstrap_url_path is None:
-                return
-            target = self.bootstrap_url_path
-            self._bootstrap_file_written = False
-        if target.is_symlink():
-            return
-        try:
-            target.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
-
-    def _cancel_idle_timer_locked(self) -> None:
-        if self._idle_timer is not None:
-            self._idle_timer.cancel()
-            self._idle_timer = None
-
-    def _reset_idle_timer_locked(self) -> None:
-        self._cancel_idle_timer_locked()
-        if not self._serving or self._shutting_down or self.idle_timeout_seconds <= 0 or self._sse_clients:
-            return
-        timer = threading.Timer(self.idle_timeout_seconds, self._on_idle_timeout)
-        timer.daemon = True
-        self._idle_timer = timer
-        timer.start()
-
-    def _on_idle_timeout(self) -> None:
-        should_shutdown = False
-        with self._lock:
-            if not self._shutting_down and not self._sse_clients and self._serving:
-                should_shutdown = True
-        if should_shutdown:
-            self.shutdown()
-
-    def serve_forever(self, poll_interval: float = 0.5) -> None:
-        with self._lock:
-            if self._shutting_down:
-                return
-            self._serving = True
-            if not self._sse_clients:
-                self._reset_idle_timer_locked()
-        try:
-            super().serve_forever(poll_interval=poll_interval)
-        finally:
-            with self._lock:
-                self._serving = False
-                self._cancel_idle_timer_locked()
-
-    def verify_cookie(self, cookie_value: str) -> bool:
-        return hmac.compare_digest(cookie_value, self.cookie_value)
-
-    def consume_bootstrap(self, token: str) -> bool:
-        with self._lock:
-            if self._shutting_down or self._bootstrap_token is None:
-                return False
-            if not hmac.compare_digest(token, self._bootstrap_token):
-                return False
-            self._bootstrap_token = None
-        self._unlink_bootstrap_file()
-        return True
-
-    def render_current_http_html(self) -> str:
-        with self._lock:
-            payload = self._latest_payload
-        return _render_html_from_json(payload, for_http=True)
-
-    def register_sse_client(self) -> queue.Queue[str | None] | None:
-        with self._lock:
-            if self._shutting_down or len(self._sse_clients) >= self.max_sse_clients:
-                return None
-            q: queue.Queue[str | None] = queue.Queue(maxsize=64)
-            q.put_nowait(self._latest_payload)
-            self._sse_clients.add(q)
-            self._cancel_idle_timer_locked()
-            return q
-
-    def unregister_sse_client(self, client_queue: queue.Queue[str | None]) -> None:
-        with self._lock:
-            self._sse_clients.discard(client_queue)
-            if not self._sse_clients and not self._shutting_down:
-                self._reset_idle_timer_locked()
-
-    def publish_state(self, state: dict[str, Any]) -> None:
-        """Scrub and broadcast updated state to all connected SSE clients without blocking."""
-        if not isinstance(state, dict):
-            raise ValueError(f"state must be a dict, got {type(state).__name__}")
-        payload = _safe_json_for_html(state)
-        with self._lock:
-            if self._shutting_down:
-                return
-            self._latest_payload = payload
-            evicted = False
-            for q in list(self._sse_clients):
-                try:
-                    q.put_nowait(payload)
-                except queue.Full:
-                    # Drop slow client so publish_state never blocks the server or other clients.
-                    self._sse_clients.discard(q)
-                    evicted = True
-                    while True:
-                        try:
-                            q.get_nowait()
-                        except queue.Empty:
-                            break
-                    try:
-                        q.put_nowait(None)
-                    except queue.Full:
-                        pass
-            if evicted and not self._sse_clients and not self._shutting_down:
-                self._reset_idle_timer_locked()
-
-    def _wake_all_sse_clients_locked(self) -> None:
-        for q in list(self._sse_clients):
-            while True:
-                try:
-                    q.get_nowait()
-                except queue.Empty:
-                    break
-            try:
-                q.put_nowait(None)
-            except queue.Full:
-                pass
-        self._sse_clients.clear()
-
-    def shutdown(self) -> None:
-        with self._lock:
-            self._shutting_down = True
-            self._bootstrap_token = None
-            self._cancel_idle_timer_locked()
-            self._wake_all_sse_clients_locked()
-            serving = self._serving
-        self._unlink_bootstrap_file()
-        if serving:
-            super().shutdown()
-
-    def server_close(self) -> None:
-        with self._lock:
-            self._shutting_down = True
-            self._bootstrap_token = None
-            self._cancel_idle_timer_locked()
-            self._wake_all_sse_clients_locked()
-        self._unlink_bootstrap_file()
-        super().server_close()
-
-
-def _load_state_json(path: Path) -> dict[str, Any]:
+def _load_json_regular(path: Path, label: str, *, missing_ok: bool = False) -> dict[str, Any] | None:
     if ".." in path.parts:
-        raise ValueError(f"Refusing parent traversal '..' in --state-json: {path}")
-    if path.is_symlink():
-        raise ValueError(f"Refusing symlink for --state-json: {path}")
+        raise ValueError(f"Refusing parent traversal '..' in {label}: {path}")
+    abs_path = Path(os.path.abspath(os.fspath(path)))
+    if abs_path.is_symlink():
+        raise ValueError(f"Refusing symlink for {label}: {abs_path}")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(abs_path, flags)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
     except OSError as exc:
-        if path.is_symlink():
-            raise ValueError(f"Refusing symlink for --state-json: {path}") from exc
+        if abs_path.is_symlink():
+            raise ValueError(f"Refusing symlink for {label}: {abs_path}") from exc
+        if missing_ok:
+            return None
         raise
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Expected regular file for --state-json: {path}")
+            raise ValueError(f"Expected regular file for {label}: {abs_path}")
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
             fd = -1
             raw = handle.read()
@@ -549,23 +185,1035 @@ def _load_state_json(path: Path) -> dict[str, Any]:
             os.close(fd)
     parsed = json.loads(raw)
     if not isinstance(parsed, dict):
-        raise ValueError(f"Expected JSON object in --state-json: {path}")
+        raise ValueError(f"Expected JSON object in {label}: {abs_path}")
     return parsed
+
+
+def parse_github_remote(url: str | None) -> str | None:
+    """Extract and validate GitHub owner/repo from an SSH or HTTPS origin URL."""
+    if not isinstance(url, str):
+        return None
+    trimmed = url.strip()
+    if not trimmed:
+        return None
+    for pattern in _GITHUB_REMOTE_PATTERNS:
+        match = pattern.match(trimmed)
+        if match:
+            owner, repo = match.group(1), match.group(2)
+            if repo in (".", "..") or ".." in repo:
+                return None
+            slug = f"{owner}/{repo}"
+            if _GITHUB_SLUG_RE.match(slug):
+                return slug
+            return None
+    return None
+
+
+def _is_under_dir(candidate: str, base_dir: str) -> bool:
+    base = posixpath.normpath(base_dir.replace("\\", "/")).rstrip("/")
+    cand = posixpath.normpath(candidate.replace("\\", "/"))
+    return bool(base) and (cand == base or cand.startswith(base + "/"))
+
+
+def _forbidden_skill_roots(env: Mapping[str, str], repo_roots: Sequence[Path]) -> list[str]:
+    home = (env.get("HOME") or str(Path.home())).rstrip("/") or "/"
+    roots: list[str] = list(_TMP_ROOTS)
+    for var in ("TMPDIR", "TMP", "TEMP"):
+        val = env.get(var, "").strip()
+        if val:
+            roots.append(val)
+            try:
+                roots.append(str(Path(val).resolve()))
+            except OSError:
+                pass
+    cfg_home = env.get("XDG_CONFIG_HOME", "").strip() or f"{home}/.config"
+    state_home = env.get("XDG_STATE_HOME", "").strip() or f"{home}/.local/state"
+    for ns in _CHIEF_NAMESPACES:
+        roots.append(f"{cfg_home}/{ns}")
+        roots.append(f"{state_home}/{ns}")
+        roots.append(f"{home}/.config/{ns}")
+        roots.append(f"{home}/.local/state/{ns}")
+    for repo in repo_roots:
+        roots.append(str(Path(os.path.abspath(os.fspath(repo))) / ".agents" / "orchestration.json"))
+    return roots
+
+
+def validate_track_work_skill_dir(
+    raw_skill_dir: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+    repo_roots: Sequence[Path] = (),
+) -> tuple[Path, Path, Path]:
+    """Validate trackWork.skillDir and return (skill_dir, queue_script, issue_script) safely."""
+    if not isinstance(raw_skill_dir, (str, Path)):
+        raise ValueError("trackWork.skillDir must be a string path")
+    raw_text = os.fspath(raw_skill_dir).strip()
+    if not raw_text or "\x00" in raw_text:
+        raise ValueError("trackWork.skillDir is empty or contains NUL")
+    if ".." in raw_text.replace("\\", "/").split("/"):
+        raise ValueError(f"Refusing parent traversal '..' in trackWork.skillDir: {raw_text}")
+
+    source_env = os.environ if env is None else env
+    home = (source_env.get("HOME") or str(Path.home())).rstrip("/") or "/"
+    if raw_text == "~":
+        expanded = home
+    elif raw_text.startswith("~/"):
+        expanded = f"{home}/{raw_text[2:]}"
+    elif raw_text.startswith("~"):
+        raise ValueError(f"Refusing unsupported tilde user expansion in trackWork.skillDir: {raw_text}")
+    else:
+        expanded = raw_text
+
+    if not expanded.startswith("/"):
+        raise ValueError(f"trackWork.skillDir must be absolute or ~/...: {raw_text}")
+
+    lexical = Path(os.path.abspath(expanded))
+    resolved = lexical.resolve()
+    forbidden = _forbidden_skill_roots(source_env, repo_roots)
+    for check_path in (str(lexical), str(resolved)):
+        for bad_root in forbidden:
+            if _is_under_dir(check_path, bad_root):
+                raise ValueError(f"Refusing trackWork.skillDir under forbidden root: {bad_root}")
+
+    if not resolved.is_dir():
+        raise ValueError(f"trackWork.skillDir is not a directory: {lexical}")
+
+    scripts_dir = resolved / "scripts"
+    if scripts_dir.is_symlink() or not scripts_dir.is_dir():
+        raise ValueError(f"Refusing missing or symlinked scripts directory in {lexical}")
+
+    queue_script = scripts_dir / "queue.mjs"
+    issue_script = scripts_dir / "issue.mjs"
+    for script_path in (queue_script, issue_script):
+        try:
+            st = os.lstat(script_path)
+        except OSError as exc:
+            raise ValueError(f"Missing track-work script: {script_path.name}") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing symlink or non-regular track-work script: {script_path.name}")
+
+    return resolved, queue_script, issue_script
+
+
+def _validate_binary_token(binary: Any, default: str) -> str:
+    if binary is None:
+        return default
+    if not isinstance(binary, str) or not binary.strip():
+        raise ValueError("Invalid binary name")
+    token = binary.strip()
+    if _SHELL_META_RE.search(token):
+        raise ValueError(f"Unsafe binary token: {token!r}")
+    return token
+
+
+def _run_readonly_cmd(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(argv),
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        shell=False,
+        timeout=max(0.05, timeout),
+        check=False,
+    )
+
+
+def _remaining(deadline: float, cap: float) -> float:
+    return min(cap, max(0.0, deadline - time.monotonic()))
+
+
+def _parse_git_status_porcelain(stdout: str) -> dict[str, Any]:
+    branch = ""
+    dirty = 0
+    for line in stdout.splitlines():
+        if line.startswith("## "):
+            branch = line[3:].strip()
+        elif line.strip():
+            dirty += 1
+    return {"branch": branch, "dirtyCount": dirty}
+
+
+def _parse_worktrees(stdout: str) -> int:
+    return sum(1 for line in stdout.splitlines() if line.startswith("worktree "))
+
+
+def _has_stale_or_quiet_claims(
+    queue_data: dict[str, Any] | None,
+    claims_data: dict[str, Any] | None,
+) -> bool:
+    if isinstance(claims_data, dict):
+        for item in claims_data.get("claims", []) or []:
+            if not isinstance(item, dict):
+                continue
+            state = str(item.get("state", "live")).strip().lower()
+            if state in _STALE_CLAIM_STATES or (state and state not in ("live", "active")):
+                return True
+            age = item.get("ageHours")
+            if isinstance(age, (int, float)) and not isinstance(age, bool) and age >= 24:
+                return True
+            if item.get("stale") is True:
+                return True
+    if isinstance(queue_data, dict):
+        for row in queue_data.get("rows", []) or []:
+            if not isinstance(row, dict):
+                continue
+            cstatus = str(row.get("claimStatus", "")).strip().lower()
+            if any(tok in cstatus for tok in ("stale", "expired", "quiet", "escalat")):
+                return True
+            elig = row.get("eligibility")
+            if isinstance(elig, dict) and elig.get("reviewDue") is True:
+                return True
+            active = row.get("active")
+            if isinstance(active, dict):
+                lease = active.get("lease")
+                if isinstance(lease, dict):
+                    lstate = str(lease.get("state", "")).strip().lower()
+                    if lease.get("expired") is True or lease.get("escalated") is True or lstate in _STALE_CLAIM_STATES:
+                        return True
+    return False
+
+
+def _probe_repo(
+    repo_root: Path,
+    fleet_cfg: dict[str, Any],
+    deadline: float,
+    env: Mapping[str, str],
+    repo_roots: Sequence[Path],
+    *,
+    min_stale_report_budget: float = STALE_REPORT_MIN_REMAINING_SECONDS,
+) -> dict[str, Any]:
+    repo_path = Path(os.path.abspath(os.fspath(repo_root)))
+    result: dict[str, Any] = {
+        "repoRoot": str(repo_path),
+        "name": repo_path.name,
+        "git": {"status": "ok"},
+        "tracker": {"status": "skipped", "mode": "none"},
+    }
+    if repo_path.is_symlink() or not repo_path.is_dir():
+        result["git"] = {"status": "error", "error": "invalid or symlinked repo root"}
+        return result
+
+    git_deadline = min(deadline, time.monotonic() + GIT_TIMEOUT_SECONDS)
+    origin_url: str | None = None
+    try:
+        st_proc = _run_readonly_cmd(
+            ["git", "-C", str(repo_path), "status", "--porcelain=v1", "-b"],
+            timeout=_remaining(git_deadline, GIT_TIMEOUT_SECONDS),
+        )
+        wt_proc = _run_readonly_cmd(
+            ["git", "-C", str(repo_path), "worktree", "list", "--porcelain"],
+            timeout=_remaining(git_deadline, GIT_TIMEOUT_SECONDS),
+        )
+        rem_proc = _run_readonly_cmd(
+            ["git", "-C", str(repo_path), "remote", "get-url", "origin"],
+            timeout=_remaining(git_deadline, GIT_TIMEOUT_SECONDS),
+        )
+        git_info = _parse_git_status_porcelain(st_proc.stdout if st_proc.returncode == 0 else "")
+        git_info["worktreeCount"] = _parse_worktrees(wt_proc.stdout) if wt_proc.returncode == 0 else 0
+        git_info["status"] = "ok" if st_proc.returncode == 0 else "error"
+        if rem_proc.returncode == 0:
+            origin_url = rem_proc.stdout.strip()
+        result["git"] = git_info
+    except subprocess.TimeoutExpired:
+        result["git"] = {"status": "timed_out", "timed_out": True}
+        return result
+    except OSError as exc:
+        result["git"] = {"status": "error", "error": str(exc)}
+        return result
+
+    repo_slug = parse_github_remote(origin_url)
+    result["repoSlug"] = repo_slug
+    if repo_slug is None:
+        result["tracker"] = {"status": "no-github-remote", "mode": "none"}
+        return result
+
+    orch_kind = "github"
+    try:
+        orch_cfg = _load_json_regular(repo_path / ".agents" / "orchestration.json", "orchestration.json", missing_ok=True)
+        if isinstance(orch_cfg, dict):
+            tracker_block = orch_cfg.get("tracker")
+            if isinstance(tracker_block, dict) and isinstance(tracker_block.get("kind"), str):
+                orch_kind = tracker_block["kind"].strip().lower()
+    except (ValueError, OSError, json.JSONDecodeError):
+        orch_kind = "github"
+
+    tw_cfg = fleet_cfg.get("trackWork") if isinstance(fleet_cfg.get("trackWork"), dict) else {}
+    use_track_work = False
+    tw_scripts: tuple[Path, Path, Path] | None = None
+    tw_validation_error: str | None = None
+    if orch_kind == "track-work" and tw_cfg.get("installed") is True and tw_cfg.get("skillDir"):
+        try:
+            tw_scripts = validate_track_work_skill_dir(tw_cfg["skillDir"], env=env, repo_roots=repo_roots)
+            use_track_work = True
+        except ValueError as exc:
+            tw_validation_error = str(exc)
+
+    tracker_deadline = min(deadline, time.monotonic() + TRACKER_TIMEOUT_SECONDS)
+    if use_track_work and tw_scripts is not None:
+        _, queue_script, issue_script = tw_scripts
+        try:
+            node_bin = _validate_binary_token(tw_cfg.get("nodeBinary"), "node")
+            q_timeout = _remaining(tracker_deadline, TRACKER_TIMEOUT_SECONDS)
+            if q_timeout <= 0:
+                result["tracker"] = {"status": "timed_out", "timed_out": True, "mode": "track-work"}
+                return result
+            # Exact 2 arguments after queue.mjs: --repo <O/R> (NEVER --json).
+            q_proc = _run_readonly_cmd([node_bin, str(queue_script), "--repo", repo_slug], timeout=q_timeout)
+            if q_proc.returncode not in (0, 6):
+                result["tracker"] = {
+                    "status": "error",
+                    "mode": "track-work",
+                    "exitCode": q_proc.returncode,
+                    "error": (q_proc.stderr or q_proc.stdout).strip()[:400],
+                }
+                return result
+
+            queue_data = json.loads(q_proc.stdout) if q_proc.stdout.strip() else {}
+            coverage = queue_data.get("coverage") if isinstance(queue_data, dict) else None
+            partial_coverage = (q_proc.returncode == 6) or (coverage not in (None, "complete"))
+
+            c_timeout = _remaining(tracker_deadline, TRACKER_TIMEOUT_SECONDS)
+            claims_data: dict[str, Any] = {}
+            claims_error: str | None = None
+            claims_timed_out = False
+            if c_timeout <= 0:
+                partial_coverage = True
+                claims_timed_out = True
+            else:
+                try:
+                    c_proc = _run_readonly_cmd(
+                        [node_bin, str(issue_script), "claims", "--json", "--repo", repo_slug],
+                        timeout=c_timeout,
+                    )
+                except subprocess.TimeoutExpired:
+                    partial_coverage = True
+                    claims_timed_out = True
+                else:
+                    if c_proc.returncode not in (0, 6):
+                        partial_coverage = True
+                        claims_error = (c_proc.stderr or c_proc.stdout).strip()[:400] or f"exit {c_proc.returncode}"
+                    elif not c_proc.stdout.strip():
+                        partial_coverage = True
+                        claims_error = "empty claims output"
+                    else:
+                        try:
+                            claims_data = json.loads(c_proc.stdout)
+                        except json.JSONDecodeError as exc:
+                            partial_coverage = True
+                            claims_error = f"invalid claims JSON: {exc}"
+                        else:
+                            if c_proc.returncode == 6:
+                                partial_coverage = True
+                            cov_obj = claims_data.get("coverage")
+                            if isinstance(cov_obj, dict) and cov_obj.get("complete") is False:
+                                partial_coverage = True
+
+            claims_report: dict[str, Any] | None = None
+            global_left = deadline - time.monotonic()
+            if _has_stale_or_quiet_claims(queue_data, claims_data) and global_left >= min_stale_report_budget:
+                r_timeout = _remaining(tracker_deadline, TRACKER_TIMEOUT_SECONDS)
+                if r_timeout > 0:
+                    try:
+                        r_proc = _run_readonly_cmd(
+                            [node_bin, str(issue_script), "report", "--claims-only", "--json", "--repo", repo_slug],
+                            timeout=r_timeout,
+                        )
+                    except subprocess.TimeoutExpired:
+                        partial_coverage = True
+                    else:
+                        if r_proc.returncode in (0, 6) and r_proc.stdout.strip():
+                            claims_report = json.loads(r_proc.stdout)
+                            if r_proc.returncode == 6:
+                                partial_coverage = True
+                        elif r_proc.returncode not in (0, 6):
+                            partial_coverage = True
+
+            effective_coverage = coverage if (not partial_coverage or coverage not in (None, "complete")) else "partial"
+            tracker_result: dict[str, Any] = {
+                "status": "partial" if partial_coverage else "ok",
+                "mode": "track-work",
+                "coverage": effective_coverage or ("partial" if partial_coverage else "complete"),
+                "partialCoverage": partial_coverage,
+                "exitCode": q_proc.returncode,
+                "queue": queue_data,
+                "claims": claims_data,
+                "claimsReport": claims_report,
+            }
+            if claims_error is not None:
+                tracker_result["claimsError"] = claims_error
+            if claims_timed_out:
+                tracker_result["claimsTimedOut"] = True
+            result["tracker"] = tracker_result
+        except subprocess.TimeoutExpired:
+            result["tracker"] = {"status": "timed_out", "timed_out": True, "mode": "track-work"}
+        except (ValueError, OSError, json.JSONDecodeError) as exc:
+            result["tracker"] = {"status": "error", "mode": "track-work", "error": str(exc)}
+        return result
+
+    # Generic GitHub fallback via gh CLI
+    try:
+        i_timeout = _remaining(tracker_deadline, TRACKER_TIMEOUT_SECONDS)
+        if i_timeout <= 0:
+            result["tracker"] = {"status": "timed_out", "timed_out": True, "mode": "github"}
+            return result
+        issues_proc = _run_readonly_cmd(
+            [
+                "gh", "issue", "list", "--repo", repo_slug,
+                "--state", "open", "--limit", "50",
+                "--json", "number,title,labels,updatedAt",
+            ],
+            timeout=i_timeout,
+        )
+        p_timeout = _remaining(tracker_deadline, TRACKER_TIMEOUT_SECONDS)
+        prs_proc = (
+            _run_readonly_cmd(
+                [
+                    "gh", "pr", "list", "--repo", repo_slug,
+                    "--state", "open", "--limit", "30",
+                    "--json", "number,title,headRefOid,isDraft,reviewDecision,statusCheckRollup",
+                ],
+                timeout=p_timeout,
+            )
+            if p_timeout > 0
+            else None
+        )
+        if issues_proc.returncode != 0:
+            result["tracker"] = {
+                "status": "error",
+                "mode": "github",
+                "error": (issues_proc.stderr or issues_proc.stdout).strip()[:400],
+            }
+            if tw_validation_error:
+                result["tracker"]["trackWorkWarning"] = tw_validation_error
+            return result
+        issues = json.loads(issues_proc.stdout) if issues_proc.stdout.strip() else []
+        prs = (
+            json.loads(prs_proc.stdout)
+            if prs_proc is not None and prs_proc.returncode == 0 and prs_proc.stdout.strip()
+            else []
+        )
+        tracker_entry: dict[str, Any] = {
+            "status": "ok",
+            "mode": "github",
+            "issues": issues if isinstance(issues, list) else [],
+            "prs": prs if isinstance(prs, list) else [],
+        }
+        if tw_validation_error:
+            tracker_entry["trackWorkWarning"] = tw_validation_error
+        result["tracker"] = tracker_entry
+    except subprocess.TimeoutExpired:
+        result["tracker"] = {"status": "timed_out", "timed_out": True, "mode": "github"}
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        result["tracker"] = {"status": "error", "mode": "github", "error": str(exc)}
+    return result
+
+
+def _probe_native_provider(name: str, cfg: dict[str, Any], deadline: float) -> dict[str, Any]:
+    cap = cfg.get("workerCap")
+    entry: dict[str, Any] = {
+        "provider": name,
+        "enabled": bool(cfg.get("enabled", False)),
+        "cap": cap if isinstance(cap, int) else None,
+        "status": "disabled",
+    }
+    if not entry["enabled"]:
+        return entry
+    try:
+        binary = _validate_binary_token(cfg.get("binary"), name)
+    except ValueError as exc:
+        entry["status"] = "error"
+        entry["error"] = str(exc)
+        return entry
+
+    if name == "agy":
+        argv = [binary, "usage"]
+    elif name == "claude":
+        argv = [binary, "agents"]
+    elif name == "codex":
+        argv = [binary, "--version"]
+    else:
+        entry["status"] = "ok"
+        return entry
+
+    timeout = _remaining(deadline, NATIVE_TIMEOUT_SECONDS)
+    if timeout <= 0:
+        entry["status"] = "timed_out"
+        entry["timed_out"] = True
+        return entry
+    try:
+        proc = _run_readonly_cmd(argv, timeout=timeout)
+        entry["status"] = "ok" if proc.returncode == 0 else "error"
+        summary_line = next((ln.strip() for ln in proc.stdout.splitlines() if ln.strip()), "")
+        if summary_line:
+            entry["summary"] = summary_line[:240]
+        if proc.returncode != 0:
+            err_line = next((ln.strip() for ln in proc.stderr.splitlines() if ln.strip()), "")
+            if err_line:
+                entry["error"] = err_line[:240]
+    except subprocess.TimeoutExpired:
+        entry["status"] = "timed_out"
+        entry["timed_out"] = True
+    except OSError as exc:
+        entry["status"] = "error"
+        entry["error"] = str(exc)
+    return entry
+
+
+def _probe_journal(journal_path: Path) -> dict[str, Any]:
+    summary: dict[str, Any] = {
+        "status": "ok",
+        "mode": "attended",
+        "briefingCursor": None,
+        "decisions": [],
+        "waits": [],
+        "sessionPointers": [],
+        "rateLimits": [],
+        "relaunches": [],
+    }
+    try:
+        events = _JOURNAL.read_events(journal_path)
+    except (ValueError, OSError) as exc:
+        summary["status"] = "error"
+        summary["error"] = str(exc)
+        return summary
+
+    sessions: dict[tuple[Any, ...], dict[str, Any]] = {}
+    waits: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for ev in events:
+        kind = ev.get("kind")
+        data = ev.get("data", {})
+        ts = ev.get("ts")
+        if kind == "mode" and isinstance(data.get("mode"), str):
+            summary["mode"] = data["mode"]
+        elif kind == "briefing_cursor":
+            summary["briefingCursor"] = {"ts": ts, **data}
+        elif kind == "decision":
+            summary["decisions"].append({"ts": ts, **data})
+        elif kind == "wait":
+            key = (data.get("repo"), data.get("issue"), data.get("who"))
+            if data.get("resolved") is True or data.get("active") is False:
+                waits.pop(key, None)
+            else:
+                waits[key] = {"ts": ts, **data}
+        elif kind == "session_pointer":
+            key = (data.get("repo"), data.get("host"), data.get("provider"), data.get("session_id"))
+            status = str(data.get("status", "")).strip().lower()
+            if data.get("active") is False or status in ("ended", "closed", "done", "archived", "terminated"):
+                sessions.pop(key, None)
+            else:
+                sessions[key] = {"ts": ts, **data}
+        elif kind == "rate_limit":
+            summary["rateLimits"].append({"ts": ts, **data})
+        elif kind == "relaunch":
+            summary["relaunches"].append({"ts": ts, **data})
+
+    summary["waits"] = list(waits.values())
+    summary["sessionPointers"] = list(sessions.values())[-64:]
+    summary["decisions"] = summary["decisions"][-20:]
+    summary["rateLimits"] = summary["rateLimits"][-10:]
+    summary["relaunches"] = summary["relaunches"][-10:]
+    return summary
+
+
+def _load_prior_cache(cache_path: Path) -> dict[str, Any]:
+    try:
+        loaded = _load_json_regular(cache_path, "briefing-cache.json", missing_ok=True)
+        return loaded if isinstance(loaded, dict) else {}
+    except (ValueError, OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_cache(cache_path: Path, cache_payload: dict[str, Any]) -> None:
+    try:
+        scrubbed = _REDACT.scrub_data(cache_payload)
+        _REDACT.safe_atomic_write_0600(cache_path, json.dumps(scrubbed, indent=2) + "\n")
+    except (ValueError, OSError):
+        pass
+
+
+def collect_briefing(
+    repo_roots: Sequence[Path] | None = None,
+    *,
+    fleet_config_path: Path | None = None,
+    journal_path: Path | None = None,
+    cache_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    global_timeout: float = GLOBAL_TIMEOUT_SECONDS,
+    min_stale_report_budget: float = STALE_REPORT_MIN_REMAINING_SECONDS,
+) -> dict[str, Any]:
+    """Collect parallel bounded git, tracker, native CLI, and journal briefing state."""
+    source_env = os.environ if env is None else env
+    roots = [Path.cwd()] if not repo_roots else [Path(r) for r in repo_roots]
+    fleet_path = default_fleet_config_path(source_env) if fleet_config_path is None else Path(fleet_config_path)
+    jpath = default_journal_path(source_env) if journal_path is None else Path(journal_path)
+    cpath = default_cache_path(source_env) if cache_path is None else Path(cache_path)
+
+    fleet_cfg: dict[str, Any] = {}
+    try:
+        loaded_fleet = _load_json_regular(fleet_path, "fleet.json", missing_ok=True)
+        if isinstance(loaded_fleet, dict):
+            fleet_cfg = loaded_fleet
+    except (ValueError, OSError, json.JSONDecodeError):
+        fleet_cfg = {}
+
+    prior_cache = _load_prior_cache(cpath)
+    prior_repos = prior_cache.get("repos") if isinstance(prior_cache.get("repos"), dict) else {}
+    prior_providers = prior_cache.get("providers") if isinstance(prior_cache.get("providers"), dict) else {}
+
+    t0 = time.monotonic()
+    deadline = t0 + max(0.05, global_timeout)
+
+    providers_cfg = fleet_cfg.get("providers") if isinstance(fleet_cfg.get("providers"), dict) else {}
+    max_workers = max(4, len(roots) + len(providers_cfg) + 2)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    futures: dict[concurrent.futures.Future[Any], tuple[str, str]] = {}
+    try:
+        futures[pool.submit(_probe_journal, jpath)] = ("journal", "journal")
+        for idx, repo in enumerate(roots):
+            repo_key = str(Path(os.path.abspath(os.fspath(repo))))
+            fut = pool.submit(
+                _probe_repo,
+                repo,
+                fleet_cfg,
+                deadline,
+                source_env,
+                roots,
+                min_stale_report_budget=min_stale_report_budget,
+            )
+            futures[fut] = ("repo", f"{idx}:{repo_key}")
+        for name, cfg in providers_cfg.items():
+            if isinstance(cfg, dict):
+                fut = pool.submit(_probe_native_provider, str(name), cfg, deadline)
+                futures[fut] = ("provider", str(name))
+
+        done, not_done = concurrent.futures.wait(
+            futures.keys(),
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
+        for fut in not_done:
+            fut.cancel()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    journal_info: dict[str, Any] = {
+        "status": "timed_out",
+        "timed_out": True,
+        "mode": "attended",
+        "decisions": [],
+        "waits": [],
+        "sessionPointers": [],
+        "rateLimits": [],
+        "relaunches": [],
+    }
+    repos_by_idx: dict[int, dict[str, Any]] = {}
+    providers_out: dict[str, dict[str, Any]] = {}
+
+    for fut, (kind, ident) in futures.items():
+        if fut in done and not fut.cancelled():
+            try:
+                val = fut.result()
+            except Exception as exc:
+                val = {"status": "error", "error": str(exc)}
+        else:
+            val = {"status": "timed_out", "timed_out": True}
+
+        if kind == "journal":
+            journal_info = val
+        elif kind == "repo":
+            idx_str, repo_key = ident.split(":", 1)
+            idx = int(idx_str)
+            if "repoRoot" not in val:
+                val = {
+                    "repoRoot": repo_key,
+                    "name": Path(repo_key).name,
+                    "git": {"status": "timed_out", "timed_out": True},
+                    "tracker": {"status": "timed_out", "timed_out": True, "mode": "unknown"},
+                    "timed_out": True,
+                }
+            repos_by_idx[idx] = val
+        elif kind == "provider":
+            if "provider" not in val:
+                val["provider"] = ident
+            providers_out[ident] = val
+
+    # Merge display-only [stale] cache on per-source timeout/error; prepare fresh cache snapshot
+    any_stale = False
+    any_partial = False
+    new_cache_repos: dict[str, Any] = dict(prior_repos)
+    new_cache_providers: dict[str, Any] = dict(prior_providers)
+    repos_list: list[dict[str, Any]] = []
+
+    for idx in sorted(repos_by_idx):
+        repo_entry = repos_by_idx[idx]
+        rkey = repo_entry["repoRoot"]
+        tracker = repo_entry.get("tracker", {})
+        git_info = repo_entry.get("git", {})
+        failed_or_timeout = (
+            repo_entry.get("timed_out") is True
+            or git_info.get("status") in ("timed_out", "error")
+            or tracker.get("status") in ("timed_out", "error")
+        )
+        if failed_or_timeout and rkey in prior_repos and isinstance(prior_repos[rkey], dict):
+            cached = dict(prior_repos[rkey])
+            cached["stale"] = True
+            cached["displayOnly"] = True
+            cached["timed_out"] = bool(
+                repo_entry.get("timed_out")
+                or git_info.get("timed_out")
+                or tracker.get("timed_out")
+            )
+            if tracker.get("error"):
+                cached["lastError"] = tracker["error"]
+            repo_entry = cached
+            any_stale = True
+        elif not failed_or_timeout:
+            new_cache_repos[rkey] = repo_entry
+
+        if repo_entry.get("tracker", {}).get("partialCoverage") is True:
+            any_partial = True
+        repos_list.append(repo_entry)
+
+    for name, pinfo in list(providers_out.items()):
+        if pinfo.get("status") in ("timed_out", "error"):
+            if name in prior_providers and isinstance(prior_providers[name], dict):
+                cached_p = dict(prior_providers[name])
+                cached_p["stale"] = True
+                cached_p["displayOnly"] = True
+                cached_p["timed_out"] = bool(pinfo.get("timed_out"))
+                providers_out[name] = cached_p
+                any_stale = True
+        elif pinfo.get("status") == "ok":
+            new_cache_providers[name] = pinfo
+
+    _save_cache(
+        cpath,
+        {
+            "updatedAt": _utc_now(),
+            "repos": new_cache_repos,
+            "providers": new_cache_providers,
+        },
+    )
+
+    # Assemble structured briefing sections
+    attention: list[dict[str, Any]] = []
+    decisions_needed: list[dict[str, Any]] = []
+    blocked_items: list[dict[str, Any]] = []
+    in_flight: list[dict[str, Any]] = []
+    shipped: list[dict[str, Any]] = []
+    tree_children: list[dict[str, Any]] = []
+
+    for repo_entry in repos_list:
+        label = repo_entry.get("repoSlug") or repo_entry.get("name") or "repo"
+        is_stale_repo = repo_entry.get("stale") is True
+        tracker = repo_entry.get("tracker") if isinstance(repo_entry.get("tracker"), dict) else {}
+        t_mode = tracker.get("mode", "none")
+
+        if is_stale_repo:
+            attention.append(
+                {
+                    "title": f"[{label}] [stale] Cached display-only briefing snapshot",
+                    "severity": "warn",
+                    "stale": True,
+                    "detail": "Live probe timed out or errored; cached data is display-only and never authoritative.",
+                }
+            )
+            blocked_items.append(
+                {"repo": label, "title": "[stale] Live probe timed out or errored (display-only cache)", "stale": True}
+            )
+        elif tracker.get("status") in ("timed_out", "error"):
+            detail = tracker.get("error") or "Tracker probe timed out"
+            attention.append({"title": f"[{label}] Tracker probe {tracker.get('status')}", "severity": "danger", "detail": detail})
+            blocked_items.append({"repo": label, "title": f"Tracker probe {tracker.get('status')}: {detail}"})
+
+        if tracker.get("partialCoverage") is True:
+            cov_label = tracker.get("coverage", "partial")
+            attention.append(
+                {
+                    "title": f"[{label}] Tracker queue [partial coverage] ({cov_label})",
+                    "severity": "warn",
+                    "partialCoverage": True,
+                    "detail": "track-work exited 6 or reported incomplete coverage; verify before admission/close.",
+                }
+            )
+            blocked_items.append(
+                {
+                    "repo": label,
+                    "title": f"Tracker queue [partial coverage] ({cov_label})",
+                    "partialCoverage": True,
+                }
+            )
+
+        if tracker.get("trackWorkWarning"):
+            attention.append(
+                {
+                    "title": f"[{label}] track-work skillDir rejected; fell back to generic gh",
+                    "severity": "warn",
+                    "detail": str(tracker["trackWorkWarning"]),
+                }
+            )
+
+        repo_node: dict[str, Any] = {
+            "name": label,
+            "role": "repo",
+            "status": "warn" if (is_stale_repo or tracker.get("partialCoverage")) else ("ok" if tracker.get("status") in ("ok", "no-github-remote") else "error"),
+            "branch": repo_entry.get("git", {}).get("branch", ""),
+            "children": [],
+        }
+
+        if t_mode == "track-work":
+            queue_rows = (tracker.get("queue") or {}).get("rows") or []
+            for row in queue_rows:
+                if not isinstance(row, dict):
+                    continue
+                num = row.get("number")
+                title = str(row.get("title", ""))
+                labels = [str(lb).lower() for lb in (row.get("labels") or [])]
+                elig = row.get("eligibility") if isinstance(row.get("eligibility"), dict) else {}
+                reasons = elig.get("reasons") or []
+                if title.lower().startswith("decide:") or "decide" in labels or "type:decision" in labels:
+                    item = {"repo": label, "issue": num, "title": title, "stale": is_stale_repo}
+                    decisions_needed.append(item)
+                    attention.append({"title": f"[{label}#{num}] {title}", "severity": "high", "stale": is_stale_repo})
+                elif elig.get("reviewDue"):
+                    decisions_needed.append({"repo": label, "issue": num, "title": f"Review due: {title}", "stale": is_stale_repo})
+                elif any("blocked" in str(r).lower() for r in reasons):
+                    blocked_items.append({"repo": label, "issue": num, "title": title, "reasons": reasons, "stale": is_stale_repo})
+
+            claims_list = (tracker.get("claims") or {}).get("claims") or []
+            for cl in claims_list:
+                if not isinstance(cl, dict):
+                    continue
+                c_item = {
+                    "repo": label,
+                    "issue": cl.get("number"),
+                    "title": cl.get("title", ""),
+                    "identity": cl.get("identity", ""),
+                    "state": cl.get("state", "live"),
+                    "stale": is_stale_repo,
+                }
+                in_flight.append(c_item)
+                repo_node["children"].append(
+                    {
+                        "name": f"#{cl.get('number')} ({cl.get('identity', 'claimed')})",
+                        "role": "worker",
+                        "status": "running" if cl.get("state") == "live" else "waiting",
+                        "provider": (cl.get("fields") or {}).get("provider", ""),
+                    }
+                )
+        elif t_mode == "github":
+            for iss in tracker.get("issues") or []:
+                if not isinstance(iss, dict):
+                    continue
+                num = iss.get("number")
+                title = str(iss.get("title", ""))
+                if title.lower().startswith("decide:"):
+                    decisions_needed.append({"repo": label, "issue": num, "title": title, "stale": is_stale_repo})
+                    attention.append({"title": f"[{label}#{num}] {title}", "severity": "high", "stale": is_stale_repo})
+            for pr in tracker.get("prs") or []:
+                if not isinstance(pr, dict):
+                    continue
+                in_flight.append(
+                    {
+                        "repo": label,
+                        "pr": pr.get("number"),
+                        "title": pr.get("title", ""),
+                        "draft": bool(pr.get("isDraft", False)),
+                        "stale": is_stale_repo,
+                    }
+                )
+        tree_children.append(repo_node)
+
+    for wait in journal_info.get("waits", []) or []:
+        decisions_needed.append(
+            {
+                "repo": wait.get("repo", ""),
+                "issue": wait.get("issue"),
+                "title": f"Waiting on {wait.get('who', 'external')}: {wait.get('ends_when', '')}",
+            }
+        )
+    for dec in journal_info.get("decisions", []) or []:
+        shipped.append(
+            {
+                "repo": dec.get("repo", ""),
+                "issue": dec.get("issue"),
+                "title": f"Decision recorded: {dec.get('choice', '')}",
+            }
+        )
+    for sp in journal_info.get("sessionPointers", []) or []:
+        in_flight.append(
+            {
+                "repo": sp.get("repo", ""),
+                "issue": sp.get("issue"),
+                "title": f"{sp.get('role', 'worker')} {sp.get('provider', '')}:{sp.get('session_id', '')} ({sp.get('host', 'local')})",
+            }
+        )
+    for rl in journal_info.get("rateLimits", []) or []:
+        blocked_items.append(
+            {
+                "repo": "fleet",
+                "title": f"Rate limit {rl.get('status_code', 429)} on {rl.get('provider', 'provider')} (backoff until {rl.get('backoff_until', 'n/a')})",
+            }
+        )
+
+    quotas: dict[str, dict[str, Any]] = {}
+    for pname, pinfo in providers_out.items():
+        quotas[pname] = {
+            "status": pinfo.get("status", "unknown"),
+            "cap": pinfo.get("cap"),
+            "summary": pinfo.get("summary") or pinfo.get("status", "unknown"),
+            "detail": pinfo.get("error", ""),
+            "stale": bool(pinfo.get("stale", False)),
+        }
+
+    state: dict[str, Any] = {
+        "generatedAt": _utc_now(),
+        "mode": journal_info.get("mode", "attended"),
+        "goal": f"Fleet briefing across {len(repos_list)} repo(s)",
+        "stale": any_stale,
+        "partialCoverage": any_partial,
+        "elapsedSeconds": round(time.monotonic() - t0, 3),
+        "attention": attention,
+        "decisions": decisions_needed,
+        "blocked": blocked_items,
+        "shipped": shipped,
+        "inFlight": in_flight,
+        "quotas": quotas,
+        "providers": providers_out,
+        "repos": repos_list,
+        "journal": journal_info,
+        "tree": {"name": "Chief", "role": "chief", "status": "active", "children": tree_children},
+    }
+    return _REDACT.scrub_data(state)
+
+
+def render_markdown(state: dict[str, Any]) -> str:
+    """Render concise priority-ordered inline Markdown executive briefing delta."""
+    scrubbed = _REDACT.scrub_data(state)
+    banners: list[str] = []
+    if scrubbed.get("stale"):
+        banners.append("[stale]")
+    if scrubbed.get("partialCoverage"):
+        banners.append("[partial coverage]")
+    banner_suffix = (" " + " ".join(banners)) if banners else ""
+
+    lines: list[str] = [
+        f"# Executive Briefing ({scrubbed.get('mode', 'attended')}){banner_suffix}",
+        f"_Generated: {scrubbed.get('generatedAt', '')}_",
+        "",
+        "## Needs Your Decision",
+    ]
+    decisions = scrubbed.get("decisions") or []
+    if decisions:
+        for item in decisions:
+            tag = " [stale]" if item.get("stale") else ""
+            ref = f"#{item['issue']} " if item.get("issue") is not None else ""
+            repo_pfx = f"[{item['repo']}] " if item.get("repo") else ""
+            lines.append(f"- {repo_pfx}{ref}{item.get('title', '')}{tag}")
+    else:
+        lines.append("- None.")
+
+    lines.extend(["", "## Blocked / Red"])
+    blocked = scrubbed.get("blocked") or []
+    if blocked:
+        for item in blocked:
+            tags = ""
+            if item.get("stale") and "[stale]" not in str(item.get("title", "")):
+                tags += " [stale]"
+            if item.get("partialCoverage") and "[partial coverage]" not in str(item.get("title", "")):
+                tags += " [partial coverage]"
+            ref = f"#{item['issue']} " if item.get("issue") is not None else ""
+            repo_pfx = f"[{item['repo']}] " if item.get("repo") else ""
+            lines.append(f"- {repo_pfx}{ref}{item.get('title', '')}{tags}")
+    else:
+        lines.append("- None.")
+
+    lines.extend(["", "## Shipped & Verified"])
+    shipped = scrubbed.get("shipped") or []
+    if shipped:
+        for item in shipped:
+            ref = f"#{item['issue']} " if item.get("issue") is not None else ""
+            repo_pfx = f"[{item['repo']}] " if item.get("repo") else ""
+            lines.append(f"- {repo_pfx}{ref}{item.get('title', '')}")
+    else:
+        lines.append("- None recorded since last cursor.")
+
+    lines.extend(["", "## In Flight"])
+    in_flight = scrubbed.get("inFlight") or []
+    if in_flight:
+        for item in in_flight:
+            tag = " [stale]" if item.get("stale") else ""
+            repo_pfx = f"[{item['repo']}] " if item.get("repo") else ""
+            if item.get("pr") is not None:
+                ref = f"PR #{item['pr']} "
+            elif item.get("issue") is not None:
+                ref = f"#{item['issue']} "
+            else:
+                ref = ""
+            ident = f" ({item['identity']})" if item.get("identity") else ""
+            lines.append(f"- {repo_pfx}{ref}{item.get('title', '')}{ident}{tag}")
+    else:
+        lines.append("- None.")
+
+    lines.extend(["", "## Provider Headroom"])
+    quotas = scrubbed.get("quotas") or {}
+    if isinstance(quotas, dict) and quotas:
+        for name, info in sorted(quotas.items()):
+            if not isinstance(info, dict):
+                continue
+            tag = " [stale]" if info.get("stale") else ""
+            cap_str = f" (cap {info['cap']})" if info.get("cap") is not None else ""
+            lines.append(f"- **{name}**{cap_str}: {info.get('summary', info.get('status', 'unknown'))}{tag}")
+    else:
+        lines.append("- No providers configured in fleet.json.")
+
+    return "\n".join(lines) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Write a portable 0600 /briefing HTML snapshot, with an opt-in experimental localhost SSE server.",
-        epilog=(
-            "Live mode loads --state-json once at startup. Updates require in-process "
-            "LiveBriefingServer.publish_state(); no file watching or provider bridge is included."
-        ),
+        description="Collect parallel executive /briefing deltas and/or write a static 0600 strict-CSP HTML snapshot."
+    )
+    parser.add_argument(
+        "--collect",
+        action="store_true",
+        help="Run parallel read-only briefing collection (2s git / 3s native / 5s tracker / 8s global ceiling).",
+    )
+    parser.add_argument(
+        "--repo-root",
+        action="append",
+        type=Path,
+        default=None,
+        help="Repository root to inspect (repeatable; defaults to current working directory).",
+    )
+    parser.add_argument(
+        "--fleet-config",
+        type=Path,
+        default=None,
+        help="Path to private fleet.json (defaults to ~/.config/skills-ii/fleet.json).",
+    )
+    parser.add_argument(
+        "--journal",
+        type=Path,
+        default=None,
+        help="Path to chief-journal.jsonl (defaults to ~/.local/state/skills-ii/chief-journal.jsonl).",
+    )
+    parser.add_argument(
+        "--cache",
+        type=Path,
+        default=None,
+        help="Path to display-only 0600 briefing-cache.json.",
     )
     parser.add_argument(
         "--state-json",
         type=Path,
         default=None,
-        help="Path to JSON state object loaded once at startup (symlinks refused).",
+        help="Path to JSON state object file for static snapshot mode (symlinks refused).",
     )
     parser.add_argument(
         "--snapshot",
@@ -574,47 +1222,35 @@ def main(argv: list[str] | None = None) -> int:
         help="Write a 0600 portable HTML snapshot to this path.",
     )
     parser.add_argument(
-        "--live-bootstrap-file",
-        type=Path,
-        default=None,
-        help="Start experimental localhost SSE server and write one-time 0600 auth URL here.",
-    )
-    parser.add_argument(
-        "--max-sse-clients",
-        type=int,
-        default=16,
-        help="Maximum concurrent SSE clients (default: 16).",
-    )
-    parser.add_argument(
-        "--idle-timeout-seconds",
-        type=float,
-        default=1800.0,
-        help="Auto-shutdown idle timeout in seconds when 0 SSE clients are connected.",
+        "--format",
+        choices=("markdown", "json"),
+        default="markdown",
+        help="Output format for --collect stdout (default: markdown).",
     )
     args = parser.parse_args(argv)
 
-    if args.snapshot is None and args.live_bootstrap_file is None:
-        sys.stderr.write("Error: specify at least one of --snapshot or --live-bootstrap-file.\n")
+    if not args.collect and args.snapshot is None:
+        sys.stderr.write("Error: specify --collect and/or --snapshot.\n")
         return 2
 
     try:
-        state = _load_state_json(args.state_json) if args.state_json is not None else {}
-        if args.snapshot is not None:
-            write_snapshot(args.snapshot, state)
-        if args.live_bootstrap_file is not None:
-            server = LiveBriefingServer(
-                initial_state=state,
-                bootstrap_url_path=args.live_bootstrap_file,
-                max_sse_clients=args.max_sse_clients,
-                idle_timeout_seconds=args.idle_timeout_seconds,
+        if args.collect:
+            state = collect_briefing(
+                repo_roots=args.repo_root,
+                fleet_config_path=args.fleet_config,
+                journal_path=args.journal,
+                cache_path=args.cache,
             )
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                pass
-            finally:
-                server.shutdown()
-                server.server_close()
+            if args.snapshot is not None:
+                write_snapshot(args.snapshot, state)
+            if args.format == "json":
+                sys.stdout.write(json.dumps(state, indent=2) + "\n")
+            else:
+                sys.stdout.write(render_markdown(state))
+        else:
+            state = _load_json_regular(args.state_json, "--state-json") if args.state_json is not None else {}
+            assert state is not None
+            write_snapshot(args.snapshot, state)
     except (ValueError, OSError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
