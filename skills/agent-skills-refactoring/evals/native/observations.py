@@ -2,6 +2,8 @@
 
 import json
 
+from sections import match_sections
+
 
 def tool_text(content):
     if isinstance(content, str):
@@ -12,11 +14,12 @@ def tool_text(content):
     return ""
 
 
-def observe(host, stdout, markers):
+def observe(host, stdout, markers, *, sections=None, workspace=None):
     """Return per-file marker evidence, ordered tool observations, and the final answer."""
     attempts = {}
     tool_calls = []
     delivered_text = []
+    section_responses = []
     inventory = None
     skill_sources = []
     observed_model = None
@@ -63,7 +66,12 @@ def observe(host, stdout, markers):
                         if call is not None:
                             call["delivered"] = accepted
                         if accepted:
-                            delivered_text.append(tool_text(block.get("content", "")))
+                            payload = tool_text(block.get("content", ""))
+                            delivered_text.append(payload)
+                            if sections and call is not None and call["tool"] == "Read":
+                                path = call["input"].get("file_path")
+                                if path:
+                                    section_responses.append((path, payload))
                     elif block.get("type") == "text" and block.get("text", "").startswith("Base directory for this skill:"):
                         skill_sources.append(block["text"].splitlines()[0].removeprefix("Base directory for this skill: "))
                         delivered_text.append(block["text"])
@@ -87,7 +95,10 @@ def observe(host, stdout, markers):
                 call["delivered"] = item.get("exit_code") == 0 if command else item.get("status") == "completed"
                 # Failing commands can still return excerpts already read.
                 if command and item.get("aggregated_output"):
-                    delivered_text.append(item["aggregated_output"])
+                    payload = item["aggregated_output"]
+                    delivered_text.append(payload)
+                    if sections:
+                        section_responses.append((None, payload))
         elif kind == "item.completed" and item.get("type") in {"dynamic_tool_call", "mcp_tool_call", "custom_tool_call"}:
             errors.append("unexpected tool event")
         elif kind == "item.completed" and item.get("type") == "agent_message":
@@ -105,5 +116,9 @@ def observe(host, stdout, markers):
         "answer": answer,
         "tools": tool_calls,
         "delivered": visible,
+        "delivered_sections": match_sections(sections or {}, section_responses, workspace),
+        "read_sections": match_sections(
+            sections or {}, [(path, text) for path, text in section_responses if path is not None], workspace,
+        ),
         "errors": errors,
     }

@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import itertools
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import random
 import subprocess
 import tempfile
@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import hosts
 from observations import observe
+from sections import fixture_files, prepare_sections
 
 HERE = Path(__file__).resolve().parent
 PACKAGE = HERE.parents[1]
@@ -36,11 +37,8 @@ def source_files():
 
 
 def write_files(root, contents):
-    for key, body in contents.items():
-        path = PurePosixPath(key)
-        if path.is_absolute() or not path.parts or ".." in path.parts or path.parts[0] == ".git":
-            raise ValueError(f"Unsafe fixture path: {key}")
-        dest = root.joinpath(*path.parts)
+    for key, body in fixture_files(contents).items():
+        dest = root / key
         if not dest.resolve().is_relative_to(root.resolve()):
             raise ValueError(f"Fixture path escapes workspace: {key}")
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -70,7 +68,7 @@ def layout(host, workspace, mode, profile, files, package, neighbors):
 
 def evaluate(
     host, model, version, case, mode, profile, repetition, prompt, expected,
-    files, body_markers, package, neighbors, out, timeout,
+    files, body_markers, package, neighbors, out, timeout, *, sections=None,
 ):
     run_dir = out / uuid4().hex
     run_dir.mkdir()
@@ -79,6 +77,7 @@ def evaluate(
         "case": case, "mode": mode, "profile": profile, "repetition": repetition,
         "prompt_sha256": digest(prompt), "fixture_sha256": digest(files),
         "package_sha256": digest(package), "catalog_sha256": digest(neighbors if profile == "crowded" else {}),
+        "section_specs_sha256": digest(sections or {}),
         "expected": expected,
     }
     with tempfile.TemporaryDirectory(prefix="native-skill-eval-") as tmp:
@@ -129,7 +128,7 @@ def evaluate(
             problems.append(f"{type(exc).__name__}: {exc}")
         (run_dir / "trace.jsonl").write_text(stdout, encoding="utf-8")
         (run_dir / "stderr.txt").write_text(stderr, encoding="utf-8")
-        seen = observe(host, stdout, markers)
+        seen = observe(host, stdout, markers, sections=sections, workspace=workspace)
         expected_names = set(neighbors) if profile == "crowded" else set()
         if mode != "absent":
             expected_names.add(NAME)
@@ -223,6 +222,7 @@ def main():
             else:
                 modes = ["preloaded"] if args.preloaded_only else ["absent", "implicit", "preloaded"]
         profiles = ["clean"]
+    sections = prepare_sections(fixture["files"], fixture.get("sections", {}))
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     package = source_files()
@@ -238,7 +238,7 @@ def main():
     with (out / "summary.jsonl").open("x", encoding="utf-8") as summary, ThreadPoolExecutor(args.workers) as pool:
         futures = [
             pool.submit(evaluate, host, models[host], versions[host], case, mode, profile, repeat, prompt, expected,
-                        fixture["files"], body_markers, package, neighbors, out, args.timeout)
+                        fixture["files"], body_markers, package, neighbors, out, args.timeout, sections=sections)
             for host, (case, (expected, prompt)), mode, profile, repeat in jobs
         ]
         for future in as_completed(futures):

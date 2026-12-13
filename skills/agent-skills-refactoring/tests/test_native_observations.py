@@ -19,14 +19,15 @@ MARKERS = {
 REFERENCE_TEXT = f"{HEADING}\n{BODY}"
 
 
-@pytest.fixture(scope="module")
-def observe():
+@pytest.fixture
+def observe(monkeypatch):
+    monkeypatch.syspath_prepend(str(NATIVE))
     spec = importlib.util.spec_from_file_location("native_observations", NATIVE / "observations.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
-    def from_events(host, *events):
-        return module.observe(host, "\n".join(json.dumps(event) for event in events), MARKERS)
+    def from_events(host, *events, **kwargs):
+        return module.observe(host, "\n".join(json.dumps(event) for event in events), MARKERS, **kwargs)
 
     return from_events
 
@@ -187,3 +188,111 @@ def test_codex_catalog_handles_new_ambient_entries(monkeypatch, tmp_path):
     catalog, disabled = hosts.controlled_codex_catalog(work)
     assert catalog == [own]
     assert set(disabled) == set(neighbors)
+
+
+@pytest.fixture
+def governing_section(monkeypatch):
+    monkeypatch.syspath_prepend(str(NATIVE))
+    from sections import prepare_sections
+
+    return prepare_sections(
+        {REFERENCE: REFERENCE_TEXT + "\nKeep any supplied carrier."},
+        {"recovery-rule": {"path": REFERENCE, "excerpt": BODY + "\nKeep any supplied carrier."}},
+    )
+
+
+@pytest.mark.parametrize("invalid", ["missing", "drifted", "duplicate", "heading-only"])
+def test_required_excerpt_preflight_rejects_invalid_fixture(monkeypatch, invalid):
+    monkeypatch.syspath_prepend(str(NATIVE))
+    from sections import prepare_sections
+
+    files = {REFERENCE: REFERENCE_TEXT}
+    path = "missing.md" if invalid == "missing" else REFERENCE
+    if invalid == "duplicate":
+        files["second.md"] = REFERENCE_TEXT
+    excerpt = {
+        "drifted": "Use Pending when there is no carrier.",
+        "heading-only": HEADING,
+    }.get(invalid, BODY)
+
+    with pytest.raises(ValueError, match="Section 'recovery-rule'"):
+        prepare_sections(files, {"recovery-rule": {"path": path, "excerpt": excerpt}})
+
+
+def test_claude_section_requires_correct_read_path_and_complete_excerpt(observe, governing_section):
+    content = f"2\t{BODY}\n3\tKeep any supplied carrier."
+    events = [
+        claude_message("assistant", {"type": "tool_use", "name": "Read", "id": "one",
+                                    "input": {"file_path": f"/fixture/{REFERENCE}"}}),
+        claude_message("user", {"type": "tool_result", "tool_use_id": "one", "content": content}),
+    ]
+    assert observe("claude", *events, sections=governing_section, workspace="/fixture")[
+        "delivered_sections"
+    ] == ["recovery-rule"]
+    assert observe("claude", *events, sections=governing_section, workspace="/different")[
+        "delivered_sections"
+    ] == []
+    events[1]["message"]["content"][0]["is_error"] = True
+    assert observe("claude", *events, sections=governing_section, workspace="/fixture")[
+        "delivered_sections"
+    ] == []
+
+
+def test_codex_section_distinguishes_partial_matches_from_actual_excerpt(observe, governing_section):
+    event = {"type": "item.completed", "item": {
+        "type": "command_execution", "command": f"rg carrier {REFERENCE}", "exit_code": 1,
+        "aggregated_output": f"{REFERENCE}:2:{BODY}\n{REFERENCE}:3:Keep any supplied carrier.",
+    }}
+    assert observe("codex", event, sections=governing_section)["delivered_sections"] == ["recovery-rule"]
+
+    event["item"]["aggregated_output"] = f"{REFERENCE}:1:{HEADING}\n{REFERENCE}:2:{BODY}"
+    assert observe("codex", event, sections=governing_section)["delivered_sections"] == []
+    event["item"]["aggregated_output"] = f"{BODY}\n[output truncated]\nKeep any supplied carrier."
+    assert observe("codex", event, sections=governing_section)["delivered_sections"] == []
+
+    event["item"]["aggregated_output"] = f"{REFERENCE}:2:{BODY}\n{REFERENCE}:19:Keep any supplied carrier."
+    assert observe("codex", event, sections=governing_section)["delivered_sections"] == []
+    event["item"]["aggregated_output"] = f"another.md:2:{BODY}\nanother.md:3:Keep any supplied carrier."
+    assert observe("codex", event, sections=governing_section)["delivered_sections"] == []
+
+
+@pytest.mark.parametrize(("files", "error"), [
+    ({"a.md": BODY, "./a.md": "other"}, "Duplicate fixture path"),
+    ({"../a.md": BODY}, "Unsafe fixture path"),
+])
+def test_excerpt_preflight_rejects_conflicting_or_escaping_paths(monkeypatch, files, error):
+    monkeypatch.syspath_prepend(str(NATIVE))
+    from sections import prepare_sections
+
+    with pytest.raises(ValueError, match=error):
+        prepare_sections(files, {"rule": {"path": "a.md", "excerpt": BODY}})
+
+
+def test_codex_literal_output_exposes_excerpt_without_proving_read(observe, governing_section):
+    event = {"type": "item.completed", "item": {
+        "type": "command_execution", "command": "printf literal-output", "exit_code": 0,
+        "aggregated_output": f"{BODY}\nKeep any supplied carrier.",
+    }}
+    seen = observe("codex", event, sections=governing_section)
+
+    assert seen["delivered_sections"] == ["recovery-rule"]
+    assert seen["read_sections"] == []
+
+
+def test_excerpt_preflight_rejects_setext_heading(monkeypatch):
+    monkeypatch.syspath_prepend(str(NATIVE))
+    from sections import prepare_sections
+
+    files = {REFERENCE: "Recovery\n--------\n\n" + BODY}
+    with pytest.raises(ValueError, match="substantive source line"):
+        prepare_sections(files, {"heading": {"path": REFERENCE, "excerpt": "Recovery"}})
+
+
+@pytest.mark.parametrize("registry", [".agents", ".claude"])
+def test_excerpt_preflight_rejects_native_registry_fixtures(monkeypatch, registry):
+    monkeypatch.syspath_prepend(str(NATIVE))
+    from sections import prepare_sections
+
+    path = f"{registry}/skills/agent-skills-refactoring/SKILL.md"
+    with pytest.raises(ValueError, match="outside native skill registries"):
+        prepare_sections({path: BODY}, {})
