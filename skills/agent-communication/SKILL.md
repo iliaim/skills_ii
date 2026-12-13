@@ -77,7 +77,7 @@ A transcript/index does not prove a live receiver. Recency, liveness, observed p
 
 ## Send one safe handoff
 
-Check retained attempts first. An accepted or indeterminate send with no acknowledgement is an observation gap: reconcile with the exact owner's supported read/wait route. Do not send a nudge, reworded request, or route-switch copy to obtain an ACK. Idle state alone does not relax this rule.
+Check retained attempts first. An accepted or indeterminate send with no acknowledgement is an observation gap: reconcile with the exact owner's supported read/wait route. Do not send a nudge, reworded request, or route-switch copy to obtain an ACK. Idle state alone does not relax this rule. For a pending persisted Codex queue message, follow the [queue reconciliation procedure](references/codex.md#reconcile-a-queue-when-another-server-may-own-the-thread).
 
 Before contacting a persisted owner, inspect the newest relevant turn and its actual gap. Observe active work unless a material correction, relevant new context, explicit attention request, or authorized handoff requires a message. After one message, wait for new action-bound evidence before another message about that action; a materially new safety condition may justify immediate escalation within existing authority.
 
