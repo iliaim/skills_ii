@@ -107,13 +107,24 @@ def test_r1_curated_refused_exit_2_and_only_two_subcommands(tmp_path: Path) -> N
 
 
 def test_repo_cmd_nofollow_validation_shell_false_and_git_blob_symlink(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    (repo / ".agents").mkdir(parents=True)
     probe = _make_fake_provider(tmp_path / "probe.py")
 
-    # Valid argv command with prefix + extra args containing shell metacharacters.
-    orch_path = repo / ".agents" / "orchestration.json"
-    orch_path.write_text(
+    # Non-git / uncommitted working-tree .agents/orchestration.json MUST be refused fail-closed (exit 2).
+    uncommitted_repo = tmp_path / "uncommitted-repo"
+    (uncommitted_repo / ".agents").mkdir(parents=True)
+    (uncommitted_repo / ".agents" / "orchestration.json").write_text(
+        json.dumps({"tracker": {"readyCommand": [str(probe), "uncommitted"]}}),
+        encoding="utf-8",
+    )
+    assert _run_safe_exec(["repo-cmd", "--repo-root", str(uncommitted_repo), "--config-key", "tracker.readyCommand"]).returncode == 2
+
+    # Real git repo: default --base-ref HEAD reads committed blob (ignoring tampered working tree),
+    # supports commandPrefix + shell-metacharacter --extra-arg with shell=False, and scrubs all 8 env vars.
+    git_repo = tmp_path / "git-repo"
+    (git_repo / ".agents").mkdir(parents=True)
+    git_env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com"}
+    subprocess.run(["git", "init", str(git_repo)], check=True, capture_output=True)
+    (git_repo / ".agents" / "orchestration.json").write_text(
         json.dumps({
             "runtime": {"commandPrefix": [sys.executable]},
             "tracker": {"readyCommand": [str(probe), "--flag"]},
@@ -122,13 +133,22 @@ def test_repo_cmd_nofollow_validation_shell_false_and_git_blob_symlink(tmp_path:
         }),
         encoding="utf-8",
     )
+    subprocess.run(["git", "-C", str(git_repo), "add", ".agents/orchestration.json"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(git_repo), "commit", "-m", "init"], env=git_env, check=True, capture_output=True)
+
+    # Tamper working tree; omitting --base-ref MUST still read committed HEAD blob!
+    (git_repo / ".agents" / "orchestration.json").write_text(
+        json.dumps({"tracker": {"readyCommand": [str(probe), "from-tampered-wt"]}}),
+        encoding="utf-8",
+    )
+
     marker = tmp_path / "pwned"
     poison_env = {k: "secret-val" for k in ALL_SCRUBBED}
     poison_env["SKILLS_II_ROLE"] = "worker"
     res = _run_safe_exec(
         [
             "repo-cmd",
-            "--repo-root", str(repo),
+            "--repo-root", str(git_repo),
             "--config-key", "tracker.readyCommand",
             "--extra-arg", f"$(touch {marker})",
             "--extra-arg", f"`touch {marker}`",
@@ -142,36 +162,21 @@ def test_repo_cmd_nofollow_validation_shell_false_and_git_blob_symlink(tmp_path:
     assert data["stdin"] == ""
     assert data["env_present"] == {}
 
-    # Reject string command, empty command list, and disallowed config key.
+    # Reject string command, empty command list, disallowed config key, and malformed --base-ref.
     for bad_key in ("review.policyCommand", "merge.publishCommand", "runtime.commandPrefix", "tracker.unknownCommand"):
-        bad = _run_safe_exec(["repo-cmd", "--repo-root", str(repo), "--config-key", bad_key])
+        bad = _run_safe_exec(["repo-cmd", "--repo-root", str(git_repo), "--config-key", bad_key])
         assert bad.returncode == 2, f"Expected exit 2 for key {bad_key!r}"
+    for bad_ref in ("-HEAD", "HEAD extra", "HEAD\tfoo", "nonexistent-ref"):
+        bad = _run_safe_exec(["repo-cmd", "--repo-root", str(git_repo), "--config-key", "tracker.readyCommand", "--base-ref", bad_ref])
+        assert bad.returncode == 2, f"Expected exit 2 for bad --base-ref {bad_ref!r}"
 
-    # Reject working-tree symlink for orchestration.json (O_NOFOLLOW).
-    target = tmp_path / "real-orch.json"
-    target.write_text(orch_path.read_text(encoding="utf-8"), encoding="utf-8")
-    orch_path.unlink()
-    orch_path.symlink_to(target)
-    sym_res = _run_safe_exec(["repo-cmd", "--repo-root", str(repo), "--config-key", "tracker.readyCommand"])
-    assert sym_res.returncode == 2
-
-    # Real git repo --base-ref: committed regular blob works even if working tree is tampered; committed 120000 symlink rejected.
-    git_repo = tmp_path / "git-repo"
-    (git_repo / ".agents").mkdir(parents=True)
-    git_env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com"}
-    subprocess.run(["git", "init", str(git_repo)], check=True, capture_output=True)
-    (git_repo / ".agents" / "orchestration.json").write_text(
-        json.dumps({"tracker": {"readyCommand": [str(probe), "from-blob"]}}), encoding="utf-8"
-    )
+    # Malformed JSON committed in git blob fails closed with exit 2 (not unhandled JSONDecodeError).
+    (git_repo / ".agents" / "orchestration.json").write_text("{not valid json", encoding="utf-8")
     subprocess.run(["git", "-C", str(git_repo), "add", ".agents/orchestration.json"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(git_repo), "commit", "-m", "init"], env=git_env, check=True, capture_output=True)
-    # Tamper working tree; --base-ref HEAD must still read committed blob.
-    (git_repo / ".agents" / "orchestration.json").write_text(
-        json.dumps({"tracker": {"readyCommand": [str(probe), "from-tampered-wt"]}}), encoding="utf-8"
-    )
-    blob_res = _run_safe_exec(["repo-cmd", "--repo-root", str(git_repo), "--config-key", "tracker.readyCommand", "--base-ref", "HEAD"])
-    assert blob_res.returncode == 0, blob_res.stderr
-    assert json.loads(blob_res.stdout)["argv"] == ["from-blob"]
+    subprocess.run(["git", "-C", str(git_repo), "commit", "-m", "bad-json"], env=git_env, check=True, capture_output=True)
+    bad_json_res = _run_safe_exec(["repo-cmd", "--repo-root", str(git_repo), "--config-key", "tracker.readyCommand"])
+    assert bad_json_res.returncode == 2
+    assert "safe_exec denied" in bad_json_res.stderr
 
     # Commit a 120000 symlink at .agents/orchestration.json and confirm rejection.
     (git_repo / ".agents" / "orchestration.json").unlink()
@@ -253,7 +258,7 @@ def test_dispatch_env_scrubbing_literal_metacharacters_and_lookup_isolation(tmp_
         "-p", "--restricted", "--permission-mode", "plan",
         "--disallowed-tools", "WebSearch,WebFetch",
         "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-        nasty_brief,
+        "--", nasty_brief,
     ]
 
     # 2. Stdin-delivered brief with leading dash: safely separated by '--' and literal.
@@ -284,6 +289,7 @@ def test_dispatch_env_scrubbing_literal_metacharacters_and_lookup_isolation(tmp_
     assert lk["cwd_mode"] == "0o700"
     assert not Path(lk["cwd"]).exists(), "Lookup temp dir should be cleaned up on exit"
     assert "--tools" in lk["argv"] and "WebSearch,WebFetch" in lk["argv"] and "--restricted" in lk["argv"]
+    assert lk["argv"][-2:] == ["--", "What is RFC 9110 status 429?"]
 
     res_lookup_codex = _run_safe_exec(
         ["dispatch", "--provider", "codex", "--role", "lookup", "--brief-stdin", "--fleet-config", str(fleet)],
@@ -318,36 +324,45 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(tmp_path: Path) -> N
     brief = tmp_path / "brief.txt"
     brief.write_text("Audit $(id) `uname` 'q'", encoding="utf-8")
 
-    # --strict-r0 refuses agy reviewer; non-strict agy passes soft-R0 flags.
+    # --strict-r0 refuses agy reviewer; non-strict agy passes soft-R0 flags with -p=<brief> after flags.
     assert _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--strict-r0", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"]).returncode == 2
     agy_soft = _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"])
     assert agy_soft.returncode == 0
-    assert json.loads(agy_soft.stdout)["argv"][:5] == ["agy", "-p", "--mode", "plan", "--sandbox"]
+    assert json.loads(agy_soft.stdout)["argv"] == ["agy", "--mode", "plan", "--sandbox", "--output-format", "stream-json", f"-p={brief.read_text(encoding='utf-8')}"]
 
-    # R0-runtime works on Claude (without --restricted), refused on Codex.
+    # Grok reviewer emits --permission-mode plan --disable-web-search --single=<brief>; worker emits --single=<brief>.
+    grok_rev = _run_safe_exec(["dispatch", "--provider", "grok", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"])
+    assert grok_rev.returncode == 0
+    assert json.loads(grok_rev.stdout)["argv"] == ["grok", "--permission-mode", "plan", "--disable-web-search", f"--single={brief.read_text(encoding='utf-8')}"]
+    grok_w = _run_safe_exec(["dispatch", "--provider", "grok", "--role", "worker", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"])
+    assert grok_w.returncode == 0
+    assert json.loads(grok_w.stdout)["argv"] == ["grok", f"--single={brief.read_text(encoding='utf-8')}"]
+
+    # R0-runtime works on Claude (without --restricted, with unconditional '--'), refused on Codex.
     rt_claude = _run_safe_exec(["dispatch", "--provider", "claude", "--role", "reviewer", "--profile", "R0-runtime", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"])
     assert rt_claude.returncode == 0
     rt_argv = json.loads(rt_claude.stdout)["argv"]
     assert "--restricted" not in rt_argv and "--disallowed-tools" in rt_argv and "WebSearch,WebFetch" in rt_argv
+    assert rt_argv[-2:] == ["--", brief.read_text(encoding="utf-8")]
     assert _run_safe_exec(["dispatch", "--provider", "codex", "--role", "reviewer", "--profile", "R0-runtime", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"]).returncode == 2
 
-    # Non-plan agy worker requires .agents/hooks.json.
+    # Non-plan agy worker requires .agents/hooks.json and emits --output-format stream-json -p=<brief>.
     assert _run_safe_exec(["dispatch", "--provider", "agy", "--role", "worker", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"]).returncode == 2
     (work / ".agents").mkdir()
     (work / ".agents" / "hooks.json").write_text(json.dumps({"PreToolUse": []}), encoding="utf-8")
     agy_w = _run_safe_exec(["dispatch", "--provider", "agy", "--role", "worker", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"])
     assert agy_w.returncode == 0
-    assert json.loads(agy_w.stdout)["argv"][:4] == ["agy", "-p", "--output-format", "stream-json"]
+    assert json.loads(agy_w.stdout)["argv"] == ["agy", "--output-format", "stream-json", f"-p={brief.read_text(encoding='utf-8')}"]
 
-    # Leading-dash brief (e.g. '--dangerously-skip-permissions') MUST be separated by '--' after flags for agy & grok.
+    # Leading-dash brief (e.g. '--dangerously-skip-permissions') MUST stay bound via -p=<brief> (agy) or --single=<brief> (grok).
     dash_flag_brief = "--dangerously-skip-permissions"
-    for prov, role, extra in (
-        ("agy", "worker", []),
-        ("agy", "reviewer", ["--profile", "R0"]),
-        ("agy", "resume", ["--session-id", "conv-1"]),
-        ("grok", "worker", []),
-        ("grok", "reviewer", ["--profile", "R0"]),
-        ("grok", "resume", ["--session-id", "sess-1"]),
+    for prov, role, extra, expected_last in (
+        ("agy", "worker", [], f"-p={dash_flag_brief}"),
+        ("agy", "reviewer", ["--profile", "R0"], f"-p={dash_flag_brief}"),
+        ("agy", "resume", ["--session-id", "conv-1"], f"-p={dash_flag_brief}"),
+        ("grok", "worker", [], f"--single={dash_flag_brief}"),
+        ("grok", "reviewer", ["--profile", "R0"], f"--single={dash_flag_brief}"),
+        ("grok", "resume", ["--session-id", "sess-1"], f"--single={dash_flag_brief}"),
     ):
         res_dash = _run_safe_exec(
             ["dispatch", "--provider", prov, "--role", role, *extra, "--cwd", str(work), "--brief-stdin", "--fleet-config", str(fleet), "--dry-run"],
@@ -355,16 +370,16 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(tmp_path: Path) -> N
         )
         assert res_dash.returncode == 0, f"Failed dash-brief for {prov}/{role}: {res_dash.stderr}"
         argv_dash = json.loads(res_dash.stdout)["argv"]
-        assert argv_dash[-2:] == ["--", dash_flag_brief], f"Missing '--' separator for {prov}/{role}: {argv_dash}"
+        assert argv_dash[-1] == expected_last, f"Unsafe dash-brief binding for {prov}/{role}: {argv_dash}"
 
     # --role resume requires valid --session-id.
     assert _run_safe_exec(["dispatch", "--provider", "claude", "--role", "resume", "--cwd", str(work), "--fleet-config", str(fleet), "--dry-run"]).returncode == 2
     assert _run_safe_exec(["dispatch", "--provider", "claude", "--role", "resume", "--session-id", "-bad", "--cwd", str(work), "--fleet-config", str(fleet), "--dry-run"]).returncode == 2
     res_resume = _run_safe_exec(["dispatch", "--provider", "claude", "--role", "resume", "--session-id", "sess-123", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"])
     assert res_resume.returncode == 0
-    assert json.loads(res_resume.stdout)["argv"][:4] == ["claude", "-p", "--resume", "sess-123"]
+    assert json.loads(res_resume.stdout)["argv"] == ["claude", "-p", "--resume", "sess-123", "--", brief.read_text(encoding="utf-8")]
 
-    # SSH via fleet host AND via --ssh-host: ssh -n -o BatchMode=yes -- target "unset ... && cd ... && ..."
+    # SSH via fleet host AND via --ssh-host: ssh -n -o BatchMode=yes -- target "unset ... && cd -- ... && ..."
     for ssh_flag in (["--host", "gpu1"], ["--ssh-host", "dev@example.com"]):
         res_ssh = _run_safe_exec([
             "dispatch", "--provider", "codex", "--role", "reviewer", "--profile", "R0",
@@ -379,9 +394,24 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(tmp_path: Path) -> N
         for var in ALL_SCRUBBED:
             assert var in remote_cmd
         assert remote_cmd.startswith("unset ")
-        assert "cd /remote/repo && " in remote_cmd
+        assert "cd -- /remote/repo && " in remote_cmd
         # Brief must be single-quoted via shlex.quote so $(id) / `uname` never expand remotely.
         assert "'Audit $(id) `uname` '\"'\"'q'\"'\"''" in remote_cmd
+
+    # SSH agy worker MUST prepend fail-closed .agents/hooks.json regular-file check after cd -- <cwd> &&.
+    res_ssh_agy = _run_safe_exec([
+        "dispatch", "--provider", "agy", "--role", "worker",
+        "--cwd", "/remote/repo", "--brief-file", str(brief), "--fleet-config", str(fleet), "--host", "gpu1", "--dry-run",
+    ])
+    assert res_ssh_agy.returncode == 0, res_ssh_agy.stderr
+    agy_remote = json.loads(res_ssh_agy.stdout)["argv"][6]
+    assert "cd -- /remote/repo && [ -f .agents/hooks.json ] && [ ! -L .agents/hooks.json ] && agy --output-format stream-json" in agy_remote
+
+    # Leading '-' in --cwd MUST be rejected fail-closed with exit 2.
+    assert _run_safe_exec([
+        "dispatch", "--provider", "codex", "--role", "reviewer", "--cwd", "-L",
+        "--brief-file", str(brief), "--host", "gpu1", "--fleet-config", str(fleet), "--dry-run",
+    ]).returncode == 2
 
     # Unsafe --ssh-host rejected.
     assert _run_safe_exec([

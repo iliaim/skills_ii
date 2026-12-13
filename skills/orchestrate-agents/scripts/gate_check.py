@@ -29,6 +29,9 @@ PROTECTED_EXACT_PATHS: frozenset[str] = frozenset(
         "plugin.json",
     }
 )
+_PROTECTED_DIR_LOWER: tuple[str, ...] = tuple(p.lower() for p in PROTECTED_DIR_PREFIXES)
+_PROTECTED_PATH_LOWER: tuple[str, ...] = tuple(p.lower() for p in PROTECTED_PATH_PREFIXES)
+_PROTECTED_EXACT_LOWER: frozenset[str] = frozenset(p.lower() for p in PROTECTED_EXACT_PATHS)
 ALLOWED_GIT_FILE_MODES: frozenset[str] = frozenset({"100644", "100755"})
 _CONFIG_REL_PATH = ".agents/orchestration.json"
 _REF_FORBIDDEN_RE = re.compile(r"[\s\x00]")
@@ -202,11 +205,12 @@ def is_protected_path(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/").lstrip("/")
     while norm.startswith("./"):
         norm = norm[2:]
-    if norm in PROTECTED_EXACT_PATHS:
+    norm_lower = norm.lower()
+    if norm_lower in _PROTECTED_EXACT_LOWER:
         return True
-    if any(norm.startswith(prefix) for prefix in PROTECTED_DIR_PREFIXES):
+    if any(norm_lower.startswith(prefix) for prefix in _PROTECTED_DIR_LOWER):
         return True
-    if any(norm.startswith(prefix) for prefix in PROTECTED_PATH_PREFIXES):
+    if any(norm_lower.startswith(prefix) for prefix in _PROTECTED_PATH_LOWER):
         return True
     return False
 
@@ -291,7 +295,10 @@ def check_config(
             exp = _validate_sha(expected_head_sha, "--expected-head-sha")
             head_sha_matches = pr_head_sha == exp
 
-        diff_proc = _run_git(repo_path, ["diff", "--name-only", "-z", f"{pr_base_sha}...{pr_head_sha}"])
+        diff_proc = _run_git(
+            repo_path,
+            ["diff", "--no-renames", "--name-only", "-z", f"{pr_base_sha}...{pr_head_sha}"],
+        )
         if diff_proc.returncode != 0:
             err = diff_proc.stderr.decode("utf-8", errors="replace").strip()
             raise GateCheckError(f"git diff failed (fail closed): {err}")
@@ -359,6 +366,14 @@ def evaluate_convergence(payload: Any) -> dict[str, Any]:
     o_k = curr["newOutOfScopeBlockingCount"]
     f_k = curr["failingTestsCount"]
 
+    if k > max_total_rounds:
+        return {
+            "decision": "stop_and_escalate",
+            "round": k,
+            "maxTotalRounds": max_total_rounds,
+            "reasons": ["max_total_rounds_reached"],
+        }
+
     if b_k == 0 and f_k == 0 and r_k == 0 and o_k == 0:
         return {
             "decision": "approve",
@@ -377,7 +392,12 @@ def evaluate_convergence(payload: Any) -> dict[str, Any]:
             reasons.append("max_total_rounds_reached")
     else:
         prev = validated_rounds[-2]
-        if not (b_k < prev["blockingCount"]):
+        test_fix_progress = (
+            b_k == 0
+            and prev["blockingCount"] == 0
+            and f_k < prev["failingTestsCount"]
+        )
+        if not (b_k < prev["blockingCount"] or test_fix_progress):
             reasons.append("non_decreasing_blocking")
         if r_k > 0:
             reasons.append("regression_detected")

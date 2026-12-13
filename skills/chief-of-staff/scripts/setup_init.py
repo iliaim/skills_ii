@@ -107,25 +107,71 @@ def detect_repo_track_work(repo_root: Path) -> bool:
 
 _TMP_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")  # nosec B108
 _CHIEF_NAMESPACES = ("skills-ii", "chief-of-staff")
+_GEMINI_ENV_VARS = ("AGY_GEMINI_ROOT", "GEMINI_ROOT", "GEMINI_HOME", "GEMINI_CLI_HOME")
+_GEMINI_BRAIN_PROFILES = ("antigravity", "antigravity-cli", "antigravity-ide")
+
+
+def _norm_path(path_text: str) -> str:
+    return posixpath.normpath(path_text.replace("\\", "/"))
 
 
 def _is_under_dir(candidate: str, base_dir: str) -> bool:
-    base = posixpath.normpath(base_dir.replace("\\", "/")).rstrip("/")
-    cand = posixpath.normpath(candidate.replace("\\", "/"))
+    base = _norm_path(base_dir).rstrip("/")
+    cand = _norm_path(candidate)
     return bool(base) and (cand == base or cand.startswith(base + "/"))
+
+
+def _expand_home(raw: str, home: str) -> str:
+    if raw == "~":
+        return home
+    if raw.startswith("~/"):
+        return f"{home}/{raw[2:]}"
+    return raw
+
+
+def _env_abs_paths(keys: Sequence[str], home: str) -> list[str]:
+    out: list[str] = []
+    for key in keys:
+        val = os.environ.get(key, "").strip()
+        if not val or "\x00" in val or ".." in val.replace("\\", "/").split("/"):
+            continue
+        expanded = _norm_path(_expand_home(val, home))
+        if expanded.startswith("/") and expanded not in out:
+            out.append(expanded)
+    return out
+
+
+def _expand_variants(roots: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    for root in roots:
+        norm = _norm_path(root)
+        if norm not in out:
+            out.append(norm)
+        try:
+            p = Path(norm)
+            if p.exists():
+                real = _norm_path(str(p.resolve()))
+                if real not in out:
+                    out.append(real)
+        except OSError:
+            pass
+    return out
+
+
+def _gemini_roots(home: str) -> list[str]:
+    roots: list[str] = [f"{home}/.gemini"]
+    for env_root in _env_abs_paths(_GEMINI_ENV_VARS, home):
+        for cand in (env_root, f"{env_root}/.gemini"):
+            norm = _norm_path(cand)
+            if norm not in roots:
+                roots.append(norm)
+    return roots
 
 
 def _forbidden_track_work_roots() -> list[str]:
     home = str(Path.home()).rstrip("/") or "/"
     roots: list[str] = list(_TMP_ROOTS)
-    for var in ("TMPDIR", "TMP", "TEMP"):
-        val = os.environ.get(var, "").strip()
-        if val:
-            roots.append(val)
-            try:
-                roots.append(str(Path(val).resolve()))
-            except OSError:
-                pass
+    roots.extend(_env_abs_paths(("TMPDIR", "TMP", "TEMP"), home))
     cfg_home = os.environ.get("XDG_CONFIG_HOME", "").strip() or f"{home}/.config"
     state_home = os.environ.get("XDG_STATE_HOME", "").strip() or f"{home}/.local/state"
     for ns in _CHIEF_NAMESPACES:
@@ -133,21 +179,37 @@ def _forbidden_track_work_roots() -> list[str]:
         roots.append(f"{state_home}/{ns}")
         roots.append(f"{home}/.config/{ns}")
         roots.append(f"{home}/.local/state/{ns}")
-    return roots
+    for gemini_root in _gemini_roots(home):
+        for profile in _GEMINI_BRAIN_PROFILES:
+            roots.append(f"{gemini_root}/{profile}/brain")
+    return _expand_variants(roots)
 
 
 def _default_track_work_skill_roots(repo_root: Path | None = None) -> list[tuple[Path, bool]]:
-    home = Path.home()
-    gemini_env = os.environ.get("GEMINI_CLI_HOME", "").strip()
-    gemini_root = Path(gemini_env) if gemini_env else (home / ".gemini")
-    roots: list[tuple[Path, bool]] = [
-        (home / ".agents" / "skills" / "track-work", True),
-        (home / ".claude" / "skills" / "track-work", True),
-        (home / ".codex" / "skills" / "track-work", True),
-        (gemini_root / "config" / "plugins" / "track-work", True),
-    ]
+    home_str = str(Path.home()).rstrip("/") or "/"
+    home = Path(home_str)
+    roots: list[tuple[Path, bool]] = []
+    seen: set[str] = set()
+
+    def _add(candidate: Path, allow_symlink: bool) -> None:
+        key = _norm_path(os.path.abspath(os.fspath(candidate)))
+        if key not in seen:
+            seen.add(key)
+            roots.append((candidate, allow_symlink))
+
+    _add(home / ".agents" / "skills" / "track-work", True)
+    for custom_claude in _env_abs_paths(("CLAUDE_CONFIG_DIR",), home_str):
+        _add(Path(custom_claude) / "skills" / "track-work", True)
+    _add(home / ".claude" / "skills" / "track-work", True)
+    for custom_codex in _env_abs_paths(("CODEX_HOME",), home_str):
+        _add(Path(custom_codex) / "skills" / "track-work", True)
+    _add(home / ".codex" / "skills" / "track-work", True)
+    for env_gemini in _env_abs_paths(_GEMINI_ENV_VARS, home_str):
+        _add(Path(env_gemini) / "config" / "plugins" / "track-work", True)
+        _add(Path(env_gemini) / ".gemini" / "config" / "plugins" / "track-work", True)
+    _add(home / ".gemini" / "config" / "plugins" / "track-work", True)
     if repo_root is not None:
-        roots.append((repo_root / ".agents" / "skills" / "track-work", False))
+        _add(repo_root / ".agents" / "skills" / "track-work", False)
     return roots
 
 

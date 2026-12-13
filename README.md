@@ -2,7 +2,7 @@
 
 ## Choose a skill
 
-Skills II provides five authority-tiered execution and supervision skills (Python 3 stdlib only) that compose cleanly with two external orthogonal planes by skill name and CLI `argv`/JSON/exit-code contracts: `track-work` (System of Record for issues, claim leases, and verified closure) and `ask-smart-questions` (Human Interface for framing owner-reserved `Decide:` choices). Choose the skill for the work and ownership needed now; the skills are not a required sequence.
+Skills II packages six skills (Python 3 stdlib only): five authority-tiered execution and supervision skills that compose cleanly with two external orthogonal planes by skill name and CLI `argv`/JSON/exit-code contracts — `track-work` (System of Record for issues, claim leases, and verified closure) and `ask-smart-questions` (Human Interface for framing owner-reserved `Decide:` choices) — plus the standalone `agent-skills-refactoring` skill for auditing and refactoring Agent Skill packages. Choose the skill for the work and ownership needed now; the skills are not a required sequence.
 
 | Situation | Skill | Responsibility |
 | --- | --- | --- |
@@ -68,7 +68,7 @@ scheduler or wake a coordinator; see [observer setup](skills/chief-of-staff/refe
 
 ## Installation and updates
 
-Install the five coordination and investigation skill directories together to preserve their relative references. These are
+Install all six packaged skill directories together (the five coordinated workflow skills plus standalone `agent-skills-refactoring`) to preserve relative cross-skill references. These are
 instructions and local helper scripts; installation does not start a background daemon, queue consumer,
 or unattended watcher on its own. Changes here do not automatically update external repositories that vendor copies of these skills.
 
@@ -81,7 +81,7 @@ npx skills add iliaim/skills_ii --all -g
 npx skills update
 ```
 
-Use `--all` so the five coordinated workflow skills and their relative cross-skill references are installed together. (`npx skills` installs skill folders only; configure [wake hooks](skills/chief-of-staff/references/wake-hooks.md) separately if you use `SKILLS_II_ROLE=chief`.)
+Use `--all` so all six packaged skills (the five coordinated workflow skills with their relative cross-skill references, plus standalone `agent-skills-refactoring`) are installed together. (`npx skills` installs skill folders only; configure [wake hooks](skills/chief-of-staff/references/wake-hooks.md) separately if you use `SKILLS_II_ROLE=chief`.)
 
 ### 2. Native plugin marketplaces (skills + `chief_guard` hook)
 
@@ -104,11 +104,11 @@ The repository publishes native plugin and marketplace manifests synchronized fr
   ```sh
   agy plugin validate . --strict
   ```
-  Install or symlink the repository into `~/.gemini/config/plugins/skills-ii` (see local checkout below). Avoid installing the five coordinated workflow skills into both `~/.gemini/config/plugins/skills-ii` (or `$CODEX_HOME/skills/`) and `~/.agents/skills/` so Antigravity and Codex do not discover duplicates.
+  Install or symlink the repository into `~/.gemini/config/plugins/skills-ii` (see local checkout below). Avoid installing the six packaged skills into both `~/.gemini/config/plugins/skills-ii` (or `$CODEX_HOME/skills/`) and `~/.agents/skills/` so Antigravity and Codex do not discover duplicates.
 
 ### 3. Local checkout / live development
 
-Use [install.py](scripts/install.py) to symlink (or `--mode copy`) the Antigravity plugin and the five coordinated workflow skills from a local checkout:
+Use [install.py](scripts/install.py) to symlink (or `--mode copy`) the Antigravity plugin and all six packaged skills from a local checkout:
 
 ```sh
 python3 scripts/install.py              # symlink Antigravity plugin + Claude & Codex skills

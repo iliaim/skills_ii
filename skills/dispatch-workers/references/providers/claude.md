@@ -31,7 +31,7 @@ SKILLS_II_BRIEF_EOF
 )
   claude -p --permission-mode acceptEdits \
     --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
-    "$brief" < /dev/null
+    -- "$brief" < /dev/null
 )
 ```
 
@@ -47,7 +47,7 @@ SKILLS_II_BRIEF_EOF
   claude -p --restricted --permission-mode plan \
     --disallowed-tools WebSearch,WebFetch \
     --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
-    "$brief" < /dev/null
+    -- "$brief" < /dev/null
 )
 ```
 
@@ -68,7 +68,7 @@ SKILLS_II_BRIEF_EOF
   cd "$empty_dir" && claude -p --restricted --permission-mode plan \
     --tools WebSearch,WebFetch \
     --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
-    "$question" < /dev/null
+    -- "$question" < /dev/null
 )
 ```
 
@@ -84,7 +84,7 @@ SKILLS_II_BRIEF_EOF
   claude -p --permission-mode plan \
     --disallowed-tools WebSearch,WebFetch \
     --strict-mcp-config --mcp-config '{"mcpServers":{}}' \
-    "$brief" < /dev/null
+    -- "$brief" < /dev/null
 )
 ```
 
@@ -105,7 +105,7 @@ SKILLS_II_BRIEF_EOF
 <literal follow-up>
 SKILLS_II_BRIEF_EOF
 )
-  claude -p --resume <session-id> "$followup" < /dev/null
+  claude -p --resume <session-id> -- "$followup" < /dev/null
 )
 ```
 

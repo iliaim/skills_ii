@@ -465,11 +465,19 @@ def test_tail_bytes_window_and_agy_turn_state_classification(tmp_path: Path):
     assert scan["window"] == "tail"
     assert scan["file_size_bytes"] == file_size
     assert scan["start_byte_offset"] == file_size - 2048
+    assert scan["line_range"] is None
+    assert scan["window_line_range"] == [1, scan["physical_lines"]]
     assert scan["complete"] is False
     assert scan["tail_complete"] is True
     assert scan["stable"] is True
     assert report["turn_state"] == "ended"
     assert report["turn_state_window"] == "tail"
+
+    # Full-file tail (start_byte_offset == 0) keeps file-absolute line_range and omits window_line_range
+    small_tail = run(log, backend="agy", tail_bytes=file_size + 1024)
+    assert small_tail["scan"]["start_byte_offset"] == 0
+    assert small_tail["scan"]["line_range"] == [1, small_tail["scan"]["physical_lines"]]
+    assert "window_line_range" not in small_tail["scan"]
 
     # Auto-tail activates when file_size > max_total_bytes and max_total_bytes >= DEFAULT_TAIL_BYTES
     big_log = tmp_path / "auto-tail.jsonl"

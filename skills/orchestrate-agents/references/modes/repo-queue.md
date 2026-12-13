@@ -11,7 +11,7 @@ Repo-queue mechanics for `.agents/orchestration.json` (`"mode": "repo-queue"` or
    - Rank ready issues by priority and parent-chain alignment with `direction.anchorIssue`.
 3. **Base premise check**: Inspect `git log` and base files to skip or close issues already resolved or duplicated by an open PR.
 4. **Single-writer claim & `track-work` exit codes**:
-   - Run `tracker.claimCommand` / `issue.mjs claim <N>` before spawning a worker (supporting `--owner-file` custody verification and `--release-only` cleanup when transferring or releasing a claim); serialize overlapping writers per code area or shared resource.
+   - Run `tracker.claimCommand` / `issue.mjs claim <N>` before spawning a worker (supporting `--owner-file` custody verification and `--release-only` when acquiring a protected claim requiring `--owner-file` for release; release custody without closing via `issue.mjs log <N> handoff "<text>" --claim-token <T> --state ready`); serialize overlapping writers per code area or shared resource.
    - Respect `track-work` exit codes strictly:
      - **`4`** (claim lost / already held) -> hold/skip immediately; never launch a duplicate writer.
      - **`6`** (incomplete proof or partial coverage) -> fail closed on admission or close; surface visibly on read.
@@ -78,4 +78,4 @@ If base advanced or conflict resolution changes the candidate, return the repair
   1. Confirm the merge commit on base (and observe `merge.publishCommand` / post-deploy smoke check if configured).
   2. In `track-work` repos: run `issue.mjs log <N> verified "<summary linking merged PR URL + #issuecomment- verdict URL>"` followed by `issue.mjs close <N> --done "<text>"` (or `--deferred-to <M>` when follow-up verification is explicitly deferred).
   3. In generic `github` repos: run `tracker.closeCommand` or close the issue with the merge SHA and verification proof.
-  4. Retire the maker session and remove its temporary worktree/branch only under separately granted lifecycle authority and the owning cleanup procedure (using `--release-only` if releasing custody without closing).
+  4. Retire the maker session and remove its temporary worktree/branch only under separately granted lifecycle authority and the owning cleanup procedure (using `issue.mjs log <N> handoff "<text>" --claim-token <T> --state ready` if releasing custody without closing).

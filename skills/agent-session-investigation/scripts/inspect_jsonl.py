@@ -461,13 +461,15 @@ def inspect(
         complete = reached_eof and stable
 
     byte_range = [start_offset + 1, start_offset + bytes_scanned] if bytes_scanned else [0, 0]
+    is_partial_tail = use_tail and start_offset > 0
+    window_lines = [1, physical_lines] if physical_lines else [0, 0]
     scan_dict: dict[str, Any] = {
         "window": "tail" if use_tail else "full",
         "file_size_bytes": before_fd.st_size,
         "start_byte_offset": start_offset,
         "physical_lines": physical_lines,
         "bytes": bytes_scanned,
-        "line_range": [1, physical_lines] if physical_lines else [0, 0],
+        "line_range": None if is_partial_tail else window_lines,
         "byte_range": byte_range,
         "parsed_records": parsed,
         "blank_lines": blank,
@@ -481,6 +483,8 @@ def inspect(
     }
     if use_tail:
         scan_dict["tail_complete"] = tail_complete
+        if is_partial_tail:
+            scan_dict["window_line_range"] = window_lines
 
     result: dict[str, Any] = {
         "backend": detected_backend,

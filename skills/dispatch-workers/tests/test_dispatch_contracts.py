@@ -130,6 +130,7 @@ def test_tier2_posix_unset_heredoc_safe_exec_and_cold_reviewer_profiles() -> Non
     assert "--mode plan" in agy_text
     assert "--sandbox" in agy_text
     assert "--output-format stream-json" in agy_text
+    assert '"-p=$brief"' in agy_text
     assert "--conversation" in agy_text
     assert "R0-soft" in agy_text
     assert "--strict-r0" in agy_text
@@ -138,6 +139,7 @@ def test_tier2_posix_unset_heredoc_safe_exec_and_cold_reviewer_profiles() -> Non
     assert "ANTHROPIC_API_KEY" in claude_text
     assert 'isolation: "worktree"' in claude_text
     assert '--strict-mcp-config --mcp-config \'{"mcpServers":{}}\'' in claude_text
+    assert '-- "$brief"' in claude_text
     assert "--permission-mode plan" in claude_text
     assert "--restricted" in claude_text
     assert "--disallowed-tools WebSearch,WebFetch" in claude_text
@@ -167,6 +169,8 @@ def test_tier2_posix_unset_heredoc_safe_exec_and_cold_reviewer_profiles() -> Non
     assert "label" in grok_text.lower()
     assert "XAI_API_KEY" in grok_text
     assert "unset XAI_API_KEY" in grok_text
+    assert '"--single=$brief"' in grok_text
+    assert "--permission-mode plan --disable-web-search" in grok_text
 
     # 5. Pre-resume safety cross-links to agent-communication references
     assert "../../../agent-communication/references/claude.md" in claude_text

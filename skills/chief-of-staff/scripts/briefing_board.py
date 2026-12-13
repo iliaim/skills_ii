@@ -59,7 +59,32 @@ _GITHUB_REMOTE_PATTERNS: tuple[re.Pattern[str], ...] = (
 _SHELL_META_RE = re.compile(r"[\s;|&$`<>()'\"\\\r\n\x00]")
 _TMP_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")  # nosec B108
 _CHIEF_NAMESPACES = ("skills-ii", "chief-of-staff")
+_GEMINI_ENV_VARS = ("AGY_GEMINI_ROOT", "GEMINI_ROOT", "GEMINI_HOME", "GEMINI_CLI_HOME")
+_GEMINI_BRAIN_PROFILES = ("antigravity", "antigravity-cli", "antigravity-ide")
+_DARWIN_SYS_LINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})  # nosec B108
 _STALE_CLAIM_STATES = frozenset({"quiet", "stale", "expired", "escalated", "abandoned"})
+_BLOCKED_REASON_EXACT = frozenset({
+    "waiting",
+    "invalid-wait-record",
+    "unknown-dependency",
+    "dependency-evidence-unknown",
+    "wait-target-unknown",
+})
+_SYSTEM_TRUSTED_BIN_DIRS = frozenset({
+    "/bin",
+    "/usr/bin",
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+    "/opt/local/bin",
+    "/snap/bin",
+})
+_SYSTEM_TRUSTED_BIN_PREFIXES = (
+    "/opt/homebrew/",
+    "/usr/local/",
+    "/nix/store/",
+    "/Library/",
+    "/Applications/",
+)
 
 
 def default_fleet_config_path(env: Mapping[str, str] | None = None) -> Path:
@@ -209,23 +234,88 @@ def parse_github_remote(url: str | None) -> str | None:
     return None
 
 
+def _norm_path(path_text: str) -> str:
+    return posixpath.normpath(path_text.replace("\\", "/"))
+
+
 def _is_under_dir(candidate: str, base_dir: str) -> bool:
-    base = posixpath.normpath(base_dir.replace("\\", "/")).rstrip("/")
-    cand = posixpath.normpath(candidate.replace("\\", "/"))
+    base = _norm_path(base_dir).rstrip("/")
+    cand = _norm_path(candidate)
     return bool(base) and (cand == base or cand.startswith(base + "/"))
 
 
-def _forbidden_skill_roots(env: Mapping[str, str], repo_roots: Sequence[Path]) -> list[str]:
+def _expand_home(raw: str, home: str) -> str:
+    if raw == "~":
+        return home
+    if raw.startswith("~/"):
+        return f"{home}/{raw[2:]}"
+    return raw
+
+
+def _env_abs_paths(env: Mapping[str, str], keys: Sequence[str], home: str) -> list[str]:
+    out: list[str] = []
+    for key in keys:
+        val = env.get(key, "").strip()
+        if not val or "\x00" in val or ".." in val.replace("\\", "/").split("/"):
+            continue
+        expanded = _norm_path(_expand_home(val, home))
+        if expanded.startswith("/") and expanded not in out:
+            out.append(expanded)
+    return out
+
+
+def _expand_variants(roots: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    for root in roots:
+        norm = _norm_path(root)
+        if norm not in out:
+            out.append(norm)
+        try:
+            p = Path(norm)
+            if p.exists():
+                real = _norm_path(str(p.resolve()))
+                if real not in out:
+                    out.append(real)
+        except OSError:
+            pass
+    return out
+
+
+def _gemini_roots(env: Mapping[str, str], home: str) -> list[str]:
+    roots: list[str] = [f"{home}/.gemini"]
+    for env_root in _env_abs_paths(env, _GEMINI_ENV_VARS, home):
+        for cand in (env_root, f"{env_root}/.gemini"):
+            norm = _norm_path(cand)
+            if norm not in roots:
+                roots.append(norm)
+    return roots
+
+
+def _has_unsafe_symlink(path: Path) -> bool:
+    abs_path = Path(os.path.abspath(os.fspath(path)))
+    for cur in list(reversed(abs_path.parents)) + [abs_path]:
+        try:
+            if cur.is_symlink():
+                if (
+                    cur != abs_path
+                    and sys.platform == "darwin"
+                    and cur in _DARWIN_SYS_LINKS
+                    and os.lstat(cur).st_uid == 0
+                ):
+                    continue
+                return True
+            if cur != abs_path and cur.exists() and not cur.is_dir():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _forbidden_skill_roots(env: Mapping[str, str], repo_roots: Sequence[Path] = ()) -> list[str]:
+    _ = repo_roots
     home = (env.get("HOME") or str(Path.home())).rstrip("/") or "/"
     roots: list[str] = list(_TMP_ROOTS)
-    for var in ("TMPDIR", "TMP", "TEMP"):
-        val = env.get(var, "").strip()
-        if val:
-            roots.append(val)
-            try:
-                roots.append(str(Path(val).resolve()))
-            except OSError:
-                pass
+    roots.extend(_env_abs_paths(env, ("TMPDIR", "TMP", "TEMP"), home))
     cfg_home = env.get("XDG_CONFIG_HOME", "").strip() or f"{home}/.config"
     state_home = env.get("XDG_STATE_HOME", "").strip() or f"{home}/.local/state"
     for ns in _CHIEF_NAMESPACES:
@@ -233,9 +323,21 @@ def _forbidden_skill_roots(env: Mapping[str, str], repo_roots: Sequence[Path]) -
         roots.append(f"{state_home}/{ns}")
         roots.append(f"{home}/.config/{ns}")
         roots.append(f"{home}/.local/state/{ns}")
-    for repo in repo_roots:
-        roots.append(str(Path(os.path.abspath(os.fspath(repo))) / ".agents" / "orchestration.json"))
-    return roots
+    for gemini_root in _gemini_roots(env, home):
+        for profile in _GEMINI_BRAIN_PROFILES:
+            roots.append(f"{gemini_root}/{profile}/brain")
+    return _expand_variants(roots)
+
+
+def _trusted_standard_skill_roots(env: Mapping[str, str], forbidden: Sequence[str]) -> list[str]:
+    home = (env.get("HOME") or str(Path.home())).rstrip("/") or "/"
+    gemini = _gemini_roots(env, home)
+    std_cands = (
+        [f"{g}/config/plugins" for g in gemini]
+        + [f"{home}/{p}" for p in (".claude/skills", ".codex/skills", ".agents/skills")]
+        + [f"{e}/skills" for e in _env_abs_paths(env, ("CLAUDE_CONFIG_DIR", "CODEX_HOME"), home)]
+    )
+    return [r for r in _expand_variants(std_cands) if not any(_is_under_dir(r, b) for b in forbidden)]
 
 
 def validate_track_work_skill_dir(
@@ -244,7 +346,7 @@ def validate_track_work_skill_dir(
     env: Mapping[str, str] | None = None,
     repo_roots: Sequence[Path] = (),
 ) -> tuple[Path, Path, Path]:
-    """Validate trackWork.skillDir and return (skill_dir, queue_script, issue_script) safely."""
+    """Validate trackWork.skillDir against trusted allowlist and return (skill_dir, queue_script, issue_script)."""
     if not isinstance(raw_skill_dir, (str, Path)):
         raise ValueError("trackWork.skillDir must be a string path")
     raw_text = os.fspath(raw_skill_dir).strip()
@@ -268,12 +370,48 @@ def validate_track_work_skill_dir(
         raise ValueError(f"trackWork.skillDir must be absolute or ~/...: {raw_text}")
 
     lexical = Path(os.path.abspath(expanded))
-    resolved = lexical.resolve()
+    lexical_norm = _norm_path(str(lexical))
+    try:
+        resolved = lexical.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"trackWork.skillDir does not exist or cannot be resolved: {lexical}") from exc
+    resolved_norm = _norm_path(str(resolved))
+
     forbidden = _forbidden_skill_roots(source_env, repo_roots)
-    for check_path in (str(lexical), str(resolved)):
+    for check_path in (lexical_norm, resolved_norm):
         for bad_root in forbidden:
             if _is_under_dir(check_path, bad_root):
                 raise ValueError(f"Refusing trackWork.skillDir under forbidden root: {bad_root}")
+
+    std_roots = _trusted_standard_skill_roots(source_env, forbidden)
+    in_std = any(
+        lexical_norm == f"{r}/track-work"
+        or (_is_under_dir(lexical_norm, r) and lexical_norm.endswith("/skills/track-work"))
+        for r in std_roots
+    )
+
+    in_repo = False
+    for repo in repo_roots:
+        repo_abs = Path(os.path.abspath(os.fspath(repo)))
+        repo_norm = _norm_path(str(repo_abs))
+        expected_repo_tw = f"{repo_norm}/.agents/skills/track-work"
+        if lexical_norm != expected_repo_tw:
+            continue
+        if any(_is_under_dir(repo_norm, bad) for bad in forbidden):
+            raise ValueError(f"Refusing repo-vendored trackWork.skillDir under forbidden root: {lexical}")
+        if (
+            repo_abs.is_symlink()
+            or (repo_abs / ".agents").is_symlink()
+            or (repo_abs / ".agents" / "skills").is_symlink()
+            or lexical.is_symlink()
+            or _has_unsafe_symlink(lexical)
+        ):
+            raise ValueError(f"Refusing symlink on repo-vendored trackWork.skillDir: {lexical}")
+        in_repo = True
+        break
+
+    if not (in_std or in_repo):
+        raise ValueError(f"Refusing trackWork.skillDir outside trusted allowlist: {lexical}")
 
     if not resolved.is_dir():
         raise ValueError(f"trackWork.skillDir is not a directory: {lexical}")
@@ -295,7 +433,43 @@ def validate_track_work_skill_dir(
     return resolved, queue_script, issue_script
 
 
-def _validate_binary_token(binary: Any, default: str) -> str:
+def _is_trusted_bin_dir(parent_dir: str, home: str) -> bool:
+    norm_parent = _norm_path(parent_dir)
+    home_exact = {
+        f"{home}/.local/bin",
+        f"{home}/bin",
+        f"{home}/.cargo/bin",
+        f"{home}/.volta/bin",
+        f"{home}/.asdf/shims",
+        f"{home}/.mise/shims",
+        f"{home}/.nodenv/shims",
+        f"{home}/.npm-global/bin",
+        f"{home}/.antigravity/antigravity/bin",
+    }
+    if norm_parent in _SYSTEM_TRUSTED_BIN_DIRS or norm_parent in home_exact:
+        return True
+    if norm_parent.endswith(("/bin", "/shims")):
+        home_prefixes = (
+            f"{home}/.nvm/",
+            f"{home}/.fnm/",
+            f"{home}/.nodenv/",
+            f"{home}/.asdf/",
+            f"{home}/.mise/",
+            f"{home}/.local/share/",
+            f"{home}/.antigravity/",
+        )
+        if any(norm_parent.startswith(pfx) for pfx in (*_SYSTEM_TRUSTED_BIN_PREFIXES, *home_prefixes)):
+            return True
+    return False
+
+
+def _validate_binary_token(
+    binary: Any,
+    default: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    repo_roots: Sequence[Path] = (),
+) -> str:
     if binary is None:
         return default
     if not isinstance(binary, str) or not binary.strip():
@@ -303,7 +477,42 @@ def _validate_binary_token(binary: Any, default: str) -> str:
     token = binary.strip()
     if _SHELL_META_RE.search(token):
         raise ValueError(f"Unsafe binary token: {token!r}")
-    return token
+    if ".." in token.replace("\\", "/").split("/"):
+        raise ValueError(f"Refusing traversal '..' in binary token: {token!r}")
+    if posixpath.basename(token) != default:
+        raise ValueError(f"Binary basename must equal {default!r}, got {token!r}")
+    if "/" not in token:
+        return token
+    if not token.startswith("/"):
+        raise ValueError(f"Binary path must be bare name or absolute path: {token!r}")
+
+    norm = _norm_path(token)
+    if posixpath.basename(norm) != default:
+        raise ValueError(f"Normalized binary basename must equal {default!r}, got {token!r}")
+    parent = posixpath.dirname(norm)
+    source_env = os.environ if env is None else env
+    home = (source_env.get("HOME") or str(Path.home())).rstrip("/") or "/"
+    forbidden = _forbidden_skill_roots(source_env, repo_roots)
+    repo_norms = _expand_variants([os.path.abspath(os.fspath(r)) for r in repo_roots])
+    blocked = [*forbidden, *repo_norms]
+
+    check_paths = [norm, parent]
+    try:
+        p = Path(norm)
+        if p.exists() or p.is_symlink():
+            real = _norm_path(str(p.resolve()))
+            check_paths.extend([real, posixpath.dirname(real)])
+    except OSError:
+        pass
+
+    for check in check_paths:
+        for bad_root in blocked:
+            if _is_under_dir(check, bad_root):
+                raise ValueError(f"Refusing binary under untrusted root {bad_root}: {token!r}")
+
+    if not _is_trusted_bin_dir(parent, home):
+        raise ValueError(f"Refusing binary outside trusted bin directories: {token!r}")
+    return norm
 
 
 def _run_readonly_cmd(
@@ -343,28 +552,35 @@ def _parse_worktrees(stdout: str) -> int:
     return sum(1 for line in stdout.splitlines() if line.startswith("worktree "))
 
 
+def _is_blocked_reason(reason: Any) -> bool:
+    text = str(reason).strip().lower()
+    return text in _BLOCKED_REASON_EXACT or text.startswith("dependency-open:") or "blocked" in text
+
+
+def _is_claim_stale(item: Mapping[str, Any]) -> bool:
+    state = str(item.get("state", "live")).strip().lower()
+    if state in _STALE_CLAIM_STATES:
+        return True
+    age = item.get("ageHours")
+    if isinstance(age, (int, float)) and not isinstance(age, bool) and age >= 24:
+        return True
+    return item.get("stale") is True or item.get("expired") is True
+
+
 def _has_stale_or_quiet_claims(
     queue_data: dict[str, Any] | None,
     claims_data: dict[str, Any] | None,
 ) -> bool:
     if isinstance(claims_data, dict):
         for item in claims_data.get("claims", []) or []:
-            if not isinstance(item, dict):
-                continue
-            state = str(item.get("state", "live")).strip().lower()
-            if state in _STALE_CLAIM_STATES or (state and state not in ("live", "active")):
-                return True
-            age = item.get("ageHours")
-            if isinstance(age, (int, float)) and not isinstance(age, bool) and age >= 24:
-                return True
-            if item.get("stale") is True:
+            if isinstance(item, dict) and _is_claim_stale(item):
                 return True
     if isinstance(queue_data, dict):
         for row in queue_data.get("rows", []) or []:
             if not isinstance(row, dict):
                 continue
             cstatus = str(row.get("claimStatus", "")).strip().lower()
-            if any(tok in cstatus for tok in ("stale", "expired", "quiet", "escalat")):
+            if any(tok in cstatus for tok in ("stale", "expired", "quiet", "escalat", "abandon")):
                 return True
             elig = row.get("eligibility")
             if isinstance(elig, dict) and elig.get("reviewDue") is True:
@@ -458,13 +674,17 @@ def _probe_repo(
     if use_track_work and tw_scripts is not None:
         _, queue_script, issue_script = tw_scripts
         try:
-            node_bin = _validate_binary_token(tw_cfg.get("nodeBinary"), "node")
+            node_bin = _validate_binary_token(tw_cfg.get("nodeBinary"), "node", env=env, repo_roots=repo_roots)
             q_timeout = _remaining(tracker_deadline, TRACKER_TIMEOUT_SECONDS)
             if q_timeout <= 0:
                 result["tracker"] = {"status": "timed_out", "timed_out": True, "mode": "track-work"}
                 return result
             # Exact 2 arguments after queue.mjs: --repo <O/R> (NEVER --json).
-            q_proc = _run_readonly_cmd([node_bin, str(queue_script), "--repo", repo_slug], timeout=q_timeout)
+            q_proc = _run_readonly_cmd(
+                [node_bin, str(queue_script), "--repo", repo_slug],
+                timeout=q_timeout,
+                cwd=repo_path,
+            )
             if q_proc.returncode not in (0, 6):
                 result["tracker"] = {
                     "status": "error",
@@ -490,6 +710,7 @@ def _probe_repo(
                     c_proc = _run_readonly_cmd(
                         [node_bin, str(issue_script), "claims", "--json", "--repo", repo_slug],
                         timeout=c_timeout,
+                        cwd=repo_path,
                     )
                 except subprocess.TimeoutExpired:
                     partial_coverage = True
@@ -523,14 +744,19 @@ def _probe_repo(
                         r_proc = _run_readonly_cmd(
                             [node_bin, str(issue_script), "report", "--claims-only", "--json", "--repo", repo_slug],
                             timeout=r_timeout,
+                            cwd=repo_path,
                         )
                     except subprocess.TimeoutExpired:
                         partial_coverage = True
                     else:
                         if r_proc.returncode in (0, 6) and r_proc.stdout.strip():
-                            claims_report = json.loads(r_proc.stdout)
-                            if r_proc.returncode == 6:
+                            try:
+                                claims_report = json.loads(r_proc.stdout)
+                            except json.JSONDecodeError:
                                 partial_coverage = True
+                            else:
+                                if r_proc.returncode == 6:
+                                    partial_coverage = True
                         elif r_proc.returncode not in (0, 6):
                             partial_coverage = True
 
@@ -614,7 +840,14 @@ def _probe_repo(
     return result
 
 
-def _probe_native_provider(name: str, cfg: dict[str, Any], deadline: float) -> dict[str, Any]:
+def _probe_native_provider(
+    name: str,
+    cfg: dict[str, Any],
+    deadline: float,
+    *,
+    env: Mapping[str, str] | None = None,
+    repo_roots: Sequence[Path] = (),
+) -> dict[str, Any]:
     cap = cfg.get("workerCap")
     entry: dict[str, Any] = {
         "provider": name,
@@ -625,7 +858,7 @@ def _probe_native_provider(name: str, cfg: dict[str, Any], deadline: float) -> d
     if not entry["enabled"]:
         return entry
     try:
-        binary = _validate_binary_token(cfg.get("binary"), name)
+        binary = _validate_binary_token(cfg.get("binary"), name, env=env, repo_roots=repo_roots)
     except ValueError as exc:
         entry["status"] = "error"
         entry["error"] = str(exc)
@@ -789,7 +1022,14 @@ def collect_briefing(
             futures[fut] = ("repo", f"{idx}:{repo_key}")
         for name, cfg in providers_cfg.items():
             if isinstance(cfg, dict):
-                fut = pool.submit(_probe_native_provider, str(name), cfg, deadline)
+                fut = pool.submit(
+                    _probe_native_provider,
+                    str(name),
+                    cfg,
+                    deadline,
+                    env=source_env,
+                    repo_roots=roots,
+                )
                 futures[fut] = ("provider", str(name))
 
         done, not_done = concurrent.futures.wait(
@@ -973,26 +1213,37 @@ def collect_briefing(
                     continue
                 num = row.get("number")
                 title = str(row.get("title", ""))
-                labels = [str(lb).lower() for lb in (row.get("labels") or [])]
+                labels = [str(lb).strip().lower() for lb in (row.get("labels") or [])]
                 elig = row.get("eligibility") if isinstance(row.get("eligibility"), dict) else {}
                 reasons = elig.get("reasons") or []
-                if title.lower().startswith("decide:") or "decide" in labels or "type:decision" in labels:
+                reason_strs = [str(r).strip().lower() for r in reasons]
+                if (
+                    title.lower().startswith("decide:")
+                    or "needs:owner" in labels
+                    or "owner-needed" in reason_strs
+                    or "decide" in labels
+                    or "type:decision" in labels
+                ):
                     item = {"repo": label, "issue": num, "title": title, "stale": is_stale_repo}
                     decisions_needed.append(item)
                     attention.append({"title": f"[{label}#{num}] {title}", "severity": "high", "stale": is_stale_repo})
                 elif elig.get("reviewDue"):
                     decisions_needed.append({"repo": label, "issue": num, "title": f"Review due: {title}", "stale": is_stale_repo})
-                elif any("blocked" in str(r).lower() for r in reasons):
+                elif any(_is_blocked_reason(r) for r in reasons):
                     blocked_items.append({"repo": label, "issue": num, "title": title, "reasons": reasons, "stale": is_stale_repo})
 
+            surfaced_stale_issues: set[Any] = set()
             claims_list = (tracker.get("claims") or {}).get("claims") or []
             for cl in claims_list:
                 if not isinstance(cl, dict):
                     continue
+                c_num = cl.get("number")
+                c_title = str(cl.get("title", ""))
+                c_state = str(cl.get("state", "live")).strip().lower()
                 c_item = {
                     "repo": label,
-                    "issue": cl.get("number"),
-                    "title": cl.get("title", ""),
+                    "issue": c_num,
+                    "title": c_title,
                     "identity": cl.get("identity", ""),
                     "state": cl.get("state", "live"),
                     "stale": is_stale_repo,
@@ -1000,12 +1251,32 @@ def collect_briefing(
                 in_flight.append(c_item)
                 repo_node["children"].append(
                     {
-                        "name": f"#{cl.get('number')} ({cl.get('identity', 'claimed')})",
+                        "name": f"#{c_num} ({cl.get('identity', 'claimed')})",
                         "role": "worker",
-                        "status": "running" if cl.get("state") == "live" else "waiting",
+                        "status": "running" if c_state in ("live", "active") else "waiting",
                         "provider": (cl.get("fields") or {}).get("provider", ""),
                     }
                 )
+                if _is_claim_stale(cl):
+                    surfaced_stale_issues.add(c_num)
+                    claim_label = c_state or "stale"
+                    summary = f"Claim {claim_label}: {c_title}" if c_title else f"Claim {claim_label}"
+                    attention.append({"title": f"[{label}#{c_num}] {summary}", "severity": "warn", "stale": is_stale_repo})
+                    blocked_items.append({"repo": label, "issue": c_num, "title": summary, "stale": is_stale_repo})
+
+            claims_report = tracker.get("claimsReport")
+            if isinstance(claims_report, dict):
+                for quiet_item in claims_report.get("claimedButQuiet") or []:
+                    if not isinstance(quiet_item, dict):
+                        continue
+                    q_num = quiet_item.get("number")
+                    if q_num in surfaced_stale_issues:
+                        continue
+                    surfaced_stale_issues.add(q_num)
+                    q_title = str(quiet_item.get("title", "")).strip()
+                    summary = f"Claimed but quiet: {q_title}" if q_title else "Claimed but quiet"
+                    attention.append({"title": f"[{label}#{q_num}] {summary}", "severity": "warn", "stale": is_stale_repo})
+                    blocked_items.append({"repo": label, "issue": q_num, "title": summary, "stale": is_stale_repo})
         elif t_mode == "github":
             for iss in tracker.get("issues") or []:
                 if not isinstance(iss, dict):

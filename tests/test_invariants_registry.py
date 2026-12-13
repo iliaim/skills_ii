@@ -7,7 +7,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REGISTRY_PATH = REPO_ROOT / "tests" / "invariants_registry.json"
-EXPECTED_SKILLS = [
+CORE_WORKFLOW_SKILLS = [
     "agent-communication",
     "agent-session-investigation",
     "chief-of-staff",
@@ -157,8 +157,8 @@ def test_invariants_registry_schema_unique_ids_and_existing_owners() -> None:
 def test_skill_frontmatter_and_upper_token_ceiling() -> None:
     skills_dir = REPO_ROOT / "skills"
     discovered = sorted(entry.name for entry in skills_dir.iterdir() if entry.is_dir())
-    assert set(EXPECTED_SKILLS).issubset(discovered)
-    assert set(discovered) - set(EXPECTED_SKILLS) <= {"agent-skills-refactoring"}
+    assert set(CORE_WORKFLOW_SKILLS).issubset(discovered)
+    assert set(discovered) - set(CORE_WORKFLOW_SKILLS) == {"agent-skills-refactoring"}
 
     for skill_name in discovered:
         skill_md = skills_dir / skill_name / "SKILL.md"
@@ -203,10 +203,12 @@ def test_reference_hop_depth_at_most_two(tmp_path: Path) -> None:
     assert sample_hops[Path("references/orphan.md")] is None
     assert Path("research/archive.md") not in sample_hops
 
-    # Verify all 5 canonical skills' references/**/*.md are reachable in <= 2 hops.
+    # Verify all discovered skills' references/**/*.md (including agent-skills-refactoring) are reachable in <= 2 hops.
+    skills_dir = REPO_ROOT / "skills"
+    discovered = sorted(entry.name for entry in skills_dir.iterdir() if entry.is_dir())
     violations: list[str] = []
-    for skill_name in EXPECTED_SKILLS:
-        skill_dir = REPO_ROOT / "skills" / skill_name
+    for skill_name in discovered:
+        skill_dir = skills_dir / skill_name
         hops = compute_reference_hops(skill_dir)
         for rel_ref, depth in hops.items():
             if depth is None:

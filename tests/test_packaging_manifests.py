@@ -23,6 +23,7 @@ WAKE_HOOKS_MD = REPO_ROOT / "skills" / "chief-of-staff" / "references" / "wake-h
 EXPECTED_SKILLS = [
     "agent-communication",
     "agent-session-investigation",
+    "agent-skills-refactoring",
     "chief-of-staff",
     "dispatch-workers",
     "orchestrate-agents",
@@ -126,8 +127,7 @@ def _run_shell_hook(
 def test_canonical_skills_and_no_legacy_refs() -> None:
     skills_dir = REPO_ROOT / "skills"
     actual = sorted(d.name for d in skills_dir.iterdir() if d.is_dir())
-    assert set(EXPECTED_SKILLS).issubset(actual)
-    assert set(actual) - set(EXPECTED_SKILLS) <= {"agent-skills-refactoring"}
+    assert actual == EXPECTED_SKILLS
     for name in actual:
         assert (skills_dir / name / "SKILL.md").is_file()
 
@@ -582,6 +582,11 @@ def test_install_script_env_vars_and_check_failure_modes(tmp_path: Path) -> None
     (home_with_dot_gemini / ".gemini").mkdir(parents=True)
     dirs2 = install_mod.default_provider_dirs({"GEMINI_HOME": str(home_with_dot_gemini)})
     assert dirs2["antigravity"] == home_with_dot_gemini / ".gemini" / "config" / "plugins"
+
+    # GEMINI_CLI_HOME is honored with parity across install.py and chief-of-staff scripts.
+    cli_gem = tmp_path / "cli-gemini"
+    dirs3 = install_mod.default_provider_dirs({"GEMINI_CLI_HOME": str(cli_gem)})
+    assert dirs3["antigravity"] == cli_gem / "config" / "plugins"
 
     # End-to-end subprocess honors env vars.
     res = _run_install(

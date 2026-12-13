@@ -7,7 +7,7 @@
     {
       "name": "skills-ii",
       "version": "1.0.0",
-      "description": "Multi-agent workflow skills for executive coordination, repository queue and task-graph orchestration, worker dispatch, cross-provider agent communication, and read-only session forensics.",
+      "description": "Six portable Agent Skills: five coordinated multi-agent workflow skills (executive coordination, orchestration, dispatch, communication, and session forensics) plus standalone agent-skills-refactoring.",
       "source": {
         "source": "local",
         "path": "./"

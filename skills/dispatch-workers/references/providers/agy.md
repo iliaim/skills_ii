@@ -37,7 +37,7 @@ Before launching any non-plan `agy` worker that can edit files or run shell comm
 <literal worker brief>
 SKILLS_II_BRIEF_EOF
 )
-  agy -p "$brief" --output-format stream-json < /dev/null
+  agy --output-format stream-json "-p=$brief" < /dev/null
 )
 ```
 
@@ -54,7 +54,7 @@ SKILLS_II_BRIEF_EOF
 <literal review brief>
 SKILLS_II_BRIEF_EOF
 )
-  agy -p "$brief" --mode plan --sandbox --output-format stream-json < /dev/null
+  agy --mode plan --sandbox --output-format stream-json "-p=$brief" < /dev/null
 )
 ```
 
@@ -65,6 +65,15 @@ SKILLS_II_BRIEF_EOF
 (
   unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI AGY_ADC_AUTH SKILLS_II_ROLE
   agy --conversation <id>
+)
+# or non-interactive single-turn follow-up:
+(
+  unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI AGY_ADC_AUTH SKILLS_II_ROLE
+  followup=$(cat <<'SKILLS_II_BRIEF_EOF'
+<literal follow-up>
+SKILLS_II_BRIEF_EOF
+)
+  agy --conversation <id> "-p=$followup" < /dev/null
 )
 ```
 

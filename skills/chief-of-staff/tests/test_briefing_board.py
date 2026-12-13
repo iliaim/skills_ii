@@ -239,15 +239,75 @@ def test_parse_github_remote_and_skill_dir_validation(non_tmp_dir: Path) -> None
     with pytest.raises(ValueError, match="forbidden"):
         board.validate_track_work_skill_dir(str(chief_tw), env=env)
 
-    # Reject leaf .mjs symlink
+    # Reject under Gemini brain roots (default and env var variants)
+    for brain_tw, brain_env in (
+        (fake_home / ".gemini" / "antigravity" / "brain" / "conv-1" / "track-work", env),
+        (fake_home / ".gemini" / "antigravity-cli" / "brain" / "conv-2" / "track-work", env),
+        (fake_home / ".gemini" / "antigravity-ide" / "brain" / "conv-3" / "track-work", env),
+        (tmp_path / "custom-gem" / "antigravity" / "brain" / "conv-4" / "track-work", {**env, "AGY_GEMINI_ROOT": str(tmp_path / "custom-gem")}),
+        (tmp_path / "custom-gem-cli" / "antigravity-cli" / "brain" / "conv-5" / "track-work", {**env, "GEMINI_CLI_HOME": str(tmp_path / "custom-gem-cli")}),
+    ):
+        (brain_tw / "scripts").mkdir(parents=True)
+        (brain_tw / "scripts" / "queue.mjs").write_text("// q\n", encoding="utf-8")
+        (brain_tw / "scripts" / "issue.mjs").write_text("// i\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="forbidden"):
+            board.validate_track_work_skill_dir(str(brain_tw), env=brain_env)
+
+    # Reject path outside trusted allowlist (arbitrary dir or wrong skill basename)
+    arbitrary_tw = fake_home / "random-dir" / "track-work"
+    (arbitrary_tw / "scripts").mkdir(parents=True)
+    (arbitrary_tw / "scripts" / "queue.mjs").write_text("// q\n", encoding="utf-8")
+    (arbitrary_tw / "scripts" / "issue.mjs").write_text("// i\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="allowlist"):
+        board.validate_track_work_skill_dir(str(arbitrary_tw), env=env)
+
+    # Accept verified non-symlink <repo>/.agents/skills/track-work, reject symlinked variant
+    good_repo = tmp_path / "good-repo"
+    repo_tw = good_repo / ".agents" / "skills" / "track-work"
+    (repo_tw / "scripts").mkdir(parents=True)
+    (repo_tw / "scripts" / "queue.mjs").write_text("// q\n", encoding="utf-8")
+    (repo_tw / "scripts" / "issue.mjs").write_text("// i\n", encoding="utf-8")
+    res_repo_tw, _, _ = board.validate_track_work_skill_dir(str(repo_tw), env=env, repo_roots=[good_repo])
+    assert res_repo_tw == repo_tw.resolve()
+
+    sym_repo = tmp_path / "sym-repo"
+    (sym_repo / ".agents" / "skills").mkdir(parents=True)
+    (sym_repo / ".agents" / "skills" / "track-work").symlink_to(tw, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        board.validate_track_work_skill_dir(str(sym_repo / ".agents" / "skills" / "track-work"), env=env, repo_roots=[sym_repo])
+
+    # Reject leaf .mjs symlink inside an allowlisted standard install root
     real_evil = tmp_path / "evil.mjs"
     real_evil.write_text("// evil\n", encoding="utf-8")
-    sym_tw = fake_home / ".agents" / "skills" / "tw-sym"
+    sym_tw = fake_home / ".claude" / "skills" / "track-work"
     (sym_tw / "scripts").mkdir(parents=True)
     (sym_tw / "scripts" / "queue.mjs").symlink_to(real_evil)
     (sym_tw / "scripts" / "issue.mjs").write_text("// i\n", encoding="utf-8")
     with pytest.raises(ValueError, match="symlink"):
         board.validate_track_work_skill_dir(str(sym_tw), env=env)
+
+    # _validate_binary_token: allow bare expected names and trusted bin dirs; reject mismatch/traversal/untrusted
+    assert board._validate_binary_token("node", "node", env=env) == "node"
+    assert board._validate_binary_token("/usr/bin/node", "node", env=env) == "/usr/bin/node"
+    assert board._validate_binary_token("/opt/homebrew/bin/claude", "claude", env=env) == "/opt/homebrew/bin/claude"
+    assert board._validate_binary_token(f"{fake_home}/.local/bin/agy", "agy", env=env) == f"{fake_home}/.local/bin/agy"
+    assert board._validate_binary_token(f"{fake_home}/.nvm/versions/node/v22.0.0/bin/node", "node", env=env) == f"{fake_home}/.nvm/versions/node/v22.0.0/bin/node"
+
+    for bad_bin, expected in (
+        ("/bin/sh", "codex"),
+        ("/usr/bin/python3", "node"),
+        ("./node", "node"),
+        ("/usr/bin/../bin/node", "node"),
+        ("/tmp/node", "node"),  # nosec B108
+        (f"{fake_tmp}/bin/node", "node"),
+        (f"{fake_home}/.config/skills-ii/node", "node"),
+        (f"{fake_home}/.local/state/skills-ii/bin/claude", "claude"),
+        (f"{fake_home}/.gemini/antigravity/brain/conv-1/codex", "codex"),
+        (f"{good_repo}/bin/node", "node"),
+        (f"{fake_home}/random-dir/node", "node"),
+    ):
+        with pytest.raises(ValueError):
+            board._validate_binary_token(bad_bin, expected, env=env, repo_roots=[good_repo])
 
 
 def _setup_tw_env(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path, dict[str, str]]:
@@ -309,6 +369,7 @@ def test_collect_track_work_exit0_exit6_and_conditional_stale_report(
     )
 
     calls: list[list[str]] = []
+    tw_cwds: list[Path | None] = []
     secret_tok = "ghp_" + ("9" * 24)
 
     def mock_run_exit0(argv, *, timeout, cwd=None):
@@ -321,6 +382,7 @@ def test_collect_track_work_exit0_exit6_and_conditional_stale_report(
         if cmd[0] == "git" and "remote" in cmd:
             return _fake_completed(cmd, stdout=f"{_GH_SSH}:acme/demo.git\n")
         if cmd[0] == "node" and cmd[1].endswith("queue.mjs"):
+            tw_cwds.append(cwd)
             # Assert exact 2 args after script, NEVER --json
             assert cmd[2:] == ["--repo", "acme/demo"]
             return _fake_completed(
@@ -331,17 +393,25 @@ def test_collect_track_work_exit0_exit6_and_conditional_stale_report(
                         "coverage": "complete",
                         "rows": [
                             {"number": 7, "title": f"Decide: ship key {secret_tok}", "labels": ["type:decision"], "eligibility": {"eligible": False, "reasons": [], "reviewDue": False}},
+                            {"number": 8, "title": "Choose auth provider", "labels": ["needs:owner"], "eligibility": {"eligible": False, "reasons": ["owner-needed"], "reviewDue": False}},
+                            {"number": 9, "title": "Blocked on dep", "labels": [], "eligibility": {"eligible": False, "reasons": ["dependency-open:#4"], "reviewDue": False}},
+                            {"number": 10, "title": "Waiting on upstream", "labels": [], "eligibility": {"eligible": False, "reasons": ["waiting"], "reviewDue": False}},
+                            {"number": 11, "title": "Bad wait metadata", "labels": [], "eligibility": {"eligible": False, "reasons": ["invalid-wait-record"], "reviewDue": False}},
                         ],
                     }
                 ),
                 returncode=0,
             )
         if cmd[0] == "node" and cmd[1].endswith("issue.mjs") and cmd[2] == "claims":
+            tw_cwds.append(cwd)
             return _fake_completed(
                 cmd,
                 stdout=json.dumps(
                     {
-                        "claims": [{"number": 12, "title": "Build feature", "identity": "worker-1", "state": "live", "ageHours": 1}],
+                        "claims": [
+                            {"number": 12, "title": "Build feature", "identity": "worker-1", "state": "live", "ageHours": 1},
+                            {"number": 13, "title": "Idle worker", "identity": "worker-2", "state": "idle", "ageHours": 2},
+                        ],
                         "coverage": {"complete": True},
                     }
                 ),
@@ -363,7 +433,11 @@ def test_collect_track_work_exit0_exit6_and_conditional_stale_report(
     assert state["partialCoverage"] is False
     assert state["stale"] is False
     assert state["repos"][0]["tracker"]["mode"] == "track-work"
-    assert not any("report" in c for c in calls), "report --claims-only should not run when all claims are live"
+    assert tw_cwds == [Path(os.path.abspath(os.fspath(repo))), Path(os.path.abspath(os.fspath(repo)))]
+    assert not any("report" in c for c in calls), "report --claims-only should not run when claims are live/idle"
+    assert any(d.get("issue") == 8 for d in state["decisions"]), "needs:owner / owner-needed should surface as decision"
+    blocked_nums = {b.get("issue") for b in state["blocked"]}
+    assert {9, 10, 11}.issubset(blocked_nums), f"Real track-work blocked reasons missing: {state['blocked']}"
     md = board.render_markdown(state)
     assert secret_tok not in md
     assert "[REDACTED_GH_TOKEN]" in md
@@ -373,6 +447,7 @@ def test_collect_track_work_exit0_exit6_and_conditional_stale_report(
 
     # Now test exit 6 (partial coverage) + stale claim triggering report --claims-only
     calls.clear()
+    tw_cwds.clear()
 
     def mock_run_exit6_stale(argv, *, timeout, cwd=None):
         cmd = list(argv)
@@ -384,6 +459,7 @@ def test_collect_track_work_exit0_exit6_and_conditional_stale_report(
         if cmd[0] == "git" and "remote" in cmd:
             return _fake_completed(cmd, stdout="https://github.com/acme/demo.git\n")
         if cmd[0] == "node" and cmd[1].endswith("queue.mjs"):
+            tw_cwds.append(cwd)
             assert cmd[2:] == ["--repo", "acme/demo"]
             return _fake_completed(
                 cmd,
@@ -391,6 +467,7 @@ def test_collect_track_work_exit0_exit6_and_conditional_stale_report(
                 returncode=6,
             )
         if cmd[0] == "node" and cmd[1].endswith("issue.mjs") and cmd[2] == "claims":
+            tw_cwds.append(cwd)
             return _fake_completed(
                 cmd,
                 stdout=json.dumps(
@@ -402,10 +479,11 @@ def test_collect_track_work_exit0_exit6_and_conditional_stale_report(
                 returncode=0,
             )
         if cmd[0] == "node" and cmd[1].endswith("issue.mjs") and cmd[2] == "report":
+            tw_cwds.append(cwd)
             assert cmd[2:] == ["report", "--claims-only", "--json", "--repo", "acme/demo"]
             return _fake_completed(
                 cmd,
-                stdout=json.dumps({"auditScope": "quiet-claims", "claimedButQuiet": [{"number": 15}]}),
+                stdout=json.dumps({"auditScope": "quiet-claims", "claimedButQuiet": [{"number": 15}, {"number": 16, "title": "Silent claim"}]}),
                 returncode=0,
             )
         if cmd[0] == "codex":
@@ -420,14 +498,42 @@ def test_collect_track_work_exit0_exit6_and_conditional_stale_report(
         cache_path=cache_path,
         env=env,
     )
+    assert tw_cwds == [Path(os.path.abspath(os.fspath(repo)))] * 3
     assert state6["partialCoverage"] is True
     assert state6["repos"][0]["tracker"]["partialCoverage"] is True
-    assert state6["repos"][0]["tracker"]["claimsReport"]["claimedButQuiet"] == [{"number": 15}]
+    assert state6["repos"][0]["tracker"]["claimsReport"]["claimedButQuiet"] == [{"number": 15}, {"number": 16, "title": "Silent claim"}]
     assert any("[partial coverage]" in item["title"] for item in state6["attention"])
+    assert any("#15]" in item["title"] for item in state6["attention"])
+    assert any("#16]" in item["title"] for item in state6["attention"])
+    assert {15, 16}.issubset({b.get("issue") for b in state6["blocked"]})
     assert "[partial coverage]" in board.render_markdown(state6)
     snap = tmp_path / "partial.html"
     board.write_snapshot(snap, state6)
     assert "[partial coverage]" in snap.read_text(encoding="utf-8")
+
+    # Malformed JSON from secondary report --claims-only degrades to partialCoverage without failing tracker probe
+    def mock_run_bad_report_json(argv, *, timeout, cwd=None):
+        cmd = list(argv)
+        if cmd[0] == "node" and cmd[1].endswith("queue.mjs"):
+            return _fake_completed(cmd, stdout=json.dumps({"repo": "acme/demo", "coverage": "complete", "rows": []}), returncode=0)
+        if cmd[0] == "node" and cmd[1].endswith("issue.mjs") and cmd[2] == "report":
+            return _fake_completed(cmd, stdout="{not-json", returncode=0)
+        return mock_run_exit6_stale(argv, timeout=timeout, cwd=cwd)
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", mock_run_bad_report_json)
+    state_bad_report = board.collect_briefing(
+        [repo],
+        fleet_config_path=fleet_path,
+        journal_path=journal_path,
+        cache_path=cache_path,
+        env=env,
+    )
+    assert state_bad_report["repos"][0]["tracker"]["status"] == "partial"
+    assert state_bad_report["partialCoverage"] is True
+    assert state_bad_report["repos"][0]["tracker"]["claimsReport"] is None
+
+    # Restore mock_run_exit6_stale for tight budget check
+    monkeypatch.setattr(board, "_run_readonly_cmd", mock_run_exit6_stale)
 
     # When remaining budget is below 2.0s threshold, skip report --claims-only
     calls.clear()

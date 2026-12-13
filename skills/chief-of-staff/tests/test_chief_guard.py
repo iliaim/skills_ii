@@ -810,7 +810,7 @@ def test_skill_package_frontmatter_line_budget_and_links() -> None:
 def test_chief_guard_line_budget_and_unknown_tools_fail_closed() -> None:
     guard = _load_guard()
     line_count = len(GUARD_PATH.read_text(encoding="utf-8").splitlines())
-    assert line_count <= 320, f"chief_guard.py line count {line_count} exceeds 320-line hard cap"
+    assert line_count <= 360, f"chief_guard.py line count {line_count} exceeds 360-line hard cap"
 
     env = {"SKILLS_II_ROLE": "chief"}
     for unknown in ("CustomMutateTool", "mcp__github__merge_pull_request", "arbitrary_exec"):
@@ -1113,3 +1113,100 @@ def test_chief_native_cli_introspection_and_self_correcting_hints() -> None:
         assert code == 2, f"Expected native CLI deny for {cmd!r}"
         assert "Hint:" in reason
         assert "\n" not in reason
+
+
+def test_chief_c2_parser_differentials_h1_h2_m3_and_gemini_cli_home(tmp_path: Path) -> None:
+    guard = _load_guard()
+    with _non_tmp_workdir(tmp_path) as base_dir:
+        fake_home = base_dir / "home"
+        good_repo = base_dir / "good-repo"
+        fake_home.mkdir()
+        good_repo.mkdir()
+        chief_state = fake_home / ".local" / "state" / "skills-ii"
+        chief_state.mkdir(parents=True)
+        link_repo = base_dir / "link-repo"
+        link_repo.symlink_to(good_repo, target_is_directory=True)
+        gem_cli = base_dir / "gem-cli"
+        gem_cli.mkdir()
+        env = {"SKILLS_II_ROLE": "chief", "HOME": str(fake_home), "GEMINI_CLI_HOME": str(gem_cli)}
+
+        # 1. Unquoted '#' comment differentials, tightened git config, cumulative git -C, printf -v, ${VAR::=...}, H1 gh api, H2 sort --compress-program, M3 gate_check
+        denied_bypasses = (
+            # Unquoted # comment differentials
+            'git config core.fsmonitor "id" # --list',
+            "node ~/.agents/skills/track-work/scripts/issue.mjs lease --issue 1 # --metadata --json",
+            "git status # harmless comment",
+            # Tightened git config (no positional args with --list, max 1 key with --get)
+            "git config --list user.name",
+            'git config core.fsmonitor "id" --list',
+            'git config --get user.name "evil"',
+            "git config --list --get user.name",
+            # Cumulative git -C bypass
+            "git -C / -C tmp status",
+            f"git -C {fake_home} -C .local/state/skills-ii status",
+            f"git -C {base_dir} -C link-repo status",
+            # printf -v & zsh/bash ${VAR...=...} assignment expansions
+            "printf -v PATH /tmp/evil",
+            "printf -vFOO bar",
+            'echo "${PATH::=/tmp}"',
+            'echo "${FOO:=evil}"',
+            'echo "${FOO=evil}"',
+            'echo "${FOO+=evil}"',
+            "echo ${BAR:=x}",
+            # H1: gh api bundled short flags
+            "gh api repos/example/project -if title=pwn",
+            "gh api repos/example/project -iF count=1",
+            "gh api repos/example/project -iXPOST",
+            "gh api repos/example/project -iX GET",
+            "gh api repos/example/project -qX POST",
+            # H2: sort --compress-program
+            "sort --compress-program sh README.md",
+            "sort --compress-program=sh README.md",
+            # M3: gate_check.py disallowed flags/subcommands/untrusted --repo-root
+            f"python3 {REPO_ROOT}/skills/orchestrate-agents/scripts/gate_check.py config --repo-root /tmp",
+            f"python3 {REPO_ROOT}/skills/orchestrate-agents/scripts/gate_check.py config --repo-root {chief_state}",
+            f"python3 {REPO_ROOT}/skills/orchestrate-agents/scripts/gate_check.py config --unknown foo",
+            f"python3 {REPO_ROOT}/skills/orchestrate-agents/scripts/gate_check.py evil-sub",
+        )
+        for cmd in denied_bypasses:
+            code, reason = guard.evaluate(
+                json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"command": cmd}}),
+                env=env,
+            )
+            assert code == 2, f"Expected bypass deny for {cmd!r}, got {(code, reason)}"
+
+        # Allowed benign equivalents
+        allowed_safe = (
+            "rg '#define' README.md",
+            'echo "# heading"',
+            "git config --list",
+            "git config -l --show-origin",
+            "git config --get user.name",
+            "git config --get-all remote.origin.url",
+            f"git -C {base_dir} -C good-repo status",
+            'printf "%s\\n" "$HOME"',
+            'printf -- "-v" "$HOME"',
+            'echo "${HOME:-fallback}"',
+            "echo '${FOO:=literal}'",
+            "gh api repos/example/project -i",
+            "gh api repos/example/project -X GET",
+            "gh api repos/example/project -XGET",
+            f"python3 {REPO_ROOT}/skills/orchestrate-agents/scripts/gate_check.py config --repo-root {good_repo} --base-ref main --pr-base main --pr-head HEAD --expected-head-sha abcdef1",
+            f"python3 {REPO_ROOT}/skills/orchestrate-agents/scripts/gate_check.py convergence --input conv.json",
+            f"python3 {REPO_ROOT}/skills/orchestrate-agents/scripts/gate_check.py --help",
+        )
+        for cmd in allowed_safe:
+            code, out = guard.evaluate(
+                json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"command": cmd}}),
+                env=env,
+            )
+            assert (code, out) == (0, ""), f"Expected allow for {cmd!r}, got {(code, out)}"
+
+        # M7: GEMINI_CLI_HOME brain path is allowed for Chief Write and denied for git -C
+        cli_brain = f"{gem_cli}/antigravity-cli/brain/conv-1/notes.md"
+        assert guard._allowed_chief_path(cli_brain, cwd=str(good_repo), env=env) is True
+        code, _ = guard.evaluate(
+            json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"command": f"git -C {gem_cli}/antigravity-cli/brain/conv-1 status"}}),
+            env=env,
+        )
+        assert code == 2

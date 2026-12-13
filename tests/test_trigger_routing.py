@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 CASES_PATH = REPO_ROOT / "tests" / "trigger_routing_cases.json"
 SKILLS_DIR = REPO_ROOT / "skills"
 
-EXPECTED_SKILLS_II = (
+CORE_WORKFLOW_SKILLS = (
     "agent-communication",
     "agent-session-investigation",
     "chief-of-staff",
@@ -232,12 +232,12 @@ def test_trigger_routing_dataset_schema_balance_and_uniqueness() -> None:
     payload = load_trigger_routing_cases(CASES_PATH)
     cases = payload["cases"]
 
-    assert tuple(sorted(payload["skills_ii_skills"])) == EXPECTED_SKILLS_II
+    assert tuple(sorted(payload["skills_ii_skills"])) == CORE_WORKFLOW_SKILLS
     assert tuple(sorted(payload["external_boundary_skills"])) == EXTERNAL_BOUNDARY_SKILLS
     assert len(cases) >= 25, f"Expected >= 25 routing cases, found {len(cases)}"
 
     counts = Counter(case["expected_skill"] for case in cases)
-    for skill in EXPECTED_SKILLS_II:
+    for skill in CORE_WORKFLOW_SKILLS:
         assert counts[skill] >= 3, f"Expected >= 3 cases for {skill}, got {counts[skill]}"
 
     negative_and_external = [case for case in cases if case["category"] in {"external_boundary", "non_trigger"}]
@@ -268,7 +268,7 @@ def test_loader_rejects_non_standard_json_and_schema_errors(tmp_path: Path) -> N
         json.dumps(
             {
                 "schema_version": 1,
-                "skills_ii_skills": list(EXPECTED_SKILLS_II),
+                "skills_ii_skills": list(CORE_WORKFLOW_SKILLS),
                 "external_boundary_skills": list(EXTERNAL_BOUNDARY_SKILLS),
                 "cases": [
                     {
@@ -290,9 +290,9 @@ def test_loader_rejects_non_standard_json_and_schema_errors(tmp_path: Path) -> N
 
 def test_skill_frontmatter_description_discipline_and_boundaries() -> None:
     frontmatters = load_skill_frontmatters(REPO_ROOT)
-    assert set(EXPECTED_SKILLS_II).issubset(frontmatters)
-    assert set(frontmatters) - set(EXPECTED_SKILLS_II) <= {"agent-skills-refactoring"}
-    core_frontmatters = {name: frontmatters[name] for name in EXPECTED_SKILLS_II}
+    assert set(CORE_WORKFLOW_SKILLS).issubset(frontmatters)
+    assert set(frontmatters) - set(CORE_WORKFLOW_SKILLS) == {"agent-skills-refactoring"}
+    core_frontmatters = {name: frontmatters[name] for name in CORE_WORKFLOW_SKILLS}
 
     for skill_name, fields in core_frontmatters.items():
         assert fields.get("name") == skill_name
@@ -346,7 +346,7 @@ def test_negative_and_boundary_cases_align_with_frontmatter_exclusions() -> None
 
     for case in cases:
         expected = case["expected_skill"]
-        if expected in EXPECTED_SKILLS_II:
+        if expected in CORE_WORKFLOW_SKILLS:
             for sibling in case["confused_with"]:
                 if sibling in EXPECTED_NOT_FOR_EXCLUSIONS and expected in EXPECTED_NOT_FOR_EXCLUSIONS[sibling]:
                     sibling_desc = frontmatters[sibling]["description"]

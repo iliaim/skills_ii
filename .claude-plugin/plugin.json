@@ -1,7 +1,7 @@
 {
   "name": "skills-ii",
   "version": "1.0.0",
-  "description": "Multi-agent workflow skills for executive coordination, repository queue and task-graph orchestration, worker dispatch, cross-provider agent communication, and read-only session forensics.",
+  "description": "Six portable Agent Skills: five coordinated multi-agent workflow skills (executive coordination, orchestration, dispatch, communication, and session forensics) plus standalone agent-skills-refactoring.",
   "author": {
     "name": "Ilia Imerlishvili",
     "url": "https://github.com/iliaim"
@@ -15,7 +15,8 @@
     "chief-of-staff",
     "dispatch",
     "multi-agent",
-    "session-investigation"
+    "session-investigation",
+    "skill-refactoring"
   ],
   "skills": "./skills",
   "hooks": "./.claude-plugin/hooks.json"

@@ -1,7 +1,7 @@
 {
   "name": "skills-ii",
   "version": "1.0.0",
-  "description": "Multi-agent workflow skills for executive coordination, repository queue and task-graph orchestration, worker dispatch, cross-provider agent communication, and read-only session forensics.",
+  "description": "Six portable Agent Skills: five coordinated multi-agent workflow skills (executive coordination, orchestration, dispatch, communication, and session forensics) plus standalone agent-skills-refactoring.",
   "author": {
     "name": "Ilia Imerlishvili",
     "url": "https://github.com/iliaim"
@@ -13,8 +13,8 @@
   "hooks": "./.codex-plugin/hooks.json",
   "interface": {
     "displayName": "Skills II",
-    "shortDescription": "Multi-agent coordination, orchestration, dispatch, communication, and session forensics.",
-    "longDescription": "Portable workflow skills for coordinating multiple streams (chief-of-staff), orchestrating repository queues and task graphs (orchestrate-agents), dispatching scoped workers and cold reviewers (dispatch-workers), contacting or observing existing tasks (agent-communication), and inspecting stalled sessions read-only (agent-session-investigation).",
+    "shortDescription": "Six Agent Skills for multi-agent coordination, dispatch, forensics, and skill refactoring.",
+    "longDescription": "Six portable Agent Skills: five coordinated workflow skills for executive coordination (chief-of-staff), repository queues and task graphs (orchestrate-agents), scoped worker and cold-reviewer dispatch (dispatch-workers), existing-task communication (agent-communication), and read-only session forensics (agent-session-investigation), plus standalone skill auditing and refactoring (agent-skills-refactoring).",
     "developerName": "Ilia Imerlishvili",
     "category": "Developer Tools",
     "capabilities": [

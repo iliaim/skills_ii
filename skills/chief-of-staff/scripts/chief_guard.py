@@ -38,6 +38,8 @@ _GIT_BAD_REST = ("--output", "--ext-diff", "--textconv", "--exec-path", "--git-d
 _GIT_BRANCH_RO = frozenset("-a --all -l --list -r --remotes -v -vv --verbose --show-current --no-color --color -i --ignore-case --contains --no-contains --merged --no-merged --points-at --format --sort".split())
 _GIT_BRANCH_VAL = frozenset({"--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format", "--sort"})
 _GIT_BRANCH_EQ = ("--contains=", "--no-contains=", "--merged=", "--no-merged=", "--points-at=", "--format=", "--sort=", "--color=", "--abbrev=")
+_GIT_CFG_LIST, _GIT_CFG_GET = frozenset({"--list", "-l"}), frozenset({"--get", "--get-all"})
+_GIT_CFG_RO = frozenset("--local --global --system --worktree --show-origin --show-scope --name-only --null -z --includes --no-includes".split())
 _RO_GH_NOUNS = frozenset("issue pr run workflow release repo label milestone project status".split())
 _RO_GH_VERBS, _TW_RO_SUBS = frozenset({"list", "view", "status", "checks", "diff"}), frozenset({"help", "--help", "ready", "claims", "report", "eligible", "sweep", "lease"})
 _RO_SHELL = frozenset("[ basename cat cmp cut date diff dirname echo egrep false fgrep file find grep head id jq ls md5 printf ps pwd readlink realpath rg sed sha256sum shasum sort stat tail test tr true uname uniq wc which whoami".split())
@@ -50,6 +52,7 @@ _SCRIPT_SPECS = {
     "setup_init.py": ({"--fleet-config"}, {"--repo-root"}, set(), {"-h", "--help"}),
     "briefing_board.py": ({"--fleet-config", "--snapshot", "--journal", "--cache"}, {"--repo-root"}, {"--state-json", "--format"}, {"-h", "--help", "--collect"}),
     "chief_journal.py": ({"--journal"}, set(), {"--kind", "--data-json", "--data-file", "--since", "--limit"}, {"-h", "--help", "--data-stdin"}),
+    "gate_check.py": (set(), {"--repo-root"}, {"--base-ref", "--pr-base", "--pr-head", "--expected-head-sha", "--input"}, {"-h", "--help"}),
 }
 
 def _norm(p: str) -> str: return posixpath.normpath(p.replace("\\", "/"))
@@ -71,7 +74,7 @@ def _env_paths(src: Mapping[str, str], keys: tuple[str, ...], home: str) -> list
 def _env_roots(env: Mapping[str, str] | None) -> tuple[str, list[str], list[str], list[str]]:
     src = env if env is not None else os.environ
     home = (h.rstrip("/") or "/") if (h := src.get("HOME")) else (str(Path.home()).rstrip("/") or "/")
-    gemini = [f"{home}/.gemini"] + [p for g in _env_paths(src, ("GEMINI_ROOT", "GEMINI_HOME", "AGY_GEMINI_ROOT"), home) for p in (g, f"{g}/.gemini")]
+    gemini = [f"{home}/.gemini"] + [p for g in _env_paths(src, ("AGY_GEMINI_ROOT", "GEMINI_ROOT", "GEMINI_HOME", "GEMINI_CLI_HOME"), home) for p in (g, f"{g}/.gemini")]
     bases = [f"{home}/.config", f"{home}/.local/state"] + _env_paths(src, ("XDG_CONFIG_HOME", "XDG_STATE_HOME"), home)
     chief = [f"{b}/{ns}" for b in bases for ns in ("skills-ii", "chief-of-staff")] + [f"{g}/{p}/brain" for g in gemini for p in ("antigravity", "antigravity-cli", "antigravity-ide")]
     untrusted = _expand_variants(chief + list(_TMP_ROOTS) + _env_paths(src, ("TMPDIR", "TMP", "TEMP"), home))
@@ -121,8 +124,18 @@ def _scan_shell(cmd: str) -> tuple[list[tuple[str, bool]] | None, str]:
         if ch == '"' and not in_s: in_d = not in_d; buf.append(ch); i += 1; continue
         if not in_s:
             if ch == "`" or (ch == "$" and i + 1 < n and (cmd[i + 1] == "(" or (not in_d and cmd[i + 1] in ("'", '"')))): return (None, redir_msg)
+            if ch == "$" and i + 1 < n and cmd[i + 1] == "{":
+                depth, j = 1, i + 2
+                while j < n and depth > 0:
+                    if cmd[j] == "\\": j += 2; continue
+                    if cmd[j] == "{": depth += 1
+                    elif cmd[j] == "}": depth -= 1
+                    elif cmd[j] == "=": return (None, redir_msg)
+                    j += 1
+                if depth != 0: return (None, "unbalanced quotes or trailing operator in shell command.")
             if ch == "$" and i + 1 < n and cmd[i + 1] in _VAR_NEXT: has_var = True
         if not in_s and not in_d:
+            if ch == "#" and (i == 0 or cmd[i - 1] in " \t|&;"): return (None, "shell comments (#) are denied in Chief mode.")
             if ch in ("(", ")") or cmd.startswith(("<<", "<>", "&>"), i): return (None, redir_msg)
             if ch == ">" or (ch in ("1", "2") and i + 1 < n and cmd[i + 1] == ">" and (i == 0 or cmd[i - 1] in " \t|&;")):
                 if ch == ">" and i > 0 and cmd[i - 1].isdigit() and (i == 1 or cmd[i - 2] in " \t|&;"): return (None, redir_msg)
@@ -140,15 +153,16 @@ def _check_git(args: list[str], cwd: str | None, env: Mapping[str, str] | None) 
     if args == ["--version"]: return True
     _, chief, untrusted, _ = _env_roots(env)
     if (cn := _resolve_path(cwd, None, env)) is not None and any(_under(cn, b) for b in _expand_variants(chief)): return False
-    i = 0
+    eff_cwd, i = cwd, 0
     while i < len(args) and args[i].startswith("-"):
         t = args[i]
         if t == "-C" or (t.startswith("-C") and len(t) > 2):
             tgt = args[i + 1] if t == "-C" and i + 1 < len(args) else (t[2:] if len(t) > 2 else "")
-            if not tgt or (norm := _resolve_path(tgt, cwd, env)) is None or _has_symlink(norm) or any(_under(norm, b) for b in untrusted): return False
+            if not tgt or (norm := _resolve_path(tgt, eff_cwd, env)) is None or _has_symlink(norm) or any(_under(norm, b) for b in untrusted): return False
             try:
                 if Path(norm).exists() and any(_under(_norm(str(Path(norm).resolve())), b) for b in untrusted): return False
             except OSError: return False
+            eff_cwd = norm
             i += 2 if t == "-C" else 1
         elif t in _GIT_SAFE_GLOBAL: i += 1
         else: return False
@@ -159,7 +173,16 @@ def _check_git(args: list[str], cwd: str | None, env: Mapping[str, str] | None) 
     if sub in _RO_GIT_SUBS: return True
     if sub == "branch": return all(t in _GIT_BRANCH_RO or t.startswith(_GIT_BRANCH_EQ) or (not t.startswith("-") and k > 0 and rest[k - 1] in _GIT_BRANCH_VAL) for k, t in enumerate(rest))
     if sub in ("worktree", "stash", "remote"): return (not rest and sub == "remote") or (bool(rest) and rest[0] in {"worktree": ("list",), "stash": ("list", "show"), "remote": ("-v", "--verbose", "show", "get-url")}[sub])
-    return sub == "config" and any(f in rest for f in ("--get", "--get-all", "--list", "-l")) and not any(t in ("-e", "--edit", "-f", "--file", "--add", "--replace-all", "--remove-section", "--rename-section") or t.startswith(("-f", "-e", "--unset", "--file=", "--remove-section", "--rename-section", "--replace-all", "--add")) for t in rest)
+    if sub != "config": return False
+    list_m, get_m, pos, dd = False, False, 0, False
+    for t in rest:
+        if not dd and t == "--": dd = True
+        elif not dd and t in _GIT_CFG_LIST: list_m = True
+        elif not dd and t in _GIT_CFG_GET: get_m = True
+        elif not dd and t in _GIT_CFG_RO: continue
+        elif not dd and t.startswith("-"): return False
+        else: pos += 1
+    return (list_m and not get_m and pos == 0) or (get_m and not list_m and pos <= 1)
 
 def _check_gh(args: list[str]) -> bool:
     if not args: return False
@@ -167,7 +190,13 @@ def _check_gh(args: list[str]) -> bool:
     if args[0] == "auth": return len(args) >= 2 and args[1] == "status"
     if args[0] != "api": return args[0] in _RO_GH_NOUNS and len(args) >= 2 and args[1] in _RO_GH_VERBS
     rest = args[1:]
-    return not any(t.startswith(("-f", "-F", "--field", "--raw-field", "--input")) or (t in ("-X", "--method") and (k + 1 >= len(rest) or rest[k + 1].upper() != "GET")) or (t.startswith("-X") and len(t) > 2 and t[2:].upper() != "GET") or (t.startswith("--method=") and t.split("=", 1)[1].upper() != "GET") for k, t in enumerate(rest))
+    for k, t in enumerate(rest):
+        if t.startswith(("--field", "--raw-field", "--input")): return False
+        if t == "--method" and (k + 1 >= len(rest) or rest[k + 1].upper() != "GET"): return False
+        if t.startswith("--method=") and t.split("=", 1)[1].upper() != "GET": return False
+        if t.startswith("-") and not t.startswith("--") and any(c in t[1:] for c in ("f", "F", "X")):
+            if not ((t == "-X" and k + 1 < len(rest) and rest[k + 1].upper() == "GET") or t == "-XGET"): return False
+    return True
 
 def _safe_script(resolved: str, cwd: str | None, env: Mapping[str, str] | None, *, allow_std_exempt: bool) -> Path | None:
     _, _, untrusted, std = _env_roots(env)
@@ -181,7 +210,7 @@ def _safe_script(resolved: str, cwd: str | None, env: Mapping[str, str] | None, 
 def _check_script_flags(name: str, args: list[str], cwd: str | None, env: Mapping[str, str] | None) -> bool:
     if name not in _SCRIPT_SPECS: return True
     chief_f, repo_f, extra_v, bool_f = _SCRIPT_SPECS[name]
-    val_f, saw_repo, is_help, i = chief_f | repo_f | extra_v, False, False, 0
+    val_f, saw_repo, is_help, sub, i = chief_f | repo_f | extra_v, False, False, "", 0
     while i < len(args):
         t = args[i]
         if t in bool_f: is_help = is_help or t in ("-h", "--help"); i += 1
@@ -192,9 +221,13 @@ def _check_script_flags(name: str, args: list[str], cwd: str | None, env: Mappin
                 saw_repo = True
                 if not _valid_repo_root(val, cwd, env): return False
             i += 1 if "=" in t else 2
-        elif name == "chief_journal.py" and i == 0 and t in ("append", "read", "compact"): i += 1
+        elif name == "chief_journal.py" and i == 0 and t in ("append", "read", "compact"): sub = t; i += 1
+        elif name == "gate_check.py" and i == 0 and t in ("config", "convergence"): sub = t; i += 1
         else: return False
-    return True if (name != "setup_init.py" or saw_repo or is_help) else _valid_repo_root(cwd, cwd, env)
+    if name == "gate_check.py" and not sub and not is_help: return False
+    if name == "setup_init.py" or (name == "gate_check.py" and sub == "config"):
+        return True if (saw_repo or is_help) else _valid_repo_root(cwd, cwd, env)
+    return True
 
 def _check_python(args: list[str], cwd: str | None, env: Mapping[str, str] | None) -> tuple[bool, str]:
     i = 0
@@ -237,7 +270,8 @@ def _check_cli_or_util(exe: str, args: list[str]) -> bool:
         return bool(args) and not any(a in ("-c", "--config", "exec", "resume", "fork", "delete", "archive") or a.startswith(("-c", "--config=")) for a in args) and (args in (["--version"], ["-V"]) or args[0] == "doctor" or (args[0] == "features" and len(args) >= 2 and args[1] in ("list", "help")))
     if exe == "sed": return len(args) >= 2 and args[0] == "-n" and bool(_SED_RANGE_RE.fullmatch(args[1])) and (len(args) < 3 or args[2] == "--" or all(not t.startswith("-") for t in args[2:]))
     pre_dd = args[: args.index("--") if "--" in args else len(args)]
-    if exe == "sort": return all(not (t in ("-o", "--output") or t.startswith("--output=") or (t.startswith("-") and not t.startswith("--") and "o" in t[1:])) for t in pre_dd)
+    if exe == "printf": return all(not t.startswith("-") for t in pre_dd)
+    if exe == "sort": return all(not (t in ("-o", "--output", "--compress-program") or t.startswith(("--output=", "--compress-program=")) or (t.startswith("-") and not t.startswith("--") and "o" in t[1:])) for t in pre_dd)
     if exe == "rg": return all(not (t == "--pre" or t.startswith("--pre=")) for t in pre_dd)
     if exe == "find": return not any(t in ("-delete", "-fls") or t.startswith(("-exec", "-ok", "-fprint")) for t in args)
     if exe == "uniq":

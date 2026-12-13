@@ -35,6 +35,8 @@ _DARWIN_SYS_LINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})  # nos
 _BINARY_RE = re.compile(r"^(?:[A-Za-z0-9_][A-Za-z0-9._+-]*|/[A-Za-z0-9._/+:-]+)$")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]*$")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+_REF_FORBIDDEN_RE = re.compile(r"[\s\x00]")
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _EMPTY_MCP_JSON = '{"mcpServers":{}}'
 
 
@@ -97,16 +99,27 @@ def _read_regular_nofollow(path: Path, label: str, *, require_0600: bool = False
 
 
 def _read_orchestration_from_git(repo_root: Path, base_ref: str) -> dict[str, Any]:
-    if not base_ref or base_ref.startswith("-") or "\x00" in base_ref:
+    if not isinstance(base_ref, str) or not base_ref or base_ref.startswith("-") or _REF_FORBIDDEN_RE.search(base_ref):
         raise SafeExecError(f"Invalid --base-ref: {base_ref!r}")
+    rev = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"],
+        shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+    )
+    commit_sha = rev.stdout.strip()
+    if rev.returncode != 0 or not _HEX_SHA_RE.fullmatch(commit_sha):
+        raise SafeExecError(f"Unable to resolve trusted commit for --base-ref {base_ref!r}")
     ls = subprocess.run(
-        ["git", "-C", str(repo_root), "ls-tree", "-z", base_ref, "--", ".agents/orchestration.json"],
+        ["git", "-C", str(repo_root), "ls-tree", "-z", commit_sha, "--", ".agents/orchestration.json"],
         shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
     )
     if ls.returncode != 0 or not ls.stdout:
         raise SafeExecError(f"Unable to locate .agents/orchestration.json at {base_ref!r}")
-    entry = ls.stdout.split("\x00", 1)[0]
-    header, _, _ = entry.partition("\t")
+    entries = [chunk for chunk in ls.stdout.split("\x00") if chunk]
+    if len(entries) != 1:
+        raise SafeExecError(f"Expected single git entry for .agents/orchestration.json, got {len(entries)}")
+    header, sep, rel_path = entries[0].partition("\t")
+    if not sep or rel_path != ".agents/orchestration.json":
+        raise SafeExecError(f"Unexpected git ls-tree entry for .agents/orchestration.json: {entries[0]!r}")
     parts = header.split()
     if len(parts) != 3 or parts[0] not in ("100644", "100755") or parts[1] != "blob":
         raise SafeExecError(f"Rejected non-regular git entry for .agents/orchestration.json: {header!r}")
@@ -116,7 +129,10 @@ def _read_orchestration_from_git(repo_root: Path, base_ref: str) -> dict[str, An
     )
     if cat.returncode != 0:
         raise SafeExecError("Failed to read orchestration.json blob from git.")
-    parsed = json.loads(cat.stdout)
+    try:
+        parsed = json.loads(cat.stdout)
+    except json.JSONDecodeError as exc:
+        raise SafeExecError(f"Invalid JSON in .agents/orchestration.json blob: {exc}") from exc
     if not isinstance(parsed, dict):
         raise SafeExecError(".agents/orchestration.json must be a JSON object.")
     return parsed
@@ -162,7 +178,7 @@ def _build_provider_argv(
         raise SafeExecError("Profile R1-curated is interactive-attended-only and refused by safe_exec.py.")
     if role == "lookup":
         if provider == "claude":
-            return [binary, "-p", "--restricted", "--permission-mode", "plan", "--tools", "WebSearch,WebFetch", "--strict-mcp-config", "--mcp-config", _EMPTY_MCP_JSON, *_pos_brief(brief)]
+            return [binary, "-p", "--restricted", "--permission-mode", "plan", "--tools", "WebSearch,WebFetch", "--strict-mcp-config", "--mcp-config", _EMPTY_MCP_JSON, "--", brief]
         if provider == "codex":
             return [binary, "exec", "-C", cwd_str, "--skip-git-repo-check", "-s", "read-only", "--ephemeral", "-c", 'web_search="live"', "-c", "mcp_servers={}", *_pos_brief(brief)]
         raise SafeExecError(f"--role lookup supports only claude or codex, not {provider!r}.")
@@ -170,37 +186,39 @@ def _build_provider_argv(
         eff = profile or "R0"
         if eff in ("R0", "R0+split"):
             if provider == "claude":
-                return [binary, "-p", "--restricted", "--permission-mode", "plan", "--disallowed-tools", "WebSearch,WebFetch", "--strict-mcp-config", "--mcp-config", _EMPTY_MCP_JSON, *_pos_brief(brief)]
+                return [binary, "-p", "--restricted", "--permission-mode", "plan", "--disallowed-tools", "WebSearch,WebFetch", "--strict-mcp-config", "--mcp-config", _EMPTY_MCP_JSON, "--", brief]
             if provider == "codex":
                 return [binary, "exec", "-C", cwd_str, "-s", "read-only", "--ephemeral", "-c", 'web_search="disabled"', "-c", "mcp_servers={}", *_pos_brief(brief)]
             if strict_r0:
                 raise SafeExecError(f"--strict-r0 refuses soft-R0 provider {provider!r}; cross-dispatch to claude or codex.")
-            return [binary, "-p", "--mode", "plan", "--sandbox", "--output-format", "stream-json", *_pos_brief(brief)] if provider == "agy" else [binary, "-p", *_pos_brief(brief)]
+            if provider == "agy":
+                return [binary, "--mode", "plan", "--sandbox", "--output-format", "stream-json", f"-p={brief}"]
+            return [binary, "--permission-mode", "plan", "--disable-web-search", f"--single={brief}"]
         if eff == "R0-runtime":
             if provider == "claude":
-                return [binary, "-p", "--permission-mode", "plan", "--disallowed-tools", "WebSearch,WebFetch", "--strict-mcp-config", "--mcp-config", _EMPTY_MCP_JSON, *_pos_brief(brief)]
+                return [binary, "-p", "--permission-mode", "plan", "--disallowed-tools", "WebSearch,WebFetch", "--strict-mcp-config", "--mcp-config", _EMPTY_MCP_JSON, "--", brief]
             if provider == "agy" and not strict_r0:
-                return [binary, "-p", "--mode", "plan", "--sandbox", "--output-format", "stream-json", *_pos_brief(brief)]
+                return [binary, "--mode", "plan", "--sandbox", "--output-format", "stream-json", f"-p={brief}"]
             raise SafeExecError(f"Profile R0-runtime is unsupported for {provider!r} (strict_r0={strict_r0}).")
         raise SafeExecError(f"Unsupported review profile: {eff!r}")
     if role == "worker":
         if provider == "claude":
-            return [binary, "-p", "--permission-mode", "acceptEdits", "--strict-mcp-config", "--mcp-config", _EMPTY_MCP_JSON, *_pos_brief(brief)]
+            return [binary, "-p", "--permission-mode", "acceptEdits", "--strict-mcp-config", "--mcp-config", _EMPTY_MCP_JSON, "--", brief]
         if provider == "codex":
             return [binary, "exec", "--cd", cwd_str, "--sandbox", "workspace-write", *_pos_brief(brief)]
         if provider == "agy":
-            return [binary, "-p", "--output-format", "stream-json", *_pos_brief(brief)]
-        return [binary, "-p", *_pos_brief(brief)]
+            return [binary, "--output-format", "stream-json", f"-p={brief}"]
+        return [binary, f"--single={brief}"]
     if role == "resume":
         if not session_id or not _SESSION_ID_RE.fullmatch(session_id):
             raise SafeExecError("--role resume requires a valid --session-id.")
         if provider == "claude":
-            return [binary, "-p", "--resume", session_id, *(_pos_brief(brief) if brief else [])]
+            return [binary, "-p", "--resume", session_id, *(["--", brief] if brief else [])]
         if provider == "codex":
             return [binary, "exec", "resume", session_id, *(_pos_brief(brief) if brief else [])]
         if provider == "agy":
-            return [binary, "--conversation", session_id, *(["-p", *_pos_brief(brief)] if brief else [])]
-        return [binary, "--resume", session_id, *(["-p", *_pos_brief(brief)] if brief else [])]
+            return [binary, "--conversation", session_id, *([f"-p={brief}"] if brief else [])]
+        return [binary, "--resume", session_id, *([f"--single={brief}"] if brief else [])]
     raise SafeExecError(f"Unsupported role: {role!r}")
 
 
@@ -211,16 +229,7 @@ def _run_repo_cmd(args: argparse.Namespace) -> int:
     repo_root = Path(os.path.abspath(os.path.expanduser(os.fspath(args.repo_root))))
     if ".." in Path(args.repo_root).parts or _has_unsafe_symlink(repo_root) or not repo_root.is_dir():
         raise SafeExecError(f"Invalid or symlinked --repo-root: {args.repo_root}")
-    if args.base_ref:
-        cfg = _read_orchestration_from_git(repo_root, args.base_ref)
-    else:
-        raw = _read_regular_nofollow(repo_root / ".agents" / "orchestration.json", ".agents/orchestration.json")
-        try:
-            cfg = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise SafeExecError(f"Invalid JSON in .agents/orchestration.json: {exc}") from exc
-        if not isinstance(cfg, dict):
-            raise SafeExecError(".agents/orchestration.json must be a JSON object.")
+    cfg = _read_orchestration_from_git(repo_root, args.base_ref)
     runtime = cfg.get("runtime") if isinstance(cfg.get("runtime"), dict) else {}
     raw_prefix = runtime.get("commandPrefix")
     prefix = [] if raw_prefix is None else _validate_argv_array(raw_prefix, "runtime.commandPrefix", allow_empty=True)
@@ -287,7 +296,12 @@ def _run_dispatch(args: argparse.Namespace) -> int:
         if ssh_target is not None:
             unset_cmd = "unset " + " ".join(SCRUB_ENV_VARS)
             quoted = " ".join(shlex.quote(tok) for tok in inner)
-            remote = f"{unset_cmd} && cd {shlex.quote(run_cwd)} && {quoted}"
+            hooks_guard = (
+                "[ -f .agents/hooks.json ] && [ ! -L .agents/hooks.json ] && "
+                if (args.provider == "agy" and args.role == "worker")
+                else ""
+            )
+            remote = f"{unset_cmd} && cd -- {shlex.quote(run_cwd)} && {hooks_guard}{quoted}"
             argv = ["ssh", "-n", "-o", "BatchMode=yes", "--", ssh_target, remote]
             proc_cwd = None
         else:
@@ -305,6 +319,8 @@ def _run_dispatch(args: argparse.Namespace) -> int:
             return _exec_with_cwd(tmp_dir)
     if not args.cwd:
         raise SafeExecError(f"--role {args.role} requires --cwd.")
+    if args.cwd.startswith("-"):
+        raise SafeExecError(f"Unsafe leading '-' in --cwd: {args.cwd!r}")
     if ssh_target is None:
         cwd_path = Path(os.path.abspath(os.path.expanduser(args.cwd)))
         if ".." in Path(args.cwd).parts or _has_unsafe_symlink(cwd_path) or not cwd_path.is_dir():
@@ -324,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
         p_repo = sub.add_parser("repo-cmd", help="Run an argv command array from .agents/orchestration.json.")
         p_repo.add_argument("--repo-root", type=Path, required=True)
         p_repo.add_argument("--config-key", required=True)
-        p_repo.add_argument("--base-ref", default=None)
+        p_repo.add_argument("--base-ref", default="HEAD")
         p_repo.add_argument("--extra-arg", action="append", default=[])
         p_repo.add_argument("--dry-run", action="store_true")
 

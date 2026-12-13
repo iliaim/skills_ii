@@ -133,6 +133,7 @@ def test_mode_references_exist_and_cover_v2_track_work_and_adaptive_contracts() 
         "ask-smart-questions",
         "--owner-file",
         "--release-only",
+        "issue.mjs log <N> handoff",
         "`4`",
         "`6`",
         "`7`",

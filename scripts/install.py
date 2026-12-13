@@ -100,7 +100,7 @@ def parse_providers(raw_values: list[str] | None) -> list[str]:
 
 
 def _resolve_antigravity_plugins_dir(source_env: dict[str, str] | os._Environ[str]) -> Path:
-    for key in ("AGY_GEMINI_ROOT", "GEMINI_ROOT", "GEMINI_HOME"):
+    for key in ("AGY_GEMINI_ROOT", "GEMINI_ROOT", "GEMINI_HOME", "GEMINI_CLI_HOME"):
         raw = (source_env.get(key) or "").strip()
         if not raw:
             continue

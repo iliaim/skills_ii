@@ -134,6 +134,39 @@ def test_config_blob_resolution_ignores_pr_head_tampering_and_checks_protected_p
     assert "skills/chief-of-staff/scripts/chief_guard_hook.sh" in res_tamper["touchedProtectedPaths"]
     assert "plugin.json" in res_tamper["touchedProtectedPaths"]
 
+    # C4: git mv of a protected file (.agents/hooks.json -> docs/moved-hooks.json) MUST still be caught via --no-renames!
+    _git(repo, "checkout", "main")
+    (repo / ".agents" / "hooks.json").write_text('{"PreToolUse": []}\n', encoding="utf-8")
+    _git(repo, "add", ".agents/hooks.json")
+    _git(repo, "commit", "-m", "add hooks")
+    _git(repo, "checkout", "-b", "pr-rename-hooks")
+    (repo / "docs").mkdir()
+    _git(repo, "mv", ".agents/hooks.json", "docs/moved-hooks.json")
+    _git(repo, "commit", "-m", "rename hooks away")
+    rename_sha = _git(repo, "rev-parse", "HEAD")
+
+    res_rename = gate.check_config(
+        repo,
+        base_ref="main",
+        pr_base="main",
+        pr_head="pr-rename-hooks",
+        expected_head_sha=rename_sha,
+    )
+    assert res_rename["ownerReservedTouched"] is True
+    assert res_rename["autoMergeAllowed"] is False
+    assert ".agents/hooks.json" in res_rename["touchedProtectedPaths"]
+
+    # C4: case-shadowed protected paths (macOS/Windows) MUST be flagged by is_protected_path()
+    for shadowed in (
+        ".AGENTS/HOOKS.JSON",
+        ".GitHub/Workflows/ci.yml",
+        "Plugin.JSON",
+        "HOOKS.JSON",
+        "SKILLS/chief-of-staff/scripts/CHIEF_GUARD.py",
+        ".Claude-Plugin/plugin.json",
+    ):
+        assert gate.is_protected_path(shadowed) is True, f"Expected case-shadowed path protected: {shadowed}"
+
 
 def test_config_rejects_committed_120000_symlink_and_uncommitted_commands(
     tmp_path: Path,
@@ -317,6 +350,46 @@ def test_convergence_round1_roundk_and_invalid_inputs(
         }
     )
     assert r["decision"] == "approve"
+
+    # M2: k > maxTotalRounds MUST stop_and_escalate even when all counts are 0 (NEVER approve)
+    r_over = gate.evaluate_convergence(
+        {
+            "maxTotalRounds": 2,
+            "rounds": [
+                {"round": 1, "blockingCount": 2, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+                {"round": 2, "blockingCount": 1, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+                {"round": 3, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+            ],
+        }
+    )
+    assert r_over["decision"] == "stop_and_escalate"
+    assert r_over["reasons"] == ["max_total_rounds_reached"]
+
+    # M2: test-fix progress with blockingCount == 0 -> 0 and strictly decreasing failingTestsCount continues
+    r_test_fix = gate.evaluate_convergence(
+        {
+            "maxTotalRounds": 5,
+            "rounds": [
+                {"round": 1, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 3},
+                {"round": 2, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 1},
+            ],
+        }
+    )
+    assert r_test_fix["decision"] == "continue"
+    assert r_test_fix["reasons"] == []
+
+    # Stalled test-fix round (0 blocking, flat failing tests) still stops and escalates
+    r_test_flat = gate.evaluate_convergence(
+        {
+            "maxTotalRounds": 5,
+            "rounds": [
+                {"round": 1, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 2},
+                {"round": 2, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 2},
+            ],
+        }
+    )
+    assert r_test_flat["decision"] == "stop_and_escalate"
+    assert r_test_flat["reasons"] == ["non_decreasing_blocking"]
 
     # CLI via stdin and via --input
     payload_text = json.dumps(

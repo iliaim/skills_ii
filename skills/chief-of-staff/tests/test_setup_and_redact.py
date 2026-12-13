@@ -786,3 +786,37 @@ def test_setup_init_track_work_symlink_policy(
     (repo_dir / ".agents" / "skills").mkdir(parents=True)
     (repo_dir / ".agents" / "skills" / "track-work").symlink_to(release_dir)
     assert setup_init.detect_track_work(repo_root=repo_dir, extra_bin_dirs=[])["installed"] is False
+
+    # 6. Gemini brain paths (default and env var variants) are REJECTED
+    for profile in ("antigravity", "antigravity-cli", "antigravity-ide"):
+        brain_tw = fake_home / ".gemini" / profile / "brain" / "conv-1" / "track-work"
+        (brain_tw / "scripts").mkdir(parents=True)
+        (brain_tw / "SKILL.md").write_text("# tw\n", encoding="utf-8")
+        (brain_tw / "scripts" / "issue.mjs").write_text("// issue\n", encoding="utf-8")
+        (brain_tw / "scripts" / "queue.mjs").write_text("// queue\n", encoding="utf-8")
+        (agents_skills / "track-work").symlink_to(brain_tw)
+        assert setup_init.detect_track_work(extra_bin_dirs=[])["installed"] is False
+        (agents_skills / "track-work").unlink()
+
+    custom_gem = tmp_path / "custom-gemini"
+    custom_brain_tw = custom_gem / "antigravity" / "brain" / "conv-2" / "track-work"
+    (custom_brain_tw / "scripts").mkdir(parents=True)
+    (custom_brain_tw / "scripts" / "issue.mjs").write_text("// issue\n", encoding="utf-8")
+    (custom_brain_tw / "scripts" / "queue.mjs").write_text("// queue\n", encoding="utf-8")
+    monkeypatch.setenv("AGY_GEMINI_ROOT", str(custom_gem))
+    (agents_skills / "track-work").symlink_to(custom_brain_tw)
+    assert setup_init.detect_track_work(extra_bin_dirs=[])["installed"] is False
+    (agents_skills / "track-work").unlink()
+    monkeypatch.delenv("AGY_GEMINI_ROOT", raising=False)
+
+    # 7. Custom CLAUDE_CONFIG_DIR, CODEX_HOME, and GEMINI_ROOT/AGY_GEMINI_ROOT/GEMINI_HOME/GEMINI_CLI_HOME are honored
+    custom_claude = tmp_path / "custom-claude"
+    custom_codex = tmp_path / "custom-codex"
+    custom_gemini_home = tmp_path / "custom-gem-home"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom_claude))
+    monkeypatch.setenv("CODEX_HOME", str(custom_codex))
+    monkeypatch.setenv("GEMINI_ROOT", str(custom_gemini_home))
+    roots = [r for r, _ in setup_init._default_track_work_skill_roots()]
+    assert custom_claude / "skills" / "track-work" in roots
+    assert custom_codex / "skills" / "track-work" in roots
+    assert custom_gemini_home / "config" / "plugins" / "track-work" in roots

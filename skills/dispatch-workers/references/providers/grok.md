@@ -35,7 +35,7 @@ python3 <skill-dir>/scripts/safe_exec.py dispatch \
 ```
 
 - **Feature-detect first**: Verify the installed `grok` binary (`grok --help`, `grok agent stdio`) on the target host before first dispatch; installed flags can differ from web docs.
-- **Metered spend & POSIX `unset` + heredoc fallback**: Always unset `XAI_API_KEY` and `SKILLS_II_ROLE` inside a POSIX subshell before every subscription/OAuth launch so metered API credits are never billed implicitly, and deliver briefs via a single-quoted heredoc `<<'SKILLS_II_BRIEF_EOF'` with `< /dev/null` so brief text never undergoes shell expansion and background shells never hang on stdin (require explicit owner spend authorization before any metered `XAI_API_KEY` API dispatch):
+- **Metered spend & POSIX `unset` + heredoc fallback** (verified against `grok 1.0.13`): Always unset `XAI_API_KEY` and `SKILLS_II_ROLE` inside a POSIX subshell before every subscription/OAuth launch so metered API credits are never billed implicitly, and deliver briefs via a single-quoted heredoc `<<'SKILLS_II_BRIEF_EOF'` with `--single=` and `< /dev/null` so brief text never undergoes shell expansion and background shells never hang on stdin (require explicit owner spend authorization before any metered `XAI_API_KEY` API dispatch):
 
 ```sh
 (
@@ -44,7 +44,20 @@ python3 <skill-dir>/scripts/safe_exec.py dispatch \
 <literal worker brief>
 SKILLS_II_BRIEF_EOF
 )
-  grok -p "$brief" < /dev/null
+  grok "--single=$brief" < /dev/null
+)
+```
+
+- **Soft read-only reviewer fallback** (when soft-R0 is acceptable; for strict `R0`/`R0+split` cross-dispatch to Claude or Codex):
+
+```sh
+(
+  unset XAI_API_KEY SKILLS_II_ROLE
+  brief=$(cat <<'SKILLS_II_BRIEF_EOF'
+<literal review brief>
+SKILLS_II_BRIEF_EOF
+)
+  grok --permission-mode plan --disable-web-search "--single=$brief" < /dev/null
 )
 ```
 
@@ -54,6 +67,15 @@ SKILLS_II_BRIEF_EOF
 (
   unset XAI_API_KEY SKILLS_II_ROLE
   grok --resume <session-id>
+)
+# or non-interactive single-turn follow-up:
+(
+  unset XAI_API_KEY SKILLS_II_ROLE
+  followup=$(cat <<'SKILLS_II_BRIEF_EOF'
+<literal follow-up>
+SKILLS_II_BRIEF_EOF
+)
+  grok --resume <session-id> "--single=$followup" < /dev/null
 )
 ```
 

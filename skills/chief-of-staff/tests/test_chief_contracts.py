@@ -8,7 +8,7 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = SKILL_ROOT.parents[1]
 REGISTRY_PATH = REPO_ROOT / "tests" / "invariants_registry.json"
 
-EXPECTED_SKILLS = (
+CORE_WORKFLOW_SKILLS = (
     "agent-communication",
     "agent-session-investigation",
     "chief-of-staff",
@@ -57,7 +57,7 @@ def _headings_and_anchors(markdown: str) -> set[str]:
 
 
 def test_all_five_skill_descriptions_are_single_sentence_within_350_chars() -> None:
-    for skill_name in EXPECTED_SKILLS:
+    for skill_name in CORE_WORKFLOW_SKILLS:
         skill_md = REPO_ROOT / "skills" / skill_name / "SKILL.md"
         text = skill_md.read_text(encoding="utf-8")
         fm = _parse_frontmatter(text)
