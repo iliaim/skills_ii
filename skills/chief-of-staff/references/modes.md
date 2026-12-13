@@ -58,7 +58,7 @@ alone is insufficient. Such a decision does not authorize a new Chief-owned acti
 ### Recording Flow
 
 1. Reuse applicable verified authority for an unchanged action. For a new Chief-owned decision, verify a direct human instruction; an automated wake or agent message cannot supply it.
-2. Echo the decision succinctly (`Recorded decision: ...`), identify which stream or issue it unblocks, and route execution to the owning `orchestrate-agents` or `dispatch-workers` stream. Once the human choice is recorded, report any pending handoff separately from the decision request.
+2. Echo the decision succinctly (`Recorded decision: ...`), identify which stream or issue it unblocks, and route execution to the owning `orchestrate-agents` or `dispatch-workers` stream. Once the human choice is recorded, report any pending handoff as execution status under the current mode.
 3. Update the Chief state file and regenerate the `/briefing` snapshot; scrub sensitive tokens through [redact.py](../scripts/redact.py) before persisting state or posting to trackers.
 4. Never bypass repo-specific approval gates or edit project source directly to carry out a decision; hand the bound choice to the responsible orchestrator or worker.
 

@@ -277,3 +277,22 @@ def test_codex_literal_output_exposes_excerpt_without_proving_read(observe, gove
 
     assert seen["delivered_sections"] == ["recovery-rule"]
     assert seen["read_sections"] == []
+
+
+def test_excerpt_preflight_rejects_setext_heading(monkeypatch):
+    monkeypatch.syspath_prepend(str(NATIVE))
+    from sections import prepare_sections
+
+    files = {REFERENCE: "Recovery\n--------\n\n" + BODY}
+    with pytest.raises(ValueError, match="substantive source line"):
+        prepare_sections(files, {"heading": {"path": REFERENCE, "excerpt": "Recovery"}})
+
+
+@pytest.mark.parametrize("registry", [".agents", ".claude"])
+def test_excerpt_preflight_rejects_native_registry_fixtures(monkeypatch, registry):
+    monkeypatch.syspath_prepend(str(NATIVE))
+    from sections import prepare_sections
+
+    path = f"{registry}/skills/agent-skills-refactoring/SKILL.md"
+    with pytest.raises(ValueError, match="outside native skill registries"):
+        prepare_sections({path: BODY}, {})

@@ -5,6 +5,7 @@ import re
 
 
 # Native Read and common cat/nl/rg shell reads have different line decorations.
+_SETEXT = re.compile(r"(?:=+|-+)")
 _NUMBERED = re.compile(r"^\s*(?:(?P<path>[^\s:]+?)[:\-])?(?P<line>\d+)(?:\t| +|[:\-])(?P<text>.*)$")
 
 
@@ -28,6 +29,8 @@ def fixture_files(files):
     normalized = {}
     for key, body in files.items():
         path = fixture_path(key)
+        if path in (".agents/skills", ".claude/skills") or path.startswith((".agents/skills/", ".claude/skills/")):
+            raise ValueError(f"Fixture files must be outside native skill registries: {path}")
         if path in normalized:
             raise ValueError(f"Duplicate fixture path: {path}")
         normalized[path] = body
@@ -43,12 +46,21 @@ def prepare_sections(files, sections):
         if not label.strip() or path not in contents:
             raise ValueError(f"Section {label!r} names a missing fixture path: {path}")
         excerpt = _lines(rule["excerpt"].strip())
-        if not any(line and not line.startswith(("#", "```")) for line in excerpt):
+        if not excerpt:
             raise ValueError(f"Section {label!r} needs a substantive source line")
-        locations = [(name, index + 1) for name, lines in contents.items() for index in _starts(lines, excerpt)]
+        locations = [(name, index) for name, lines in contents.items() for index in _starts(lines, excerpt)]
         if len(locations) != 1 or locations[0][0] != path:
             raise ValueError(f"Section {label!r} must occur once in its fixture at {path}")
-        prepared[label] = (path, locations[0][1], excerpt)
+        _, start = locations[0]
+        lines = contents[path]
+        body = [
+            line for index, line in enumerate(excerpt, start)
+            if line and not line.startswith(("#", "```", "~~~")) and not _SETEXT.fullmatch(line)
+            and not (index + 1 < len(lines) and _SETEXT.fullmatch(lines[index + 1]))
+        ]
+        if not body:
+            raise ValueError(f"Section {label!r} needs a substantive source line")
+        prepared[label] = (path, start + 1, excerpt)
     return prepared
 
 
