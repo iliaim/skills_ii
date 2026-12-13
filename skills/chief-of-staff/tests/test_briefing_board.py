@@ -9,14 +9,35 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets"
+
+
+@pytest.fixture
+def non_tmp_dir(tmp_path: Path) -> Iterator[Path]:
+    """Yield a temp directory outside /tmp, /var/tmp, and TMPDIR/TMP/TEMP."""
+    resolved = tmp_path.resolve()
+    tmp_roots: list[Path] = [Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"), Path("/private/var/tmp")]  # nosec B108
+    for key in ("TMPDIR", "TMP", "TEMP"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            tmp_roots.append(Path(val).expanduser().resolve())
+    if not any(resolved == root or resolved.is_relative_to(root) for root in tmp_roots):
+        yield tmp_path
+        return
+    cache_dir = REPO_ROOT / ".pytest_cache"
+    cache_dir.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache_dir) as raw_dir:
+        yield Path(raw_dir)
 
 
 def _load_board():
@@ -168,7 +189,8 @@ def test_cli_snapshot_mode(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
     capsys.readouterr()
 
 
-def test_parse_github_remote_and_skill_dir_validation(tmp_path: Path) -> None:
+def test_parse_github_remote_and_skill_dir_validation(non_tmp_dir: Path) -> None:
+    tmp_path = non_tmp_dir
     board = _load_board()
 
     assert board.parse_github_remote("git@github.com:org-1/repo.name.git") == "org-1/repo.name"
@@ -269,9 +291,10 @@ def _setup_tw_env(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path, dict[st
 
 
 def test_collect_track_work_exit0_exit6_and_conditional_stale_report(
-    tmp_path: Path,
+    non_tmp_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    tmp_path = non_tmp_dir
     board = _load_board()
     journal = _load_journal()
     repo, fleet_path, journal_path, cache_path, _, env = _setup_tw_env(tmp_path)
@@ -420,9 +443,10 @@ def test_collect_track_work_exit0_exit6_and_conditional_stale_report(
 
 
 def test_collect_track_work_claims_failure_and_timeout_surface_partial_coverage(
-    tmp_path: Path,
+    non_tmp_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    tmp_path = non_tmp_dir
     board = _load_board()
     repo, fleet_path, journal_path, cache_path, _, env = _setup_tw_env(tmp_path)
 

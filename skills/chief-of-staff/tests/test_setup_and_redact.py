@@ -7,12 +7,33 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+
+
+@pytest.fixture
+def non_tmp_dir(tmp_path: Path) -> Iterator[Path]:
+    """Yield a temp directory outside /tmp, /var/tmp, and TMPDIR/TMP/TEMP."""
+    resolved = tmp_path.resolve()
+    tmp_roots: list[Path] = [Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"), Path("/private/var/tmp")]  # nosec B108
+    for key in ("TMPDIR", "TMP", "TEMP"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            tmp_roots.append(Path(val).expanduser().resolve())
+    if not any(resolved == root or resolved.is_relative_to(root) for root in tmp_roots):
+        yield tmp_path
+        return
+    cache_dir = REPO_ROOT / ".pytest_cache"
+    cache_dir.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache_dir) as raw_dir:
+        yield Path(raw_dir)
 
 
 def _load_module(name: str, filename: str):
@@ -553,10 +574,11 @@ def test_setup_reports_malformed_saved_binary_as_not_found(
     ],
 )
 def test_setup_init_detects_track_work_signals_without_home_path_leak(
-    tmp_path: Path,
+    non_tmp_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     signal_rel: Path,
 ) -> None:
+    tmp_path = non_tmp_dir
     setup_init = _load_module("chief_of_staff_setup_init_test", "setup_init.py")
 
     fake_home = tmp_path / "home"
@@ -687,9 +709,10 @@ def test_setup_init_generic_github_default_and_custom_overrides_preserved(
 
 
 def test_setup_init_track_work_symlink_policy(
-    tmp_path: Path,
+    non_tmp_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    tmp_path = non_tmp_dir
     setup_init = _load_module("chief_of_staff_setup_init_test", "setup_init.py")
 
     fake_home = tmp_path / "home"
