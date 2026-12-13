@@ -190,6 +190,16 @@ def test_manifests_and_hooks_are_consistent() -> None:
     assert GUARD_HOOK_SH.is_file()
     assert GUARD_HOOK_SH.stat().st_mode & stat.S_IXUSR
 
+    # Plugin icon exists as a square 512..2048px PNG under 2 MB.
+    icon_path = REPO_ROOT / ".claude-plugin" / "icon.png"
+    assert icon_path.is_file(), "Missing .claude-plugin/icon.png"
+    icon_bytes = icon_path.read_bytes()
+    assert icon_bytes[:8] == b"\x89PNG\r\n\x1a\n" and icon_bytes[12:16] == b"IHDR"
+    icon_w = int.from_bytes(icon_bytes[16:20], "big")
+    icon_h = int.from_bytes(icon_bytes[20:24], "big")
+    assert icon_w == icon_h and 512 <= icon_w <= 2048, f"Invalid icon dimensions: {icon_w}x{icon_h}"
+    assert len(icon_bytes) < 2 * 1024 * 1024, f"Icon exceeds 2 MB: {len(icon_bytes)} bytes"
+
     # All 3 hook configs invoke the fast-path wrapper with timeout=10 and no CWD fallback.
     agy_entry = root_hooks["chief-of-staff-guard"]["PreToolUse"][0]
     claude_entry = claude_hooks["hooks"]["PreToolUse"][0]

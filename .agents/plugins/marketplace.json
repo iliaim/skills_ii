@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "skills-ii",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "description": "Six portable Agent Skills: five coordinated multi-agent workflow skills (executive coordination, orchestration, dispatch, communication, and session forensics) plus standalone agent-skills-refactoring.",
       "source": {
         "source": "local",
