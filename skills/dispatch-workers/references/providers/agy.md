@@ -1,6 +1,6 @@
 # Provider: Antigravity (`agy`)
 
-Load only when dispatching a worker or cold reviewer to Antigravity (verified against `agy 1.5.30`). Shared ownership, prompt core, and checkout gates live in [task-contract.md](../task-contract.md).
+Load only when dispatching a worker or cold reviewer to Antigravity (flags verified against `agy 1.6.1 --help`; headless permission behaviour below is observed on `agy 1.6.1`, not documented). Shared ownership, prompt core, and checkout gates live in [task-contract.md](../task-contract.md).
 
 ## Tier-1 native dispatch (Antigravity caller)
 
@@ -42,7 +42,7 @@ SKILLS_II_BRIEF_EOF
 ```
 
 - **Cold read-only reviewer launch — `R0-soft` disclosure & fail-closed fallback**:
-  `agy 1.5.30` supports `--mode plan --sandbox`, which prevents file writes but **lacks a hard per-run web/MCP kill flag** (`R0-soft` only).
+  `agy 1.6.1` supports `--mode plan --sandbox`, which prevents file writes but **lacks a hard per-run web/MCP kill flag** (`R0-soft` only). A sandboxed run may also request `BypassSandbox` for some commands (for example `git` reading system paths), so treat plan+sandbox as `R0-soft`, never as a hard boundary.
   - When policy requires **strict `R0`** (zero web/MCP) or **`R0+split`** (Tier-2 empty-dir lookup), cross-dispatch to Claude or Codex via `safe_exec.py dispatch --provider claude|codex --role reviewer --profile R0 ...`.
   - `safe_exec.py --strict-r0` refuses `agy` with exit `2`. If policy requires strict `R0` and neither `claude` nor `codex` is available, **fail closed** (refuse silent downgrade to `R0-soft`) and escalate via `Decide:`.
   - When `R0-soft` is explicitly acceptable:
@@ -54,9 +54,13 @@ SKILLS_II_BRIEF_EOF
 <literal review brief>
 SKILLS_II_BRIEF_EOF
 )
-  agy --mode plan --sandbox --output-format stream-json "-p=$brief" < /dev/null
+  agy --mode plan --sandbox --settings <readonly-settings.json> --output-format stream-json "-p=$brief" < /dev/null
 )
 ```
+
+  **Headless permissions (observed):** `-p` cannot show a permission prompt, so any tool call that needs one is soft-denied and the run can end with **no output at all**. Pass `--settings <file>` (session-only, never saved) with a `permissions.allow` list of read-only prefix rules, for example `{"permissions": {"allow": ["command(grep)", "command(ls)", "command(git log)", "command(git diff)"]}}`. Rules match by command prefix with no wildcards; compound commands (`;`, `&&`, `||`, pipes) do not match, so tell the worker to run one simple command per call.
+
+- **Model selection**: Discover model IDs at launch with `agy models` and pass one with `--model`; never hardcode model names, because availability depends on the sign-in method and plan (check sign-in with `agy login --status`).
 
 - **Resume exact conversation** (idle conversation only; never `--continue`):
   Before resuming, run the pre-resume safety checks in [agent-communication/references/antigravity.md#local-brain-transcripts](../../../agent-communication/references/antigravity.md#local-brain-transcripts) and [caller-owned workers and exact-ID continuation](../../../agent-communication/references/antigravity.md#caller-owned-workers-and-exact-id-continuation) — verify exact-ID turn state metadata-first (via `inspect_jsonl.py --backend agy`, using `--tail-bytes` on >16 MB transcripts) alongside live process evidence to prove the conversation is idle before continuing:

@@ -215,6 +215,11 @@ def test_restored_safety_invariants_and_unified_verdict_token() -> None:
     assert "canonical JSON checkpoint and terminal-report fields" in skill_text
     assert "chief-of-staff" in skill_text and "interactive human turns only" in skill_text
 
+    # Brief growth, single fleet pause switch, owner-answer wake
+    assert "stated word cap" in skill_text and "never by appending" in skill_text
+    assert "exactly one pause switch" in skill_text and "every restart path" in skill_text
+    assert "must wake or re-queue the work waiting on it" in skill_text
+
     # Unified checker verdict token: APPROVE vs CHANGES REQUIRED (no APPROVED drift)
     for doc_name, text in (
         ("orchestrate-agents/SKILL.md", skill_text),

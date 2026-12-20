@@ -134,6 +134,9 @@ def test_tier2_posix_unset_heredoc_safe_exec_and_cold_reviewer_profiles() -> Non
     assert "--conversation" in agy_text
     assert "R0-soft" in agy_text
     assert "--strict-r0" in agy_text
+    assert "permissions.allow" in agy_text and "--settings" in agy_text
+    assert "agy models" in agy_text
+    assert "BypassSandbox" in agy_text
 
     # 2. Claude: ANTHROPIC_API_KEY, forbids isolation: "worktree" on Reviewer subagents, strict MCP, verified R0/R0+split/R0-runtime/R1-curated
     assert "ANTHROPIC_API_KEY" in claude_text
