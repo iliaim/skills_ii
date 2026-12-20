@@ -330,6 +330,24 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(tmp_path: Path) -> N
     assert agy_soft.returncode == 0
     assert json.loads(agy_soft.stdout)["argv"] == ["agy", "--mode", "plan", "--sandbox", "--output-format", "stream-json", f"-p={brief.read_text(encoding='utf-8')}"]
 
+    # --agy-settings passes a validated session-only settings file as --settings <abs path> (agy only).
+    settings = tmp_path / "readonly-settings.json"
+    settings.write_text(json.dumps({"permissions": {"allow": ["command(grep)", "command(git log)"]}}), encoding="utf-8")
+    agy_set = _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--agy-settings", str(settings), "--dry-run"])
+    assert agy_set.returncode == 0, agy_set.stderr
+    assert json.loads(agy_set.stdout)["argv"] == ["agy", "--settings", str(settings), "--mode", "plan", "--sandbox", "--output-format", "stream-json", f"-p={brief.read_text(encoding='utf-8')}"]
+    bad_settings = tmp_path / "bad-settings.json"
+    bad_settings.write_text("[1]", encoding="utf-8")
+    link_settings = tmp_path / "link-settings.json"
+    link_settings.symlink_to(settings)
+    for bad in (bad_settings, link_settings, tmp_path / "missing.json"):
+        assert _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--agy-settings", str(bad), "--dry-run"]).returncode == 2
+    assert _run_safe_exec(["dispatch", "--provider", "codex", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--agy-settings", str(settings), "--dry-run"]).returncode == 2
+    remote_set = _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--host", "gpu1", "--cwd", "/srv/work", "--brief-file", str(brief), "--fleet-config", str(fleet), "--agy-settings", "/srv/cfg/ro.json", "--dry-run"])
+    assert remote_set.returncode == 0, remote_set.stderr
+    assert "agy --settings /srv/cfg/ro.json --mode plan" in json.loads(remote_set.stdout)["argv"][-1]
+    assert _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--host", "gpu1", "--cwd", "/srv/work", "--brief-file", str(brief), "--fleet-config", str(fleet), "--agy-settings", "cfg/ro.json", "--dry-run"]).returncode == 2
+
     # Grok reviewer emits --permission-mode plan --disable-web-search --single=<brief>; worker emits --single=<brief>.
     grok_rev = _run_safe_exec(["dispatch", "--provider", "grok", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"])
     assert grok_rev.returncode == 0
