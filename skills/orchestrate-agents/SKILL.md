@@ -46,7 +46,7 @@ Escalate only an unresolved decision beyond existing authority: new spend/billin
 
 Compose with `ask-smart-questions` to format `Decide:` (and `needs:owner` in a tracker; in `track-work` repos persist via `issue.mjs new decide`, `issue.mjs link <N> --blocked-by <D>`, and `issue.mjs answer <D> --read-as "<decision>" (--said "<quote>" --from "<where>" | --source <url>)`) with the exact blocked decision, options, trade-offs, and a recommended choice. Bind an answer to that decision and current scope/revision through either an interactive human turn (`Decide: <choice>`) or, in unattended `repo-queue` runs, an `ANSWER:` tracker comment whose author the tracker API verifies as the repository owner or configured trusted owner allowlist. Reject bot/agent authors, prefix-only claims, stale or mismatched answers, and silent timer defaults.
 
-A verified owner answer must wake or re-queue the work waiting on it; do not rely on the waiting agent polling for it.
+When a verified owner answer lands, a verified observer or queue transition must re-queue or surface the waiting work rather than relying on the waiting agent to poll; continuing that work still needs authority per §5.
 
 Retain the verified source identity, decision, author, scope, and revision with the stream record and reuse that provenance while unchanged; recheck only changed scope, conflicting evidence, or revocation. A trusted tracker answer resolves only its matched stream decision. It does not approve a new Chief-owned decision (headed `chief-of-staff` sessions accept binding decisions strictly from interactive human turns only), bypass a live permission gate, or authorize unrelated actions. [Chief of staff](../chief-of-staff/SKILL.md) retains its own approval boundary.
 
@@ -54,7 +54,7 @@ Retain the verified source identity, decision, author, scope, and revision with 
 
 Keep briefs pointer-first: objective, scope, authority, context, expected result/evidence, and concrete blocker reporting. For writes, specify the isolated checkout or authorized exclusive shared-write interval, starting revision, allowed scope, and integration owner. Children must verify actual checkout identity before editing and must not silently choose another checkout or create descendants.
 
-Give each standing or reused brief a stated word cap. Fold lessons in by replacing text, never by appending; when a brief outgrows its cap, rebuild it from its base template.
+Give standing or reused brief templates a stated word cap. Fold lessons in by replacing text, never by appending; when a brief outgrows its cap, rebuild it from its base template.
 
 An ordinary native result can state what changed, evidence, unfinished work, and the next gate in prose (or the 4-part markdown handoff `Changed` linking `Refs #N` never `Closes #N` / `Evidence` / `Unfinished` / `State left` in `repo-queue`). Use the canonical JSON checkpoint and terminal-report fields in [structured attached reports](../dispatch-workers/references/task-contract.md#attached-child-reporting), formal resource claims, and revision-bound admission records when their `thread-graph` / asynchronous/durable or machine-consumer conditions apply. Existing or adopted children retain their original first message. A timed wait names who can resolve it, the end condition, and the actual observer (`Waiting:` + separate `Review by: <UTC>` in `repo-queue`; `Waiting: <who> | ends when <condition> | re-check <UTC>` in `thread-graph`; a wait note is a format, not a scheduler).
 
@@ -82,7 +82,7 @@ Without integration authority, report `accepted-but-not-integrated`, preserve th
 
 Diagnose from live signals (`ps`, active `git push`/CI, transcript `turn_state` via `inspect_jsonl.py --tail-bytes`, repeated tool-error loops), exact task state, retained sends, and the actual missing result (`15m` quiet-ended / `60m` mid-turn windows are backstops only). Elapsed time or silence can prompt inspection; neither proves failure nor authorizes another message, continuation, writer, or owner transfer.
 
-A fleet has exactly one pause switch, and every restart path (relaunch, successor, scheduler, watchdog) checks it before starting work.
+Design requirement for a project that runs a persistent fleet: provide exactly one pause switch, document its location in the project's config or overlay, and make every restart path (relaunch, successor, scheduler, watchdog) check it before starting work.
 
 Follow `agent-communication`'s send-once and reconciliation rules: never send repeated nudges or reworded prompts to chase an unacknowledged or indeterminate send; reconcile read-only and wait for a newer owner checkpoint before sending another advisory message unless a materially new safety condition requires escalation.
 

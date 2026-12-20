@@ -15,7 +15,7 @@ Prefer [safe_exec.py](../../scripts/safe_exec.py) (strictly non-Chief; exits `2`
 ```sh
 python3 <skill-dir>/scripts/safe_exec.py dispatch \
   --provider agy --role worker \
-  --cwd <worktree> --brief-file <brief.txt>
+  --cwd <worktree> --brief-file <brief.txt> [--agy-settings <settings.json>]
 ```
 
 When running a manual shell fallback, always use a **POSIX subshell `unset`** of all four Google/Vertex metered keys plus `SKILLS_II_ROLE`, paired with a **single-quoted heredoc `<<'SKILLS_II_BRIEF_EOF'`** and `< /dev/null`:
@@ -23,6 +23,11 @@ When running a manual shell fallback, always use a **POSIX subshell `unset`** of
 ```sh
 unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI AGY_ADC_AUTH SKILLS_II_ROLE
 ```
+
+### Headless permissions and model choice
+
+- **Every headless `-p` run (worker, reviewer, resume) — observed:** `-p` cannot show a permission prompt, so any tool call that needs one is soft-denied and the run can end with **no output at all**. Pass `--settings <file>` (session-only, never saved; via `safe_exec.py dispatch --agy-settings <file>`) with a `permissions.allow` list of prefix rules, for example `{"permissions": {"allow": ["command(grep)", "command(ls)", "command(git log)", "command(git diff)"]}}`. Rules match by command prefix with no wildcards; compound commands (`;`, `&&`, `||`, pipes) do not match, so tell the worker to run one simple command per call. A reviewer's list holds read-only commands only.
+- **Model:** inherit the configured model unless an authorized override applies (see [SKILL.md](../../SKILL.md)). Before launch, use `agy models` to check that the configured or override model ID exists for the current sign-in (availability depends on sign-in method and plan; `agy login --status` checks sign-in); never hardcode or invent model IDs.
 
 ### Mandatory pre-launch guard check
 
@@ -37,7 +42,7 @@ Before launching any non-plan `agy` worker that can edit files or run shell comm
 <literal worker brief>
 SKILLS_II_BRIEF_EOF
 )
-  agy --output-format stream-json "-p=$brief" < /dev/null
+  agy --settings <settings.json> --output-format stream-json "-p=$brief" < /dev/null
 )
 ```
 
@@ -57,10 +62,6 @@ SKILLS_II_BRIEF_EOF
   agy --mode plan --sandbox --settings <readonly-settings.json> --output-format stream-json "-p=$brief" < /dev/null
 )
 ```
-
-  **Headless permissions (observed):** `-p` cannot show a permission prompt, so any tool call that needs one is soft-denied and the run can end with **no output at all**. Pass `--settings <file>` (session-only, never saved) with a `permissions.allow` list of read-only prefix rules, for example `{"permissions": {"allow": ["command(grep)", "command(ls)", "command(git log)", "command(git diff)"]}}`. Rules match by command prefix with no wildcards; compound commands (`;`, `&&`, `||`, pipes) do not match, so tell the worker to run one simple command per call.
-
-- **Model selection**: Discover model IDs at launch with `agy models` and pass one with `--model`; never hardcode model names, because availability depends on the sign-in method and plan (check sign-in with `agy login --status`).
 
 - **Resume exact conversation** (idle conversation only; never `--continue`):
   Before resuming, run the pre-resume safety checks in [agent-communication/references/antigravity.md#local-brain-transcripts](../../../agent-communication/references/antigravity.md#local-brain-transcripts) and [caller-owned workers and exact-ID continuation](../../../agent-communication/references/antigravity.md#caller-owned-workers-and-exact-id-continuation) — verify exact-ID turn state metadata-first (via `inspect_jsonl.py --backend agy`, using `--tail-bytes` on >16 MB transcripts) alongside live process evidence to prove the conversation is idle before continuing:

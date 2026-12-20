@@ -272,6 +272,24 @@ def _run_dispatch(args: argparse.Namespace) -> int:
             raise SafeExecError(f"Unsafe SSH target: {ssh_target!r}")
         if args.role == "lookup":
             raise SafeExecError("--role lookup must run locally in an isolated 0700 temp directory.")
+    settings_path: str | None = None
+    if args.agy_settings is not None:
+        if args.provider != "agy":
+            raise SafeExecError("--agy-settings applies only to --provider agy.")
+        raw_settings = os.fspath(args.agy_settings)
+        if raw_settings.startswith("-") or "\x00" in raw_settings or ".." in Path(raw_settings).parts:
+            raise SafeExecError(f"Unsafe --agy-settings path: {raw_settings!r}")
+        if ssh_target is None:
+            try:
+                if not isinstance(json.loads(_read_regular_nofollow(args.agy_settings, "--agy-settings")), dict):
+                    raise SafeExecError("--agy-settings must contain a JSON object.")
+            except json.JSONDecodeError as exc:
+                raise SafeExecError(f"Invalid JSON in --agy-settings: {exc}") from exc
+            settings_path = os.path.abspath(os.path.expanduser(raw_settings))
+        elif not raw_settings.startswith("/"):
+            raise SafeExecError("Remote --agy-settings must be an absolute path on the target host.")
+        else:
+            settings_path = raw_settings
     if args.brief_file is not None:
         brief = _read_regular_nofollow(args.brief_file, "--brief-file")
     elif args.brief_stdin:
@@ -293,6 +311,8 @@ def _run_dispatch(args: argparse.Namespace) -> int:
             args.provider, binary, args.role, args.profile, run_cwd, brief,
             strict_r0=args.strict_r0, session_id=args.session_id,
         )
+        if settings_path is not None:
+            inner = [inner[0], "--settings", settings_path, *inner[1:]]
         if ssh_target is not None:
             unset_cmd = "unset " + " ".join(SCRUB_ENV_VARS)
             quoted = " ".join(shlex.quote(tok) for tok in inner)
@@ -357,6 +377,8 @@ def main(argv: list[str] | None = None) -> int:
         p_disp.add_argument("--host", default="local")
         p_disp.add_argument("--ssh-host", default=None)
         p_disp.add_argument("--strict-r0", action="store_true")
+        p_disp.add_argument("--agy-settings", type=Path, default=None,
+                            help="agy only: session-only settings JSON file (e.g. a read-only permissions.allow list).")
         p_disp.add_argument("--dry-run", action="store_true")
 
         args = parser.parse_args(argv)
