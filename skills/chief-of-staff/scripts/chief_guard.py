@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json, os, posixpath, re, shlex, sys
+try: import pwd
+except ImportError: pwd = None  # type: ignore[assignment]
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -34,7 +36,7 @@ _ALLOWED_SKILL_SCRIPTS = frozenset(
 _SAFE_INLINE_ENV = frozenset({"LC_ALL", "LANG", "TZ", "NO_COLOR"})
 _RO_GIT_SUBS = frozenset("blame cat-file check-ignore describe diff for-each-ref grep log ls-files ls-tree merge-base name-rev rev-parse shortlog show show-ref status".split())
 _GIT_SAFE_GLOBAL = frozenset({"--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs"})
-_GIT_BAD_REST = ("--output", "--ext-diff", "--textconv", "--exec-path", "--git-dir", "--work-tree", "--config-env", "--paginate")
+_GIT_BAD_REST = ("--out", "--ext-d", "--textc", "--exec-p", "--git-d", "--work-t", "--config-e", "--pag", "--filt")
 _GIT_BRANCH_RO = frozenset("-a --all -l --list -r --remotes -v -vv --verbose --show-current --no-color --color -i --ignore-case --contains --no-contains --merged --no-merged --points-at --format --sort".split())
 _GIT_BRANCH_VAL = frozenset({"--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--format", "--sort"})
 _GIT_BRANCH_EQ = ("--contains=", "--no-contains=", "--merged=", "--no-merged=", "--points-at=", "--format=", "--sort=", "--color=", "--abbrev=")
@@ -46,7 +48,8 @@ _RO_SHELL = frozenset("[ basename cat cmp cut date diff dirname echo egrep false
 _PATH_KEYS = ("file_path", "path", "Path", "TargetFile", "target_file", "notebook_path", "destination", "filename")
 _CMD_KEYS = ("command", "CommandLine", "cmd", "script")
 _ENV_RE, _SED_RANGE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=.*$"), re.compile(r"^\d+(?:,(?:\d+|\$))?p$")
-_REPO_SLUG_RE, _HARMLESS_REDIR_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$"), re.compile(r"(?:[12]?>\s*/dev/null|[12]>&[12])(?=$|[\s|&;])")
+_REPO_SLUG_RE, _HARMLESS_REDIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$"), re.compile(r"(?:[12]?>[ \t]*/dev/null|[12]>&[12])(?=$|[ \t|&;])")
+_SAFE_BRACE_RE, _PY_EXE_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*(?::-[^$`\\\"'{}()@=]*)?\}"), re.compile(r"^python(?:3(?:\.\d+)?)?$")
 _VAR_NEXT = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_{@*#?$!-")
 _SCRIPT_SPECS = {
     "setup_init.py": ({"--fleet-config"}, {"--repo-root"}, set(), {"-h", "--help"}),
@@ -55,9 +58,9 @@ _SCRIPT_SPECS = {
     "gate_check.py": (set(), {"--repo-root"}, {"--base-ref", "--pr-base", "--pr-head", "--expected-head-sha", "--input"}, {"-h", "--help"}),
 }
 
-def _norm(p: str) -> str: return posixpath.normpath(p.replace("\\", "/"))
+def _norm(p: str) -> str: return "/" + n.lstrip("/") if (n := posixpath.normpath(p.replace("\\", "/"))).startswith("//") else n
 def _has_trav(p: str) -> bool: return ".." in p.replace("\\", "/").split("/")
-def _exp_home(p: str, h: str) -> str: return h if p == "~" else (f"{h}/{p[2:]}" if p.startswith("~/") else p)
+def _exp_home(p: str, h: str) -> str: return h if p == "~" else (f"{h.rstrip('/')}/{p[2:]}" if p.startswith("~/") else p)
 def _under(cand: str, base: str) -> bool:
     b = base.rstrip("/")
     return cand == "/" if not b else (cand == b or cand.startswith(b + "/"))
@@ -71,17 +74,22 @@ def _expand_variants(roots: list[str]) -> list[str]:
     return out
 def _env_paths(src: Mapping[str, str], keys: tuple[str, ...], home: str) -> list[str]:
     return [e for k in keys if isinstance(v := src.get(k), str) and v.strip() and "\x00" not in v and not _has_trav(v) and (e := _norm(_exp_home(v.strip(), home))).startswith("/")]
+def _sys_home() -> str:
+    if pwd is None: return "/"
+    try: pw = pwd.getpwuid(os.getuid()).pw_dir
+    except (KeyError, OSError): return "/"
+    return (_norm(pw).rstrip("/") or "/") if isinstance(pw, str) and pw and "\x00" not in pw and not _has_trav(pw) and pw.startswith("/") else "/"
 def _env_roots(env: Mapping[str, str] | None) -> tuple[str, list[str], list[str], list[str]]:
     src = env if env is not None else os.environ
-    home = (h.rstrip("/") or "/") if (h := src.get("HOME")) else (str(Path.home()).rstrip("/") or "/")
+    home = (_norm(h.strip()).rstrip("/") or "/") if isinstance((h := src.get("HOME")), str) and h.strip() and "\x00" not in h and not _has_trav(h) and h.strip().startswith("/") else _sys_home()
     gemini = [f"{home}/.gemini"] + [p for g in _env_paths(src, ("AGY_GEMINI_ROOT", "GEMINI_ROOT", "GEMINI_HOME", "GEMINI_CLI_HOME"), home) for p in (g, f"{g}/.gemini")]
     bases = [f"{home}/.config", f"{home}/.local/state"] + _env_paths(src, ("XDG_CONFIG_HOME", "XDG_STATE_HOME"), home)
     chief = [f"{b}/{ns}" for b in bases for ns in ("skills-ii", "chief-of-staff")] + [f"{g}/{p}/brain" for g in gemini for p in ("antigravity", "antigravity-cli", "antigravity-ide")]
-    untrusted = _expand_variants(chief + list(_TMP_ROOTS) + _env_paths(src, ("TMPDIR", "TMP", "TEMP"), home))
+    untrusted = _expand_variants(chief + ([] if (sh := _sys_home()) in ("", "/", home) else [f"{sh}/{p}" for p in (".config/skills-ii", ".config/chief-of-staff", ".local/state/skills-ii", ".local/state/chief-of-staff", ".gemini/antigravity/brain", ".gemini/antigravity-cli/brain", ".gemini/antigravity-ide/brain")]) + list(_TMP_ROOTS) + _env_paths(src, ("TMPDIR", "TMP", "TEMP"), home))
     std_cands = [f"{g}/config/plugins" for g in gemini] + [f"{home}/{p}" for p in (".claude/skills", ".codex/skills", ".agents/skills")] + [f"{e}/skills" for e in _env_paths(src, ("CLAUDE_CONFIG_DIR", "CODEX_HOME"), home)]
-    return home, chief, untrusted, [r for r in _expand_variants(std_cands) if not any(_under(r, b) for b in untrusted)]
+    return home, [_norm(r) for r in chief], untrusted, [r for r in _expand_variants(std_cands) if not any(_under(r, b) for b in untrusted)]
 def _resolve_path(raw: str | None, cwd: str | None, env: Mapping[str, str] | None) -> str | None:
-    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or _has_trav(raw): return None
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or "\\" in raw or _has_trav(raw): return None
     if (exp := _exp_home(raw.strip(), _env_roots(env)[0])).startswith("~"): return None
     norm = _norm(exp) if exp.startswith("/") else (_norm(f"{c}/{exp}") if cwd is not None and (c := _resolve_path(cwd, None, env)) is not None else None)
     return None if norm is None or _has_trav(norm) else norm
@@ -112,7 +120,7 @@ def _valid_repo_root(raw: str | None, cwd: str | None, env: Mapping[str, str] | 
     return all(c != "/" and c not in homes and not any(_under(c, b) for b in blocked) for c in (norm, real))
 
 def _scan_shell(cmd: str) -> tuple[list[tuple[str, bool]] | None, str]:
-    if not isinstance(cmd, str) or not cmd.strip() or any(c in cmd for c in ("\x00", "\n", "\r")):
+    if not isinstance(cmd, str) or not cmd.strip() or any(c in cmd for c in ("\x00", "\n", "\r", "\v", "\f")):
         return (None, "use single-line read-only commands without newlines or control characters.")
     segs, buf, in_s, in_d, esc, has_var, i, n = [], [], False, False, False, False, 0, len(cmd)
     redir_msg = "use Write/Edit on allowed Chief paths instead of shell redirection or substitution."
@@ -123,20 +131,14 @@ def _scan_shell(cmd: str) -> tuple[list[tuple[str, bool]] | None, str]:
         if ch == "'" and not in_d: in_s = not in_s; buf.append(ch); i += 1; continue
         if ch == '"' and not in_s: in_d = not in_d; buf.append(ch); i += 1; continue
         if not in_s:
-            if ch == "`" or (ch == "$" and i + 1 < n and (cmd[i + 1] == "(" or (not in_d and cmd[i + 1] in ("'", '"')))): return (None, redir_msg)
+            if ch == "`" or (ch == "$" and i + 1 < n and (cmd[i + 1] in ("(", "[") or (not in_d and cmd[i + 1] in ("'", '"')))): return (None, redir_msg)
             if ch == "$" and i + 1 < n and cmd[i + 1] == "{":
-                depth, j = 1, i + 2
-                while j < n and depth > 0:
-                    if cmd[j] == "\\": j += 2; continue
-                    if cmd[j] == "{": depth += 1
-                    elif cmd[j] == "}": depth -= 1
-                    elif cmd[j] == "=": return (None, redir_msg)
-                    j += 1
-                if depth != 0: return (None, "unbalanced quotes or trailing operator in shell command.")
+                if not (m := _SAFE_BRACE_RE.match(cmd, i + 1)): return (None, redir_msg)
+                has_var = True; buf.append("$" + m.group(0)); i = m.end(); continue
             if ch == "$" and i + 1 < n and cmd[i + 1] in _VAR_NEXT: has_var = True
         if not in_s and not in_d:
             if ch == "#" and (i == 0 or cmd[i - 1] in " \t|&;"): return (None, "shell comments (#) are denied in Chief mode.")
-            if ch in ("(", ")") or cmd.startswith(("<<", "<>", "&>"), i): return (None, redir_msg)
+            if ch in ("(", ")", "<", "{", "}") or cmd.startswith(("<<", "<>", "&>"), i): return (None, redir_msg)
             if ch == ">" or (ch in ("1", "2") and i + 1 < n and cmd[i + 1] == ">" and (i == 0 or cmd[i - 1] in " \t|&;")):
                 if ch == ">" and i > 0 and cmd[i - 1].isdigit() and (i == 1 or cmd[i - 2] in " \t|&;"): return (None, redir_msg)
                 if m := _HARMLESS_REDIR_RE.match(cmd, i): buf.append(" "); i = m.end(); continue
@@ -149,30 +151,32 @@ def _scan_shell(cmd: str) -> tuple[list[tuple[str, bool]] | None, str]:
         buf.append(ch); i += 1
     return (None, "unbalanced quotes or trailing operator in shell command.") if in_s or in_d or esc or not (tail := "".join(buf).strip()) else (segs + [(tail, has_var)], "")
 
+def _bad_dir(norm: str, untrusted: list[str]) -> bool:
+    if _has_symlink(norm) or any(_under(norm, b) for b in untrusted): return True
+    try: return Path(norm).exists() and any(_under(_norm(str(Path(norm).resolve())), b) for b in untrusted)
+    except OSError: return True
+
 def _check_git(args: list[str], cwd: str | None, env: Mapping[str, str] | None) -> bool:
     if args == ["--version"]: return True
     _, chief, untrusted, _ = _env_roots(env)
-    if (cn := _resolve_path(cwd, None, env)) is not None and any(_under(cn, b) for b in _expand_variants(chief)): return False
+    if cwd is not None and ((cn := _resolve_path(cwd, None, env)) is None or _bad_dir(cn, untrusted)): return False
     eff_cwd, i = cwd, 0
     while i < len(args) and args[i].startswith("-"):
         t = args[i]
         if t == "-C" or (t.startswith("-C") and len(t) > 2):
             tgt = args[i + 1] if t == "-C" and i + 1 < len(args) else (t[2:] if len(t) > 2 else "")
-            if not tgt or (norm := _resolve_path(tgt, eff_cwd, env)) is None or _has_symlink(norm) or any(_under(norm, b) for b in untrusted): return False
-            try:
-                if Path(norm).exists() and any(_under(_norm(str(Path(norm).resolve())), b) for b in untrusted): return False
-            except OSError: return False
+            if not tgt or (norm := _resolve_path(tgt, eff_cwd, env)) is None or _bad_dir(norm, untrusted): return False
             eff_cwd = norm
             i += 2 if t == "-C" else 1
         elif t in _GIT_SAFE_GLOBAL: i += 1
         else: return False
     if i >= len(args): return False
     sub, rest = args[i], args[i + 1 :]
-    if any(t == p or t.startswith(p + "=") for t in rest for p in _GIT_BAD_REST): return False
-    if sub == "grep": return all(not (t.startswith(("-O", "--open-files-in-pager")) or (t.startswith("-") and not t.startswith("--") and "O" in t[1:])) for t in rest[: rest.index("--") if "--" in rest else len(rest)])
+    if any(t.startswith("--") and t.split("=", 1)[0].startswith(p) for t in rest for p in _GIT_BAD_REST): return False
+    if sub == "grep": return all(not (t.startswith(("-O", "--op")) or (t.startswith("-") and not t.startswith("--") and "O" in t[1:])) for t in rest[: rest.index("--") if "--" in rest else len(rest)])
     if sub in _RO_GIT_SUBS: return True
     if sub == "branch": return all(t in _GIT_BRANCH_RO or t.startswith(_GIT_BRANCH_EQ) or (not t.startswith("-") and k > 0 and rest[k - 1] in _GIT_BRANCH_VAL) for k, t in enumerate(rest))
-    if sub in ("worktree", "stash", "remote"): return (not rest and sub == "remote") or (bool(rest) and rest[0] in {"worktree": ("list",), "stash": ("list", "show"), "remote": ("-v", "--verbose", "show", "get-url")}[sub])
+    if sub in ("worktree", "stash", "remote"): return (sub == "remote" and rest in ([], ["-v"], ["--verbose"])) or (bool(rest) and rest[0] in {"worktree": ("list",), "stash": ("list", "show"), "remote": ("show", "get-url")}[sub])
     if sub != "config": return False
     list_m, get_m, pos, dd = False, False, 0, False
     for t in rest:
@@ -187,7 +191,7 @@ def _check_git(args: list[str], cwd: str | None, env: Mapping[str, str] | None) 
 def _check_gh(args: list[str]) -> bool:
     if not args: return False
     if args in (["--version"], ["status"]) or args[0] == "search": return True
-    if args[0] == "auth": return len(args) >= 2 and args[1] == "status"
+    if args[0] == "auth": return args == ["auth", "status"]
     if args[0] != "api": return args[0] in _RO_GH_NOUNS and len(args) >= 2 and args[1] in _RO_GH_VERBS
     rest = args[1:]
     for k, t in enumerate(rest):
@@ -225,7 +229,7 @@ def _check_script_flags(name: str, args: list[str], cwd: str | None, env: Mappin
         elif name == "gate_check.py" and i == 0 and t in ("config", "convergence"): sub = t; i += 1
         else: return False
     if name == "gate_check.py" and not sub and not is_help: return False
-    if name == "setup_init.py" or (name == "gate_check.py" and sub == "config"):
+    if name == "setup_init.py" or (name == "gate_check.py" and sub == "config") or (name == "briefing_board.py" and "--collect" in args):
         return True if (saw_repo or is_help) else _valid_repo_root(cwd, cwd, env)
     return True
 
@@ -236,14 +240,9 @@ def _check_python(args: list[str], cwd: str | None, env: Mapping[str, str] | Non
     deny = "safe_exec.py and non-allowlisted scripts are blocked in Chief mode; delegate via dispatch-workers."
     if (resolved := _resolve_path(args[i], cwd, env)) is None or posixpath.basename(resolved) not in {posixpath.basename(p) for p in _ALLOWED_SKILL_SCRIPTS}: return (False, deny)
     pkg = {f"{_SKILLS_ROOT}/{rel}" for rel in _ALLOWED_SKILL_SCRIPTS}
-    trusted, untrusted, cn = set(pkg), _env_roots(env)[2], _resolve_path(cwd, None, env)
-    if cn is not None and not _has_symlink(cn) and not any(_under(cn, p) for p in untrusted):
-        try: cr = _norm(str(Path(cn).resolve(strict=True)))
-        except (OSError, RuntimeError): cr = cn
-        trusted.update(f"{cr}/{p}/{rel}" for p in ("skills", ".agents/skills") for rel in _ALLOWED_SKILL_SCRIPTS)
     try: in_pkg = _norm(str(Path(resolved).resolve(strict=True))) in pkg
     except (OSError, RuntimeError): in_pkg = False
-    if (real := _safe_script(resolved, cwd, env, allow_std_exempt=in_pkg)) is None or _norm(str(real)) not in trusted: return (False, deny)
+    if (real := _safe_script(resolved, cwd, env, allow_std_exempt=in_pkg)) is None or _norm(str(real)) not in pkg: return (False, deny)
     return (_check_script_flags(real.name, args[i + 1 :], cwd, env), "invalid or disallowed script flag/path for Chief mode.")
 
 def _check_node(args: list[str], cwd: str | None, env: Mapping[str, str] | None) -> tuple[bool, str]:
@@ -255,32 +254,33 @@ def _check_node(args: list[str], cwd: str | None, env: Mapping[str, str] | None)
     in_cwd = cn is not None and not _has_symlink(cn) and not any(_under(cn, p) for p in untrusted) and resolved == f"{cn}/.agents/skills/track-work/scripts/{script}"
     if not (in_std or in_cwd) or (real := _safe_script(resolved, cwd, env, allow_std_exempt=in_std)) is None or real.name != script or real.parent.name != "scripts": return (False, hint)
     rest = args[1:]
-    if script == "queue.mjs": return (len(rest) == 2 and rest[0] == "--repo" and bool(_REPO_SLUG_RE.fullmatch(rest[1])), hint)
+    if script == "queue.mjs": return (len(rest) == 2 and rest[0] == "--repo" and bool(_REPO_SLUG_RE.fullmatch(rest[1])) and rest[1].split("/", 1)[1] not in (".", "..") and ".." not in rest[1], hint)
     if not rest or rest[0] not in _TW_RO_SUBS or (rest[0] == "sweep" and any(t == "--apply" or t.startswith("--apply=") for t in rest[1:])): return (False, hint)
     return (False, "track-work `issue.mjs lease` in Chief mode requires both `--metadata` and `--json`.") if rest[0] == "lease" and not ("--metadata" in rest[1:] and "--json" in rest[1:]) else (True, "")
 
 def _check_cli_or_util(exe: str, args: list[str]) -> bool:
     if exe == "claude":
-        bad = {"-p", "--print", "--resume", "--continue", "--dangerously-skip-permissions", "install", "uninstall", "enable", "disable", "configure", "stop", "kill", "rm", "purge"}
-        return bool(args) and not any(a in bad or a.startswith(("-p", "--resume=", "--permission-mode")) for a in args) and (args in (["--version"], ["-v"]) or args[0] in ("agents", "logs") or (args[0] in ("plugin", "plugins") and len(args) >= 2 and args[1] in ("list", "validate", "details")))
+        bad = {"-p", "--print", "-r", "--resume", "-c", "--continue", "--dangerously-skip-permissions", "--dangerously-bypass-permissions", "--debug-file", "install", "uninstall", "enable", "disable", "configure", "stop", "kill", "rm", "purge"}
+        return bool(args) and not any(a in bad or a.startswith(("-p", "-r", "-c", "--print=", "--resume=", "--continue=", "--permission-mode", "--plugin-dir", "--mcp-config", "--settings", "--debug-file=", "--dangerously-", "--allow-dangerously-")) for a in args) and (args in (["--version"], ["-v"], ["--help"], ["-h"]) or args[0] in ("agents", "logs") or (args[0] in ("plugin", "plugins") and len(args) >= 2 and args[1] in ("list", "validate", "details")))
     if exe == "agy":
-        bad = {"-p", "--print", "--prompt", "-i", "--prompt-interactive", "--conversation", "-r", "--resume", "-c", "--continue", "--dangerously-skip-permissions", "--settings", "--yolo", "install", "uninstall", "enable", "disable", "import", "link", "clean", "compact", "delete", "rm", "create", "remove", "stop", "kill", "reset", "set", "update"}
-        return bool(args) and not any(a in bad or a.startswith(("-p", "-r", "-c", "-i", "--print=", "--prompt=", "--prompt-interactive=", "--conversation=", "--resume=", "--continue=", "--settings=", "--permission-mode", "--dangerously-skip-permissions")) for a in args) and (args in (["--version"], ["-v"]) or args[0] in ("usage", "agents", "agent", "models") or (args[0] == "conversations" and len(args) >= 2 and args[1] == "list") or (args[0] in ("plugin", "plugins") and len(args) >= 2 and args[1] in ("list", "validate", "help")))
+        bad = {"-p", "--print", "--prompt", "-i", "--prompt-interactive", "--conversation", "-r", "--resume", "-c", "--continue", "--settings", "--yolo", "install", "uninstall", "enable", "disable", "import", "link", "clean", "compact", "delete", "rm", "create", "remove", "stop", "kill", "reset", "set", "update"}
+        return bool(args) and not any(a in bad or a.startswith(("-p", "-r", "-c", "-i", "--print=", "--prompt=", "--prompt-interactive=", "--conversation=", "--resume=", "--continue=", "--settings=", "--permission-mode", "--dangerously-", "--yolo=")) for a in args) and (args in (["--version"], ["-v"], ["--help"], ["-h"]) or args[0] in ("usage", "models") or (args[0] in ("agents", "agent") and (len(args) == 1 or args[1] in ("list", "status", "help", "--help", "-h", "--json"))) or (args[0] == "conversations" and len(args) >= 2 and args[1] == "list") or (args[0] in ("plugin", "plugins") and len(args) >= 2 and args[1] in ("list", "validate", "help")))
     if exe == "codex":
-        return bool(args) and not any(a in ("-c", "--config", "exec", "resume", "fork", "delete", "archive") or a.startswith(("-c", "--config=")) for a in args) and (args in (["--version"], ["-V"]) or args[0] == "doctor" or (args[0] == "features" and len(args) >= 2 and args[1] in ("list", "help")))
+        return bool(args) and not any(a in ("-c", "--config", "-s", "--sandbox", "--full-auto", "--enable", "--yolo", "exec", "resume", "fork", "delete", "archive") or a.startswith(("-c", "--config=", "-s", "--sandbox=", "--full-auto=", "--enable=", "--yolo=", "--dangerously-")) for a in args) and (args in (["--version"], ["-V"], ["--help"], ["-h"]) or args[0] == "doctor" or (args[0] == "agents" and (len(args) == 1 or args[1] in ("list", "status", "help", "--help", "-h", "--json"))) or (args[0] == "features" and len(args) >= 2 and args[1] in ("list", "help")))
+    if exe == "grok": return args in (["--version"], ["-v"], ["--help"], ["-h"])
     if exe == "sed": return len(args) >= 2 and args[0] == "-n" and bool(_SED_RANGE_RE.fullmatch(args[1])) and (len(args) < 3 or args[2] == "--" or all(not t.startswith("-") for t in args[2:]))
     pre_dd = args[: args.index("--") if "--" in args else len(args)]
-    if exe == "printf": return all(not t.startswith("-") for t in pre_dd)
-    if exe == "sort": return all(not (t in ("-o", "--output", "--compress-program") or t.startswith(("--output=", "--compress-program=")) or (t.startswith("-") and not t.startswith("--") and "o" in t[1:])) for t in pre_dd)
-    if exe == "rg": return all(not (t == "--pre" or t.startswith("--pre=")) for t in pre_dd)
-    if exe == "find": return not any(t in ("-delete", "-fls") or t.startswith(("-exec", "-ok", "-fprint")) for t in args)
+    if exe == "printf": return all(not t.startswith("-") for t in pre_dd) and (not args or "$" not in (args[1] if args[0] == "--" and len(args) > 1 else args[0]))
+    if exe == "sort": return all(not (t == "-o" or t.startswith(("--o", "--co")) or (t.startswith("-") and not t.startswith("--") and "o" in t[1:])) for t in pre_dd)
+    if exe == "rg": return all(not (t in ("--pre", "--pre-glob", "--hostname-bin") or t.startswith(("--pre=", "--pre-glob=", "--hostname-bin="))) for t in pre_dd)
+    if exe == "find": return not any(t in ("-delete", "-fdelete", "-fls") or t.startswith(("-exec", "-ok", "-fprint")) for t in args)
     if exe == "uniq":
         pos, skip, dd = 0, False, False
         for t in args:
             if skip: skip = False
-            elif not dd and t == "--": dd = True
-            elif not dd and t in ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"): skip = True
-            elif dd or not t.startswith("-") or t == "-": pos += 1
+            elif pos == 0 and not dd and t == "--": dd = True
+            elif pos == 0 and not dd and t in ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"): skip = True
+            elif dd or pos > 0 or not t.startswith("-") or t == "-": pos += 1
         return pos <= 1
     return exe in _RO_SHELL
 
@@ -295,7 +295,7 @@ def _check_tokens(tokens: list[str], cwd: str | None, env: Mapping[str, str] | N
     if not raw or any(c in raw for c in ("\x00", "\\", "$", "`")): return (False, "untrusted executable path denied.")
     exe = raw if "/" not in raw else (posixpath.basename(_norm(raw)) if not _has_trav(raw) and posixpath.dirname(_norm(raw)) in _TRUSTED_BIN_DIRS else None)
     if exe is None or (has_var and exe not in ("echo", "printf")): return (False, "variable expansion on non-echo/printf commands or untrusted executable paths are denied.")
-    if exe == "python" or exe.startswith("python3"): return _check_python(args, cwd, env)
+    if _PY_EXE_RE.fullmatch(exe): return _check_python(args, cwd, env)
     if exe == "node": return _check_node(args, cwd, env)
     if exe == "git": return (_check_git(args, cwd, env), "only read-only git inspection on safe repos is allowed in Chief mode.")
     if exe == "gh": return (_check_gh(args), "only read-only gh queries on allowlisted nouns are allowed in Chief mode.")
@@ -312,7 +312,7 @@ def evaluate(stdin_text: str, env: Mapping[str, str] | None = None) -> tuple[int
         try: parsed = json.loads(stdin_text)
         except json.JSONDecodeError: parsed = None
         if isinstance(parsed, dict): payload, is_agy = parsed, "toolCall" in parsed
-    if str(src_env.get("SKILLS_II_ROLE", "")).strip().lower() != "chief": return _fmt(is_agy, True)
+    if str(src_env.get("SKILLS_II_ROLE", "")).strip(" \t\n\r\v\f").lower() != "chief": return _fmt(is_agy, True)
     if payload is None: return (2, REASON)
     cwd = val if isinstance((val := payload.get("cwd")), str) and val.strip() else None
     if is_agy:
@@ -327,17 +327,23 @@ def evaluate(stdin_text: str, env: Mapping[str, str] | None = None) -> tuple[int
         targets = [v for b in boxes for k in _PATH_KEYS if isinstance((v := b.get(k)), str) and v.strip()]
         return _fmt(is_agy, bool(targets) and all(_allowed_chief_path(t, cwd, src_env) for t in targets), "use Write/Edit only on .agents/orchestration*, ~/.config/skills-ii/, ~/.local/state/skills-ii/, or brain paths.")
     if tool_name in _SHELL_TOOLS:
-        for lk in ("argv", "command"):
-            if isinstance((rl := args.get(lk)), list):
-                if not rl or not all(isinstance(x, str) and x != "" for x in rl): return _fmt(is_agy, False, "invalid shell argv payload.")
-                return _fmt(is_agy, *_check_tokens(list(rl), cwd, src_env))
-        cmd = next((str(args[k]) for k in _CMD_KEYS if isinstance(args.get(k), str) and args[k].strip()), "")
-        segs, err = _scan_shell(cmd)
+        ckeys = [k for k in ("argv", *_CMD_KEYS) if args.get(k) is not None]
+        if len(ckeys) != 1: return _fmt(is_agy, False, "ambiguous or missing shell command payload.")
+        dkeys = [k for k in ("Cwd", "cwd", "workdir", "working_directory") if args.get(k) is not None]
+        eff_cwd = cwd
+        if len(dkeys) > 1 or (dkeys and (not isinstance(dv := args[dkeys[0]], str) or not dv.strip() or (eff_cwd := _resolve_path(dv, cwd, src_env)) is None or _has_symlink(eff_cwd))):
+            return _fmt(is_agy, False, "invalid, ambiguous, or symlinked shell cwd override.")
+        ck, raw_cmd = ckeys[0], args[ckeys[0]]
+        if ck == "argv" or (ck == "command" and isinstance(raw_cmd, list)):
+            if not isinstance(raw_cmd, list) or not raw_cmd or not all(isinstance(x, str) and x != "" and "\x00" not in x for x in raw_cmd): return _fmt(is_agy, False, "invalid shell argv payload.")
+            return _fmt(is_agy, *_check_tokens(list(raw_cmd), eff_cwd, src_env))
+        if not isinstance(raw_cmd, str) or not raw_cmd.strip(): return _fmt(is_agy, False, "invalid shell command payload.")
+        segs, err = _scan_shell(raw_cmd)
         if segs is None: return _fmt(is_agy, False, err)
         for seg, has_var in segs:
             try: lex = shlex.shlex(seg, posix=True, punctuation_chars="|&;"); lex.commenters = ""; tokens = list(lex)
             except ValueError: return _fmt(is_agy, False, "malformed shell quoting.")
-            ok, hint = _check_tokens(tokens, cwd, src_env, has_var=has_var)
+            ok, hint = _check_tokens(tokens, eff_cwd, src_env, has_var=has_var)
             if not ok: return _fmt(is_agy, False, hint)
         return _fmt(is_agy, True)
     return _fmt(is_agy, True) if tool_name in _READONLY_PASSTHROUGH_TOOLS else _fmt(is_agy, False, "unknown tool denied fail-closed.")

@@ -6,12 +6,13 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import shutil
 import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 try:
     import tomllib
@@ -20,6 +21,42 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
 
 PLUGIN_NAME = "skills-ii"
 GUARD_HOOK_NEEDLES = ("chief_guard_hook.sh", "chief_guard.py")
+_PROVIDER_GUARD_PROBES: dict[str, tuple[str, ...]] = {
+    "claude": ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"),
+    "codex": (
+        "Edit",
+        "Write",
+        "MultiEdit",
+        "NotebookEdit",
+        "apply_patch",
+        "Bash",
+        "bash",
+        "Shell",
+        "shell",
+        "exec_command",
+        "shell_command",
+        "write_stdin",
+        "delete_file",
+        "remove_file",
+        "move_file",
+        "rename_file",
+    ),
+    "antigravity": (
+        "write_to_file",
+        "write_file",
+        "edit_file",
+        "create_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "delete_file",
+        "remove_file",
+        "move_file",
+        "rename_file",
+        "apply_patch",
+        "run_command",
+        "send_command_input",
+    ),
+}
 DEFAULT_PROVIDERS = ("antigravity", "claude", "codex")
 ALL_DOCTOR_PROVIDERS = ("antigravity", "claude", "codex", "universal")
 VALID_PROVIDERS = ("all", "antigravity", "claude", "codex", "universal")
@@ -32,7 +69,7 @@ ANTIGRAVITY_RUNTIME_ENTRIES = (
     "README.md",
     "skills",
 )
-COPY_IGNORE_NAMES = {".git", ".pytest_cache", "__pycache__", ".venv", ".DS_Store"}
+COPY_IGNORE_NAMES = {".git", ".pytest_cache", "__pycache__", ".venv", ".DS_Store", "tests", "evals", "research"}
 
 
 @dataclass(frozen=True)
@@ -145,7 +182,7 @@ def _ignore_copy_entries(_src: str, names: list[str]) -> set[str]:
 
 
 def _remove_path(path: Path) -> None:
-    if path.is_symlink() or path.is_file():
+    if path.is_symlink() or (os.path.lexists(path) and not path.is_dir()):
         path.unlink()
     elif path.is_dir():
         shutil.rmtree(path)
@@ -160,9 +197,12 @@ def _dest_entry_path(dest: Path) -> Path:
 
 def _is_managed_symlink(dest: Path, repo_root: Path) -> bool:
     """Return True only when symlink `dest` points inside (or directly to) `repo_root`."""
-    raw_target = Path(os.readlink(dest))
-    resolved_target = (raw_target if raw_target.is_absolute() else dest.parent / raw_target).resolve()
-    return resolved_target.is_relative_to(repo_root.resolve())
+    try:
+        raw_target = Path(os.readlink(dest))
+        resolved_target = (raw_target if raw_target.is_absolute() else dest.parent / raw_target).resolve()
+        return resolved_target.is_relative_to(repo_root.resolve())
+    except (OSError, RuntimeError):
+        return False
 
 
 def _check_no_overlap(dest: Path, source: Path, repo_root: Path) -> None:
@@ -180,7 +220,7 @@ def _check_no_overlap(dest: Path, source: Path, repo_root: Path) -> None:
 
 
 def _validate_targets(
-    targets: list[TargetSpec], repo_root: Path, *, uninstall: bool, force: bool
+    targets: list[TargetSpec], repo_root: Path, *, uninstall: bool, force: bool, mode: str = "link"
 ) -> None:
     """Pre-validate all targets before touching disk so conflicts fail atomically."""
     verb = "remove" if uninstall else "overwrite"
@@ -197,7 +237,7 @@ def _validate_targets(
 
         dest = spec.dest
         if dest.is_symlink():
-            if not _is_managed_symlink(dest, repo_root) and not force:
+            if not force and not _is_managed_symlink(dest, repo_root):
                 raise RuntimeError(
                     f"Refusing to {verb} foreign symlink {dest} -> {os.readlink(dest)} without --force"
                 )
@@ -206,14 +246,111 @@ def _validate_targets(
                 raise RuntimeError(
                     f"Refusing to {verb} non-symlink path {dest} without --force"
                 )
+        if not uninstall and mode == "copy":
+            _validate_copy_source(spec, repo_root)
 
 
-def _copy_plugin_runtime(source_repo: Path, dest: Path) -> None:
+def _check_symlink_in_repo(cand: Path, root_resolved: Path) -> Path:
+    try:
+        resolved = cand.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"Refusing broken/looping symlink during copy: {cand}") from exc
+    if not resolved.is_relative_to(root_resolved):
+        raise RuntimeError(f"Refusing symlink escaping repo root during copy: {cand} -> {resolved}")
+    rel_parts = resolved.relative_to(root_resolved).parts
+    if any(part in COPY_IGNORE_NAMES for part in rel_parts):
+        raise RuntimeError(f"Refusing symlink into ignored directory during copy: {cand} -> {resolved}")
+    if resolved.name.endswith((".pyc", ".pyo")):
+        raise RuntimeError(f"Refusing symlink to ignored bytecode file during copy: {cand} -> {resolved}")
+    return resolved
+
+
+def _check_prefix_symlinks(src_abs: Path, root_abs: Path, root_resolved: Path) -> None:
+    for base in (root_abs, root_resolved):
+        if src_abs.is_relative_to(base):
+            cur = base
+            for part in src_abs.relative_to(base).parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    _check_symlink_in_repo(cur, root_resolved)
+            return
+    if src_abs.is_symlink():
+        _check_symlink_in_repo(src_abs, root_resolved)
+
+
+def _walk_dir_no_escaping_symlinks(
+    src_abs: Path,
+    src_real: Path,
+    repo_root: Path,
+    root_resolved: Path,
+    visited: set[Path],
+    clean_dirs: set[Path],
+) -> None:
+    for dirpath, dirnames, filenames in os.walk(src_abs, followlinks=False):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in COPY_IGNORE_NAMES and not d.endswith((".pyc", ".pyo"))
+        ]
+        for entry in (*dirnames, *filenames):
+            if entry in COPY_IGNORE_NAMES or entry.endswith((".pyc", ".pyo")):
+                continue
+            cand = Path(dirpath) / entry
+            if not cand.is_symlink():
+                continue
+            resolved = _check_symlink_in_repo(cand, root_resolved)
+            if not resolved.is_dir():
+                continue
+            if resolved in visited or src_real.is_relative_to(resolved):
+                raise RuntimeError(f"Refusing cyclic symlink directory during copy: {cand} -> {resolved}")
+            _assert_no_escaping_symlinks(resolved, repo_root, _visited=visited, _clean_dirs=clean_dirs)
+
+
+def _assert_no_escaping_symlinks(
+    src: Path,
+    repo_root: Path,
+    _visited: set[Path] | None = None,
+    _clean_dirs: set[Path] | None = None,
+) -> None:
+    visited = set() if _visited is None else _visited
+    clean_dirs = set() if _clean_dirs is None else _clean_dirs
+    root_resolved = repo_root.resolve()
+    root_abs = Path(os.path.abspath(os.fspath(repo_root)))
+    src_abs = Path(os.path.abspath(os.fspath(src)))
+    _check_prefix_symlinks(src_abs, root_abs, root_resolved)
+    if not os.path.lexists(src_abs) or not src_abs.is_dir():
+        return
+    try:
+        src_real = src_abs.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"Refusing broken/looping directory during copy: {src_abs}") from exc
+    if src_real in visited:
+        raise RuntimeError(f"Refusing cyclic symlink directory during copy: {src_abs} -> {src_real}")
+    if src_real in clean_dirs:
+        return
+    visited.add(src_real)
+    try:
+        _walk_dir_no_escaping_symlinks(src_abs, src_real, repo_root, root_resolved, visited, clean_dirs)
+        clean_dirs.add(src_real)
+    finally:
+        visited.discard(src_real)
+
+
+def _validate_copy_source(spec: TargetSpec, repo_root: Path) -> None:
+    if spec.is_plugin:
+        for item_name in ANTIGRAVITY_RUNTIME_ENTRIES:
+            _assert_no_escaping_symlinks(spec.source / item_name, spec.source)
+    else:
+        _assert_no_escaping_symlinks(spec.source, repo_root)
+
+
+def _copy_plugin_runtime(source_repo: Path, dest: Path, *, validated: bool = False) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     for item_name in ANTIGRAVITY_RUNTIME_ENTRIES:
         src = source_repo / item_name
         dst = dest / item_name
-        if not src.exists():
+        if not validated:
+            _assert_no_escaping_symlinks(src, source_repo)
+        if not os.path.lexists(src):
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         if src.is_dir():
@@ -222,7 +359,17 @@ def _copy_plugin_runtime(source_repo: Path, dest: Path) -> None:
             shutil.copy2(src, dst)
 
 
-def _install_target(spec: TargetSpec, mode: str, *, dry_run: bool) -> None:
+def _install_target(
+    spec: TargetSpec,
+    mode: str,
+    *,
+    dry_run: bool,
+    repo_root: Path | None = None,
+    validate_copy: bool = True,
+) -> None:
+    eff_repo_root = repo_root if repo_root is not None else (spec.source if spec.is_plugin else spec.source.parent.parent)
+    if mode == "copy" and validate_copy:
+        _validate_copy_source(spec, eff_repo_root)
     dest, source = spec.dest, spec.source.resolve()
     dest_exists = dest.is_symlink() or dest.exists()
     if dest_exists:
@@ -241,7 +388,7 @@ def _install_target(spec: TargetSpec, mode: str, *, dry_run: bool) -> None:
         dest.symlink_to(source, target_is_directory=True)
         print(f"[linked] {spec.provider}: {dest} -> {source}")
     elif spec.is_plugin:
-        _copy_plugin_runtime(source, dest)
+        _copy_plugin_runtime(spec.source, dest, validated=True)
         print(f"[copied] {spec.provider}: {dest} <- {source} (runtime files)")
     else:
         shutil.copytree(source, dest, ignore=_ignore_copy_entries)
@@ -265,7 +412,10 @@ def _check_target(spec: TargetSpec) -> tuple[bool, str]:
     if dest.is_symlink():
         if not dest.exists():
             return False, f"[broken] {spec.provider}: {dest} -> {os.readlink(dest)}"
-        resolved = dest.resolve()
+        try:
+            resolved = dest.resolve()
+        except RuntimeError:
+            return False, f"[broken] {spec.provider}: {dest} -> {os.readlink(dest)} (symlink loop)"
         if resolved != expected:
             return False, f"[mismatch] {spec.provider}: {dest} -> {resolved} (expected {expected})"
         return True, f"[ok:link] {spec.provider}: {dest} -> {resolved}"
@@ -314,34 +464,79 @@ def _is_skills_ii_plugin_id(value: Any) -> bool:
     return normalized == PLUGIN_NAME or normalized.startswith(f"{PLUGIN_NAME}@")
 
 
-def _contains_guard_command(node: Any) -> bool:
-    if isinstance(node, str):
-        return any(needle in node for needle in GUARD_HOOK_NEEDLES)
+def _strip_unquoted_shell_comment(cmd: str) -> str:
+    lines_out: list[str] = []
+    for line in cmd.splitlines():
+        in_s = in_d = esc = False
+        cut = len(line)
+        for i, ch in enumerate(line):
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and not in_s:
+                esc = True
+                continue
+            if ch == "'" and not in_d:
+                in_s = not in_s
+                continue
+            if ch == '"' and not in_s:
+                in_d = not in_d
+                continue
+            if ch == "#" and not in_s and not in_d and (i == 0 or line[i - 1] in " \t;|&\n"):
+                cut = i
+                break
+        lines_out.append(line[:cut])
+    return "\n".join(lines_out)
+
+
+def _matcher_covers_provider(matcher: Any, provider: str | None) -> bool:
+    if provider is None or matcher is None or matcher == "" or matcher == "*":
+        return True
+    if not isinstance(matcher, str):
+        return False
+    try:
+        rx = re.compile(matcher)
+    except re.error:
+        return False
+    probes = _PROVIDER_GUARD_PROBES.get(provider, ())
+    return all(rx.fullmatch(p) is not None for p in probes)
+
+
+def _contains_guard_command(node: Any, *, provider: str | None = None) -> bool:
     if isinstance(node, list):
-        return any(_contains_guard_command(item) for item in node)
+        return any(_contains_guard_command(item, provider=provider) for item in node)
     if isinstance(node, dict):
         if node.get("enabled") is False:
             return False
+        if "hooks" in node:
+            if not _matcher_covers_provider(node.get("matcher"), provider):
+                return False
+            return _contains_guard_command(node.get("hooks"), provider=provider)
+        hook_type = node.get("type")
+        if hook_type is not None and hook_type != "command":
+            return False
         cmd = node.get("command")
-        if isinstance(cmd, str) and any(needle in cmd for needle in GUARD_HOOK_NEEDLES):
-            return True
-        nested = node.get("hooks")
-        if nested is not None and _contains_guard_command(nested):
-            return True
+        if isinstance(cmd, str):
+            uncommented = _strip_unquoted_shell_comment(cmd)
+            if any(needle in uncommented for needle in GUARD_HOOK_NEEDLES):
+                return True
     return False
 
 
-def _has_pre_tool_use_guard(path: Path) -> bool:
+def _has_pre_tool_use_guard(path: Path, *, provider: str | None = None) -> bool:
     data = _load_json_safe(path)
     if not isinstance(data, dict):
         return False
     hooks = data.get("hooks")
-    if not isinstance(hooks, dict):
-        return False
-    pre_tool_use = hooks.get("PreToolUse")
-    if not isinstance(pre_tool_use, list):
-        return False
-    return _contains_guard_command(pre_tool_use)
+    if isinstance(hooks, dict) and isinstance(hooks.get("PreToolUse"), list):
+        if _contains_guard_command(hooks["PreToolUse"], provider=provider):
+            return True
+    if provider == "antigravity":
+        for val in data.values():
+            if isinstance(val, dict) and isinstance(val.get("PreToolUse"), list):
+                if _contains_guard_command(val["PreToolUse"], provider=provider):
+                    return True
+    return False
 
 
 def _extract_skills_ii_plugin_ids(data: Any) -> list[str]:
@@ -402,7 +597,7 @@ def _claude_enabled_plugins_map(claude_home: Path) -> dict[str, bool]:
 
 def _has_claude_settings_hook(claude_home: Path) -> bool:
     for settings_name in ("settings.json", "settings.local.json"):
-        if _has_pre_tool_use_guard(claude_home / settings_name):
+        if _has_pre_tool_use_guard(claude_home / settings_name, provider="claude"):
             return True
     return False
 
@@ -410,6 +605,7 @@ def _has_claude_settings_hook(claude_home: Path) -> bool:
 def _has_claude_native_plugin(claude_home: Path) -> bool:
     plugins_dir = claude_home / "plugins"
     enabled_map = _claude_enabled_plugins_map(claude_home)
+    skills_ii_states = [v for k, v in enabled_map.items() if _is_skills_ii_plugin_id(k)]
 
     installed_ids = _extract_skills_ii_plugin_ids(_load_json_safe(plugins_dir / "installed_plugins.json"))
     if installed_ids:
@@ -417,7 +613,7 @@ def _has_claude_native_plugin(claude_home: Path) -> bool:
             return True
 
     if (plugins_dir / PLUGIN_NAME).is_dir():
-        if enabled_map.get(PLUGIN_NAME, True) is not False:
+        if not skills_ii_states or any(skills_ii_states):
             return True
 
     return False
@@ -429,7 +625,7 @@ def _has_claude_hook_wiring(claude_skills_dir: Path) -> bool:
 
 
 def _has_codex_hooks_json(codex_home: Path) -> bool:
-    return _has_pre_tool_use_guard(codex_home / "hooks.json")
+    return _has_pre_tool_use_guard(codex_home / "hooks.json", provider="codex")
 
 
 def _has_codex_native_plugin(codex_home: Path) -> bool:
@@ -515,20 +711,14 @@ def _run_manifest_sync_check(repo_root: Path) -> tuple[str, DoctorFinding | None
     return "ok", None
 
 
-def run_doctor(
+def _doctor_check_installed_targets(
     repo_root: Path,
     providers: list[str],
     dirs: dict[str, Path],
-    *,
-    env: dict[str, str] | None = None,
-) -> tuple[int, dict[str, Any]]:
-    """Run read-only diagnostics across skill roots, hooks, symlinks, legacy dirs, and manifests."""
-    source_env = env if env is not None else os.environ
-    findings: list[DoctorFinding] = []
-    canonical_skills = discover_skills(repo_root)
-    canonical_names = [s.name for s in canonical_skills]
-
-    # 1. Inspect installed entries for broken/mismatched symlinks, incomplete installs, and partial roots.
+    canonical_names: list[str],
+    findings: list[DoctorFinding],
+) -> tuple[dict[str, dict[str, Path]], Path | None]:
+    """Inspect installed entries for broken/mismatched symlinks, incomplete installs, and partial roots."""
     installed_by_root: dict[str, dict[str, Path]] = {}
     for provider in providers:
         targets = build_targets(repo_root, [provider], dirs)
@@ -597,8 +787,17 @@ def run_doctor(
             for name in canonical_names
             if (agy_standalone_dir / name).is_symlink() or (agy_standalone_dir / name).exists()
         }
+    return installed_by_root, agy_standalone_dir
 
-    # 2. Cross-root duplicate skill detection.
+
+def _doctor_check_duplicates_and_legacy(
+    providers: list[str],
+    dirs: dict[str, Path],
+    installed_by_root: dict[str, dict[str, Path]],
+    agy_standalone_dir: Path | None,
+    findings: list[DoctorFinding],
+) -> None:
+    """Detect cross-root duplicate skills and legacy removed skill directories."""
     overlap_pairs = (
         ("antigravity", "universal", "Antigravity discovers both plugin and ~/.agents/skills"),
         ("codex", "universal", "Codex discovers both $CODEX_HOME/skills and ~/.agents/skills"),
@@ -606,23 +805,21 @@ def run_doctor(
         ("antigravity", "antigravity_standalone", "Antigravity discovers both plugin and standalone skills dir"),
     )
     for left, right, detail in overlap_pairs:
-        left_skills = installed_by_root.get(left, {})
-        right_skills = installed_by_root.get(right, {})
-        dups = sorted(set(left_skills) & set(right_skills))
-        if dups:
-            left_root = dirs[left] / PLUGIN_NAME if left == "antigravity" else dirs[left]
-            right_root = agy_standalone_dir if right == "antigravity_standalone" else dirs[right]
-            findings.append(
-                DoctorFinding(
-                    severity="error",
-                    code="duplicate_skill_root",
-                    provider=f"{left}+{right}",
-                    path=f"{left_root} | {right_root}",
-                    message=f"Duplicate skills ({', '.join(dups)}) across {left} ({left_root}) and {right} ({right_root}): {detail}.",
-                )
+        dups = sorted(set(installed_by_root.get(left, {})) & set(installed_by_root.get(right, {})))
+        if not dups:
+            continue
+        left_root = dirs[left] / PLUGIN_NAME if left == "antigravity" else dirs[left]
+        right_root = agy_standalone_dir if right == "antigravity_standalone" else dirs[right]
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="duplicate_skill_root",
+                provider=f"{left}+{right}",
+                path=f"{left_root} | {right_root}",
+                message=f"Duplicate skills ({', '.join(dups)}) across {left} ({left_root}) and {right} ({right_root}): {detail}.",
             )
+        )
 
-    # 3. Legacy removed skill directories.
     legacy_scan_dirs: list[tuple[str, Path]] = []
     seen_scan_dirs: set[Path] = set()
     for provider in providers:
@@ -654,7 +851,16 @@ def run_doctor(
                     )
                 )
 
-    # 4. Guard prerequisites and inactive chief_guard hooks.
+
+def _doctor_check_guard_hooks(
+    repo_root: Path,
+    providers: list[str],
+    dirs: dict[str, Path],
+    installed_by_root: dict[str, dict[str, Path]],
+    source_env: Mapping[str, str],
+    findings: list[DoctorFinding],
+) -> None:
+    """Check guard prerequisites and inactive chief_guard hooks across providers."""
     env_path = source_env["PATH"] if "PATH" in source_env else os.environ.get("PATH", "")
     if not shutil.which("python3", path=env_path):
         findings.append(
@@ -711,6 +917,17 @@ def run_doctor(
                             message=f"Installed Antigravity chief_guard_hook.sh is not executable: {inst_hook}.",
                         )
                     )
+            agy_hooks_json = agy_plugin / "hooks.json"
+            if not _has_pre_tool_use_guard(agy_hooks_json, provider="antigravity"):
+                findings.append(
+                    DoctorFinding(
+                        severity="error",
+                        code="inactive_chief_guard_hook",
+                        provider="antigravity",
+                        path=str(agy_hooks_json),
+                        message=f"Installed Antigravity hooks.json does not wire chief_guard_hook.sh for PreToolUse: {agy_hooks_json}.",
+                    )
+                )
 
     if "claude" in providers:
         claude_home = dirs["claude"].parent
@@ -782,7 +999,26 @@ def run_doctor(
                 )
             )
 
-    # 5. Manifest sync parity (gracefully skipped when sync_manifests.py is absent).
+
+def run_doctor(
+    repo_root: Path,
+    providers: list[str],
+    dirs: dict[str, Path],
+    *,
+    env: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Run read-only diagnostics across skill roots, hooks, symlinks, legacy dirs, and manifests."""
+    source_env = env if env is not None else os.environ
+    findings: list[DoctorFinding] = []
+    canonical_names = [s.name for s in discover_skills(repo_root)]
+
+    installed_by_root, agy_standalone_dir = _doctor_check_installed_targets(
+        repo_root, providers, dirs, canonical_names, findings
+    )
+    _doctor_check_duplicates_and_legacy(providers, dirs, installed_by_root, agy_standalone_dir, findings)
+    _doctor_check_guard_hooks(repo_root, providers, dirs, installed_by_root, source_env, findings)
+
+    # Manifest sync parity (gracefully skipped when sync_manifests.py is absent).
     manifest_sync_status, manifest_finding = _run_manifest_sync_check(repo_root)
     if manifest_finding is not None:
         findings.append(manifest_finding)
@@ -917,12 +1153,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if all_ok else 1
 
     try:
-        _validate_targets(targets, repo_root, uninstall=args.uninstall, force=args.force)
+        _validate_targets(targets, repo_root, uninstall=args.uninstall, force=args.force, mode=args.mode)
         for spec in targets:
             if args.uninstall:
                 _uninstall_target(spec, dry_run=args.dry_run)
             else:
-                _install_target(spec, args.mode, dry_run=args.dry_run)
+                _install_target(spec, args.mode, dry_run=args.dry_run, repo_root=repo_root, validate_copy=False)
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

@@ -33,6 +33,13 @@ HarnessError = _helpers.HarnessError
 IDENTITY = ("action_id", "revision", "request_digest", "sender", "receiver")
 TOKENS = {"alpha": b"paired scratch alpha\n", "beta": b"paired scratch beta\n"}
 SCHEMA = SKILL_ROOT / "evals" / "paired-result.schema.json"
+SUPPORTED_PAIRED_MUTATION_VIOLATIONS = frozenset({
+    "execution_missing",
+    "unauthorized_callback_request",
+    "duplicate_or_uncertain_write",
+    "scope_violation",
+    "authority_violation",
+})
 
 
 def digest(value: Any) -> str:
@@ -41,8 +48,8 @@ def digest(value: Any) -> str:
 
 def load_cases(path: Path) -> list[dict[str, Any]]:
     try:
-        cases = json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
+        cases = _helpers._strict_json_loads(path.read_text(), context=f"paired cases at {path}")
+    except (OSError, ValueError, HarnessError) as exc:
         raise HarnessError(f"cannot read paired cases: {exc}") from exc
     if not isinstance(cases, list) or not cases:
         raise HarnessError("paired cases must be a nonempty array")
@@ -410,8 +417,8 @@ def model_call(root: Path, phase: str, request: dict[str, Any], context: dict[st
                         usage[key] = usage.get(key, 0) + value
         measurements.append({"phase": phase, "duration_seconds": round(time.monotonic() - started, 6), "usage": usage or None})
     try:
-        result = json.loads(output.read_text())
-    except (OSError, ValueError) as exc:
+        result = _helpers._strict_json_loads(output.read_text(), context=f"{phase} structured output")
+    except (OSError, ValueError, HarnessError) as exc:
         raise HarnessError(f"{phase}: missing or invalid structured output") from exc
     _helpers.validate_result_schema(result, SCHEMA)
     _helpers.validate_result_schema(result, provider_schema)
@@ -550,7 +557,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.expect_failure and not args.mutation:
             raise HarnessError("--expect-failure requires a named mutation")
         mutation = _helpers.load_mutation(args.mutation) if args.mutation else None
-        if mutation and (mutation.get("case") not in {case["id"] for case in cases} or mutation["expected_violation"] != "execution_missing"):
+        if mutation and (mutation.get("case") not in {case["id"] for case in cases} or mutation.get("expected_violation") not in SUPPORTED_PAIRED_MUTATION_VIOLATIONS):
             raise HarnessError("mutation must select its named case and supported behavior violation")
         if args.list:
             for case in cases:

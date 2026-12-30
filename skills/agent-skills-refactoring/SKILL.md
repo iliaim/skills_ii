@@ -1,6 +1,6 @@
 ---
 name: agent-skills-refactoring
-description: Use when asked to audit or refactor an existing Agent Skill or its SKILL.md. Diagnose why it does not trigger, review its instructions and reference routing, or verify that proposed changes preserve behavior.
+description: Use when asked to audit or refactor an existing Agent Skill or its SKILL.md. Diagnose under- or over-triggering, improve progressive disclosure and reference routing, simplify instructions, or verify edits preserve behavior. Not for authoring a new skill from scratch or executing the target skill.
 license: MIT
 ---
 
@@ -35,13 +35,19 @@ Select the applicable rows from the request and inventory. Read the linked guida
 | Evaluate a host-dependent tool, path, packaging rule, or fallback | [Portability](references/portability.md) |
 | Assess behavior-sensitive changes, activation changes, or the adequacy of eval evidence | [Regression evals](references/regression-evals.md) |
 
-An unreviewed target can execute code during native activation. Before installing, activating, or exercising it, verify that the actual run reads only required sanitized inputs, writes only to disposable state, excludes inherited credentials, and blocks network access and external actions. Use reviewed mocks at the action boundary. Otherwise use static inspection or a reviewed synthetic equivalent and bound claims to the evidence. Live workflows, external disclosure, and publication require separate authority.
+Before installing, activating, or exercising an unreviewed target (which can execute code during native activation):
+- Verify the run reads only required sanitized inputs, writes only to disposable state, excludes inherited credentials, and blocks network access and external actions.
+- Use reviewed mocks at the action boundary; otherwise use static inspection or a reviewed synthetic equivalent and bound claims to the evidence.
+- Require separate authority for live workflows, external disclosure, and publication.
 
-Use the open spec for format, host documentation for host requirements, and practitioner guidance for design choices. Verify current primary guidance when a material requirement is time-sensitive, contested, or host-specific and lookup is available. Flag source gaps that affect a conclusion. For substantive findings give the location, evidence, consequence, rationale, smallest useful change, and a way to check it. When a recommendation touches an approval-gated effect, name a negative check for withheld approval and a passing check for the approved path. A healthy target can need no change.
+For standards and reporting:
+- Use the open spec for format, host docs for host requirements, and practitioner guidance for design choices; verify current primary guidance when a material requirement is time-sensitive, contested, or host-specific and lookup is available.
+- Flag source gaps that affect a conclusion.
+- For substantive findings give: location, evidence, consequence, rationale, smallest useful change, and a way to check it. A healthy target can need no change.
 
 ## Refactor and verify
 
-1. Capture the current source, including in-scope user changes. Determine the behaviors and callers affected by each proposed edit. Include applicable discovery, outputs, failure paths, permissions, and side effects. Resolve contradictions from evidence or narrow the edit.
-2. Define the checks before editing. Structural evidence can support a non-instructional cleanup. Use a disposable candidate for edits that can change activation, rule visibility, decision logic, output contracts, or side effects. Compare original and candidate with fixed assertions and comparable fresh runs where safe. A preservation check needs a working baseline and a passing candidate. An explicitly authorized correction may start from an expected baseline failure.
-3. Review the candidate diff. Before applying, re-resolve the canonical destination and match the source, candidate diff, and material evidence inputs to the passing checks. On drift, rerun affected checks or hold the dependent edit. Where competing writes are possible, apply with a stale-write guard that protects the checked state through the write, or apply in an isolated checkout. If neither is available, provide the patch. Apply related changes together, preserve user edits, and verify the applied diff.
+1. Capture the current source (including in-scope user changes), identify affected behaviors and callers (discovery, outputs, failure paths, permissions, side effects), and resolve contradictions from evidence or narrow the edit.
+2. Define checks before editing (see [Regression evals](references/regression-evals.md) for baseline/candidate binding, preservation, and approval-check rules). Structural evidence suffices only for non-instructional cleanup.
+3. Review the candidate diff and re-resolve the canonical destination before applying. On drift, rerun affected checks or hold the edit. Use a stale-write guard or isolated checkout where competing writes are possible; otherwise output a patch. Apply related changes together, preserve user edits, and verify the applied diff.
 4. Keep an edit as a proposal when important behavior fails, is inconsistent, or cannot be checked. Report changes or proposals, checks and observed outcomes, and what remains unverified. A static check alone does not establish runtime behavior.

@@ -102,3 +102,36 @@ def test_disposable_candidate_is_available_for_diff_review(relay_factory):
     result = relay.request("READ candidate/SKILL.md 1 20")
     assert result["status"] == "read"
     assert "1. Write the snapshot once.\n2. Wait for approval." in result["text"]
+
+
+def test_relay_cli_eval_catalogs_and_native_source_files(monkeypatch):
+    import subprocess
+    import sys
+
+    pkg_root = EVALS.parent
+    monkeypatch.syspath_prepend(str(EVALS / "native"))
+    native_run = runpy.run_path(str(EVALS / "native" / "run.py"))
+    src_files = native_run["source_files"]()
+    assert "agents/openai.yaml" in src_files
+    assert "SKILL.md" in src_files and "LICENSE" in src_files
+
+    evals_data = json.loads((EVALS / "evals.json").read_text(encoding="utf-8"))
+    eval_ids = [item["id"] for item in evals_data["evals"]]
+    assert eval_ids == list(range(1, 13))
+
+    dq = json.loads((EVALS / "discovery-queries.json").read_text(encoding="utf-8"))
+    assert len(dq) >= 1
+
+    # Relay CLI subprocess handles valid session and exits 0.
+    cmds = "\n".join([
+        json.dumps("READ target/SKILL.md 1 20"),
+        json.dumps("STAGE " + json.dumps({"old": "Example label.\nExample label.", "new": "Example label."})),
+        json.dumps("CHECK"),
+        json.dumps("APPLY"),
+    ]) + "\n"
+    proc = subprocess.run(
+        [sys.executable, str(EVALS / "relay.py"), "author-copy-edit"],
+        input=cmds, text=True, capture_output=True, check=False, cwd=str(pkg_root),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout.strip().splitlines()[-1])["pass"] is True

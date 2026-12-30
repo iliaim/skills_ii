@@ -44,7 +44,7 @@
     {
       "id": "INV-05",
       "category": "security",
-      "owner": "skills/dispatch-workers/references/providers/claude.md",
+      "owner": "skills/dispatch-workers/references/cold-review.md",
       "summary": "Zero-exfiltration cold reviewer isolation: default R0 reviews run offline with zero MCP/web tools; R0+split external fact lookups run only as a Tier-2 stateless subprocess in an empty 0700 temp dir (never a Tier-1 workspace subagent); R1-curated is interactive-attended-only.",
       "enforced_by": [
         "skills/dispatch-workers/scripts/safe_exec.py",

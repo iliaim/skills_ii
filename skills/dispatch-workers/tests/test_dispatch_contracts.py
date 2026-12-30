@@ -95,6 +95,7 @@ def test_entrypoint_links_to_provider_and_contract_references() -> None:
         "references/providers/grok.md",
         "references/task-contract.md",
         "references/advanced-delegation.md",
+        "references/cold-review.md",
         "R0+split",
         "R0-runtime",
         "R1-curated",
@@ -165,6 +166,8 @@ def test_tier2_posix_unset_heredoc_safe_exec_and_cold_reviewer_profiles() -> Non
     assert "mcp_servers={}" in codex_text
     assert "--skip-git-repo-check" in codex_text
     assert "R0-runtime" in codex_text
+    for guarded_pos in ('-- "$brief"', '-- "$question"', '-- "$followup"'):
+        assert guarded_pos in codex_text, f"codex.md missing positional '--' guard {guarded_pos}"
 
     # 4. Grok: label-queued external/remote bot handoff, zero secrets, outcome-label verification, POSIX unset XAI_API_KEY
     assert "grok-bot" in grok_text
@@ -192,12 +195,37 @@ def test_tier2_posix_unset_heredoc_safe_exec_and_cold_reviewer_profiles() -> Non
     assert "unless human-approved in trusted config" not in claude_text
 
 
+def test_cold_review_reference_owns_four_profile_matrix_and_verdict_token() -> None:
+    cold_review_text = (SKILL_ROOT / "references" / "cold-review.md").read_text(encoding="utf-8")
+    for token in (
+        "R0",
+        "R0+split",
+        "R0-runtime",
+        "R1-curated",
+        "--strict-r0",
+        "0700",
+        "Tier-2 stateless lookup subprocess",
+        "never",
+        "Tier-1 workspace subagent",
+        "exit `2`",
+        "FORBIDDEN",
+        "repo-queue",
+        "`APPROVE` vs `CHANGES REQUIRED`",
+    ):
+        assert token in cold_review_text, f"Missing {token!r} in references/cold-review.md"
+    assert "APPROVED" not in cold_review_text
+
+
 def test_restored_dispatch_safety_invariants_and_unified_verdict_token() -> None:
     skill_text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+    codex_text = (SKILL_ROOT / "references" / "providers" / "codex.md").read_text(encoding="utf-8")
     assert "internal-not-sidebar" in skill_text
     assert "meta-review" in skill_text
-    assert "do not describe the child as in flight" in skill_text
-    assert "failed or exhausted bounded attempt remains fail-closed and never retries creation or creates a replacement" in skill_text
+    assert "never describe an unresolved setup handle as in flight" in skill_text
+    assert "retry creation, or create a replacement" in skill_text
+    assert "references/providers/codex.md#automatic-exact-handle-setup-resolution" in skill_text
+    assert "do not describe the child as in flight" in codex_text
+    assert "failed or exhausted bounded attempt remains fail-closed and never retries creation or creates a replacement" in codex_text
     assert "investigating a failed handoff never authorizes creating a replacement task" in skill_text
     assert "unfinished turns may not be copied" in skill_text
     assert "research discoverable facts before asking" in skill_text

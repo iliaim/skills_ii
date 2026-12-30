@@ -420,8 +420,163 @@ def test_convergence_round1_roundk_and_invalid_inputs(
         {"rounds": [{"round": 1, "blockingCount": -1, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0}]},
         {"maxTotalRounds": 0, "rounds": [{"round": 1, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0}]},
         {"maxTotalRounds": True, "rounds": [{"round": 1, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0}]},
+        {"maxRepairRounds": 0, "rounds": [{"round": 1, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0}]},
+        {"maxRepairRounds": "3", "rounds": [{"round": 1, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0}]},
+        {"maxRepairRounds": True, "rounds": [{"round": 1, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0}]},
     ]
     for bad in bad_payloads:
         monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(bad)))
         assert gate.main(["convergence"]) == 2
         capsys.readouterr()
+
+    # Legacy maxRepairRounds fallback (alone and maxTotalRounds precedence when both are present)
+    r_legacy = gate.evaluate_convergence(
+        {
+            "maxRepairRounds": 3,
+            "rounds": [
+                {"round": 1, "blockingCount": 3, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+                {"round": 2, "blockingCount": 2, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+                {"round": 3, "blockingCount": 1, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+            ],
+        }
+    )
+    assert r_legacy["decision"] == "stop_and_escalate"
+    assert r_legacy["maxTotalRounds"] == 3
+    assert r_legacy["reasons"] == ["max_total_rounds_reached"]
+
+    # When both maxTotalRounds and legacy maxRepairRounds are present (as emitted by setup_init.py),
+    # maxTotalRounds takes precedence.
+    r_both = gate.evaluate_convergence(
+        {
+            "maxTotalRounds": 5,
+            "maxRepairRounds": 3,
+            "rounds": [
+                {"round": 1, "blockingCount": 3, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+                {"round": 2, "blockingCount": 2, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+                {"round": 3, "blockingCount": 1, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+            ],
+        }
+    )
+    assert r_both["decision"] == "continue"
+    assert r_both["maxTotalRounds"] == 5
+    assert r_both["reasons"] == []
+
+    # Invalid string/null maxTotalRounds and invalid maxRepairRounds alongside valid maxTotalRounds fail closed.
+    for invalid in (
+        {"maxTotalRounds": "5", "rounds": [{"round": 1, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0}]},
+        {"maxTotalRounds": None, "rounds": [{"round": 1, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0}]},
+        {"maxTotalRounds": 5, "maxRepairRounds": "bad", "rounds": [{"round": 1, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0}]},
+        {"rounds": [{"round": 1, "blockingCount": True, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0}]},
+    ):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(invalid)))
+        assert gate.main(["convergence"]) == 2
+        capsys.readouterr()
+
+    # Prior-round regression / out-of-scope violation must NOT be masked by a clean later round.
+    r_masked = gate.evaluate_convergence(
+        {
+            "maxTotalRounds": 5,
+            "rounds": [
+                {"round": 1, "blockingCount": 2, "regressedCount": 1, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+                {"round": 2, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+            ],
+        }
+    )
+    assert r_masked["decision"] == "stop_and_escalate"
+    assert "regression_detected" in r_masked["reasons"]
+
+    # Default maxTotalRounds is 5 when both keys are omitted.
+    r_default = gate.evaluate_convergence(
+        {"rounds": [{"round": 1, "blockingCount": 1, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0}]}
+    )
+    assert r_default["maxTotalRounds"] == 5
+
+    # Symlink/gitlink directory entries & newly protected paths are caught by is_protected_path().
+    for p in (
+        ".github",
+        ".github/workflows",
+        ".claude-plugin",
+        ".codex-plugin",
+        ".agents",
+        ".claude/settings.json",
+        ".codex/hooks.json",
+        ".mcp.json",
+        ".gitattributes",
+        ".gitmodules",
+        "skills/dispatch-workers/scripts/safe_exec.py",
+        "skills/orchestrate-agents/scripts/gate_check.py",
+        "scripts/install.py",
+        "skills/chief-of-staff/scripts/setup_init.py",
+        "skills/chief-of-staff/scripts/briefing_board.py",
+        ".agents/skills/chief-of-staff/scripts/setup_init.py",
+        ".agents/skills/dispatch-workers/scripts/safe_exec.py",
+        "skills/chief-of-staff/assets/briefing-template.html",
+        ".agents/skills/chief-of-staff/assets/briefing-template.html",
+        ".agents/skills/track-work/scripts/queue.mjs",
+        "skills/agent-session-investigation/scripts/inspect_jsonl.py",
+        "scripts/sync_manifests.py",
+    ):
+        assert gate.is_protected_path(p) is True, f"Expected protected path: {p}"
+    assert gate.is_protected_path("src/app.py") is False
+    assert gate.is_protected_path("") is False
+    assert gate.is_protected_path(".") is False
+
+    # Clean-round -> dirty-round transition must escalate as regression_detected.
+    r_clean_to_dirty = gate.evaluate_convergence(
+        {
+            "maxTotalRounds": 5,
+            "rounds": [
+                {"round": 1, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+                {"round": 2, "blockingCount": 1, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+            ],
+        }
+    )
+    assert r_clean_to_dirty["decision"] == "stop_and_escalate"
+    assert "regression_detected" in r_clean_to_dirty["reasons"]
+
+    # Clean -> dirty -> clean stays escalated, and clean -> failingTestsCount > 0 escalates.
+    r_c_d_c = gate.evaluate_convergence(
+        {
+            "maxTotalRounds": 5,
+            "rounds": [
+                {"round": 1, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+                {"round": 2, "blockingCount": 1, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+                {"round": 3, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+            ],
+        }
+    )
+    assert r_c_d_c["decision"] == "stop_and_escalate"
+    assert "regression_detected" in r_c_d_c["reasons"]
+
+    r_c_fail = gate.evaluate_convergence(
+        {
+            "maxTotalRounds": 5,
+            "rounds": [
+                {"round": 1, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 0},
+                {"round": 2, "blockingCount": 0, "regressedCount": 0, "newOutOfScopeBlockingCount": 0, "failingTestsCount": 1},
+            ],
+        }
+    )
+    assert r_c_fail["decision"] == "stop_and_escalate"
+    assert "regression_detected" in r_c_fail["reasons"]
+
+    with pytest.raises(gate.GateCheckError, match="tilde"):
+        gate._validate_repo_root(Path("~nobody/repo"))
+    with pytest.raises(gate.GateCheckError, match="NUL"):
+        gate._validate_command_fields({"tracker": {"readyCommand": ["echo", "a\x00b"]}})
+
+
+def test_gate_check_rejects_subdirectory_repo_root(tmp_path: Path) -> None:
+    gate = _load_gate()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    sub = repo / "sub"
+    sub.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    (sub / "a.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    with pytest.raises(gate.GateCheckError, match="top-level|repository root"):
+        gate.check_config(sub, base_ref="main")

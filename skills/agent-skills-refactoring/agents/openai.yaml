@@ -1,0 +1,7 @@
+interface:
+  display_name: "Agent Skills Refactoring"
+  short_description: "Audit and refactor Agent Skills with verification"
+  default_prompt: "Use $agent-skills-refactoring to audit or refactor a named Agent Skill's discovery, progressive disclosure, instructions, scripts, portability, and behavior verification."
+
+policy:
+  allow_implicit_invocation: true

@@ -618,11 +618,12 @@ def test_collect_track_work_claims_failure_and_timeout_surface_partial_coverage(
 
 def test_collect_cli_json_and_snapshot(
     tmp_path: Path,
+    non_tmp_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     board = _load_board()
-    repo = tmp_path / "cli_repo"
+    repo = non_tmp_dir / "cli_repo"
     repo.mkdir()
     snap = tmp_path / "out" / "cli-briefing.html"
     cache_path = tmp_path / "state" / "cache.json"
@@ -655,12 +656,13 @@ def test_collect_cli_json_and_snapshot(
 
 def test_collect_generic_gh_fallback_and_no_github_remote(
     tmp_path: Path,
+    non_tmp_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     board = _load_board()
-    repo_gh = tmp_path / "generic_repo"
+    repo_gh = non_tmp_dir / "generic_repo"
     repo_gh.mkdir()
-    repo_local = tmp_path / "local_only_repo"
+    repo_local = non_tmp_dir / "local_only_repo"
     repo_local.mkdir()
 
     def mock_run(argv, *, timeout, cwd=None):
@@ -695,10 +697,11 @@ def test_collect_generic_gh_fallback_and_no_github_remote(
 
 def test_collect_global_timeout_merges_display_only_stale_cache(
     tmp_path: Path,
+    non_tmp_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     board = _load_board()
-    repo = tmp_path / "slow_repo"
+    repo = non_tmp_dir / "slow_repo"
     repo.mkdir()
     cache_path = tmp_path / "state" / "briefing-cache.json"
     cache_path.parent.mkdir(parents=True, mode=0o700)
@@ -744,3 +747,193 @@ def test_collect_global_timeout_merges_display_only_stale_cache(
     md = board.render_markdown(state)
     assert "[stale]" in md
     assert "Cached PR" in md
+
+
+def test_native_probes_inactive_status_parity_and_rate_limits(
+    tmp_path: Path,
+    non_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    board = _load_board()
+    journal = _load_journal()
+    jpath = tmp_path / "journal.jsonl"
+    journal.append_event("wait", {"repo": "o/r", "issue": 1, "who": "a", "ends_when": "ci"}, journal_path=jpath)
+    journal.append_event("wait", {"repo": "o/r", "issue": 1, "who": "a", "status": "resolved"}, journal_path=jpath)
+    journal.append_event("session_pointer", {"repo": "o/r", "host": "local", "provider": "codex", "session_id": "s1"}, journal_path=jpath)
+    journal.append_event("session_pointer", {"repo": "o/r", "host": "local", "provider": "codex", "session_id": "s1", "status": "cancelled"}, journal_path=jpath)
+    journal.append_event("rate_limit", {"provider": "claude", "status_code": 429, "backoff_until": "2026-12-29T20:00:00Z"}, journal_path=jpath)
+    jinfo = board._probe_journal(jpath)
+    assert jinfo["waits"] == []
+    assert jinfo["sessionPointers"] == []
+    assert len(jinfo["rateLimits"]) == 1
+
+    calls: list[list[str]] = []
+
+    def mock_run(argv, *, timeout, cwd=None):
+        cmd = list(argv)
+        calls.append(cmd)
+        if cmd == ["claude", "agents", "--json"]:
+            return _fake_completed(cmd, stdout='[{"id": "s1"}, {"id": "s2"}]')
+        if cmd == ["grok", "--version"]:
+            return _fake_completed(cmd, stdout="grok 1.0.13\n")
+        if cmd == ["agy", "usage"]:
+            return _fake_completed(cmd, stdout="Gemini Models\t87%\n")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", mock_run)
+    deadline = time.monotonic() + 5.0
+    c_res = board._probe_native_provider("claude", {"enabled": True, "binary": "claude"}, deadline)
+    assert c_res["status"] == "ok" and c_res["summary"] == "2 active session(s)"
+    g_res = board._probe_native_provider("grok", {"enabled": True, "binary": "grok"}, deadline)
+    assert g_res["status"] == "ok" and "grok 1.0.13" in g_res["summary"]
+    a_res = board._probe_native_provider("agy", {"enabled": True, "binary": "agy"}, deadline)
+    assert a_res["status"] == "ok"
+    u_res = board._probe_native_provider("unknown-cli", {"enabled": True, "binary": "unknown-cli"}, deadline)
+    assert u_res["status"] == "unsupported"
+
+    # Rate limits render under Provider Headroom (not Blocked / Red).
+    state = board.collect_briefing(
+        [non_tmp_dir],
+        fleet_config_path=tmp_path / "missing.json",
+        journal_path=jpath,
+        cache_path=tmp_path / "cache.json",
+    )
+    assert state["blocked"] == [] or not any("Rate limit" in b.get("title", "") for b in state["blocked"])
+    md = board.render_markdown(state)
+    headroom_part = md.split("## Provider Headroom", 1)[1]
+    assert "Rate limit 429 on claude" in headroom_part
+
+
+def test_probe_repo_hardening_and_scrub_before_slice(
+    tmp_path: Path,
+    non_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    board = _load_board()
+    fake_home = non_tmp_dir / "home"
+    chief_repo = fake_home / ".config" / "skills-ii" / "evil-repo"
+    chief_repo.mkdir(parents=True)
+    env = {"HOME": str(fake_home), "TMPDIR": str(tmp_path)}
+
+    res_chief = board._probe_repo(chief_repo, {}, time.monotonic() + 5.0, env, [chief_repo])
+    assert res_chief["git"]["status"] == "error"
+    assert "Chief-writable" in res_chief["git"]["error"]
+
+    # /tmp and TMPDIR repo roots rejected, and ~/ expands against HOME rather than <cwd>/~/.
+    res_tmp = board._probe_repo(tmp_path, {}, time.monotonic() + 5.0, env, [tmp_path])
+    assert res_tmp["git"]["status"] == "error"
+    tilde_repo = fake_home / "tilde_repo"
+    tilde_repo.mkdir()
+    res_tilde = board._probe_repo(Path("~/tilde_repo"), {}, time.monotonic() + 5.0, env, [tilde_repo])
+    assert res_tilde["repoRoot"] == str(tilde_repo.resolve())
+    res_other = board._probe_repo(Path("~nobody/repo"), {}, time.monotonic() + 5.0, env, [])
+    assert res_other["git"]["status"] == "error"
+
+    real_repo = non_tmp_dir / "real_repo"
+    real_repo.mkdir()
+    sym_repo = non_tmp_dir / "sym_repo"
+    sym_repo.symlink_to(real_repo)
+    res_sym = board._probe_repo(sym_repo, {}, time.monotonic() + 5.0, env, [sym_repo])
+    assert res_sym["git"]["status"] == "error"
+
+    seen_argvs: list[list[str]] = []
+    secret_tok = "sk-" + ("A" * 32)
+
+    def mock_run(argv, *, timeout, cwd=None):
+        cmd = list(argv)
+        seen_argvs.append(cmd)
+        if cmd[0] == "git":
+            return _fake_completed(cmd, stdout="## main\n")
+        return _fake_completed(cmd, returncode=1, stderr=f"failed token={secret_tok}" + ("x" * 300))
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", mock_run)
+    board._probe_repo(real_repo, {}, time.monotonic() + 5.0, env, [real_repo])
+    assert len(seen_argvs) == 3
+    for argv in seen_argvs:
+        assert argv[:5] == ["git", "-C", str(real_repo), "-c", "core.fsmonitor=false"]
+        assert "core.hooksPath=/dev/null" in argv
+
+    prov = board._probe_native_provider("codex", {"enabled": True, "binary": "codex"}, time.monotonic() + 5.0, env=env)
+    assert prov["status"] == "error"
+    assert secret_tok not in prov.get("error", "")
+    assert "REDACTED" in prov.get("error", "")
+
+    # Iteration 7: XDG_* validation/expansion on default_*_path and whitespace-only HOME fallback.
+    assert board.default_fleet_config_path({"HOME": str(fake_home), "XDG_CONFIG_HOME": "   "}) == fake_home / ".config" / "skills-ii" / "fleet.json"
+    assert board.default_journal_path({"HOME": str(fake_home), "XDG_STATE_HOME": "rel/state"}) == fake_home / ".local" / "state" / "skills-ii" / "chief-journal.jsonl"
+    assert board.default_cache_path({"HOME": str(fake_home), "XDG_STATE_HOME": "~/custom-state"}) == fake_home / "custom-state" / "skills-ii" / "briefing-cache.json"
+    assert board.default_fleet_config_path({"HOME": str(fake_home), "XDG_CONFIG_HOME": "~otheruser/cfg"}) == fake_home / ".config" / "skills-ii" / "fleet.json"
+    ws_roots = board._chief_writable_roots({"HOME": "   "})
+    assert all(not r.startswith(" ") for r in ws_roots)
+
+    # Iteration 8: leading '//' normalization parity and _validated_home inside validate_track_work_skill_dir.
+    assert board._norm_path("//opt/homebrew") == "/opt/homebrew"
+    assert board.default_cache_path({"HOME": "/", "XDG_STATE_HOME": "~/custom-state"}) == Path("/custom-state/skills-ii/briefing-cache.json")
+    root_writable = board._chief_writable_roots({"HOME": "/"})
+    assert "/.config/skills-ii" in root_writable
+    assert all(not r.startswith("//") for r in root_writable)
+    for bad_home in (f"{fake_home}\x00", f"/tmp/../{fake_home.name}"):
+        with pytest.raises(ValueError, match="outside trusted allowlist|does not exist") as exc_info:
+            board.validate_track_work_skill_dir("~/.agents/skills/nonexistent-tw-iter8", env={"HOME": bad_home})
+        assert f"/{fake_home.name}/.agents" not in str(exc_info.value)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("HOME", "relative/bad")
+        assert board._validated_home(os.environ).startswith("/")
+        assert "relative/bad" not in board._validated_home(os.environ)
+
+    # R1 Cold-Review Regressions:
+    # 1. Non-zero git status exits early without calling tracker CLIs and stores redacted git["error"].
+    tracker_calls: list[list[str]] = []
+
+    def mock_git_status_fail(argv, *, timeout, cwd=None):
+        cmd = list(argv)
+        if cmd[0] == "git" and "status" in cmd:
+            return _fake_completed(cmd, returncode=128, stderr=f"fatal: dubious ownership token={secret_tok}")
+        if cmd[0] == "git" and "remote" in cmd:
+            return _fake_completed(cmd, stdout=f"{_GH_SSH}:acme/demo.git\n")
+        if cmd[0] == "git":
+            return _fake_completed(cmd, stdout="")
+        tracker_calls.append(cmd)
+        return _fake_completed(cmd, stdout="{}")
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", mock_git_status_fail)
+    fail_res = board._probe_repo(real_repo, {}, time.monotonic() + 5.0, env, [real_repo])
+    assert fail_res["git"]["status"] == "error"
+    assert secret_tok not in fail_res["git"].get("error", "")
+    assert "[REDACTED_API_KEY]" in fail_res["git"].get("error", "")
+    assert fail_res["tracker"]["status"] == "skipped"
+    assert tracker_calls == []
+
+    # 2. validate_track_work_skill_dir rejects POSIX literal backslashes.
+    bs_tw = fake_home / r".agents\skills" / "track-work"
+    (bs_tw / "scripts").mkdir(parents=True)
+    (bs_tw / "scripts" / "queue.mjs").write_text("// q\n", encoding="utf-8")
+    (bs_tw / "scripts" / "issue.mjs").write_text("// i\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="backslash"):
+        board.validate_track_work_skill_dir(str(bs_tw), env=env)
+
+    # 3. Non-dict JSON from issue.mjs claims --json degrades cleanly to partialCoverage without crashing.
+    tw_real = fake_home / ".agents" / "skills" / "track-work"
+    (tw_real / "scripts").mkdir(parents=True)
+    (tw_real / "scripts" / "queue.mjs").write_text("// q\n", encoding="utf-8")
+    (tw_real / "scripts" / "issue.mjs").write_text("// i\n", encoding="utf-8")
+    def mock_claims_list(argv, *, timeout, cwd=None):
+        cmd = list(argv)
+        if cmd[1].endswith("queue.mjs"):
+            return _fake_completed(cmd, stdout=json.dumps({"coverage": "complete", "rows": []}))
+        return _fake_completed(cmd, stdout="[]")
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", mock_claims_list)
+    tw_res = board._probe_track_work_tracker(
+        real_repo,
+        "acme/demo",
+        {"nodeBinary": "node"},
+        (tw_real, tw_real / "scripts" / "queue.mjs", tw_real / "scripts" / "issue.mjs"),
+        time.monotonic() + 5.0,
+        time.monotonic() + 8.0,
+        env,
+        [real_repo],
+        2.0,
+    )
+    assert tw_res["partialCoverage"] is True
+    assert "JSON object" in tw_res.get("claimsError", "")

@@ -1,6 +1,6 @@
 # Exact-ID observation and reporting
 
-Use when a durable coordinator, cross-context identity report, or machine consumer needs normalized exact task/session observations. Ordinary native subagent replies use their native identity/result channel and concise evidence; this reference adds no mandatory identity block or report fields to that path. The [main skill](../SKILL.md) owns routing.
+Use when a durable coordinator, cross-context identity report, or machine consumer needs normalized exact task/session observations. The [main skill](../SKILL.md) owns routing.
 
 ## Normalize exact-ID observations
 

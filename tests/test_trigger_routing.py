@@ -384,3 +384,17 @@ def test_offline_deterministic_router_matches_all_routing_cases() -> None:
 )
 def test_offline_router_generalizes_beyond_fixture_prompts(prompt: str, expected: str) -> None:
     assert route_prompt_offline(prompt) == expected
+
+
+def test_agent_skills_refactoring_description_and_routing_boundary() -> None:
+    text = (SKILLS_DIR / "agent-skills-refactoring" / "SKILL.md").read_text(encoding="utf-8")
+    fm = _parse_frontmatter(text)
+    desc = fm.get("description", "")
+    assert 1 <= len(desc) <= MAX_DESCRIPTION_CHARS
+    assert "audit or refactor" in desc and "SKILL.md" in desc
+    assert "Not for " in desc
+    for near_miss in (
+        "Author a brand-new skill from scratch for deploying Terraform modules.",
+        "Fix the off-by-one bug in src/parser.py and run pytest tests/test_parser.py.",
+    ):
+        assert route_prompt_offline(near_miss) == "none"

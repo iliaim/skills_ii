@@ -10,7 +10,7 @@ Load only when dispatching a worker or cold reviewer to Claude Code or Claude De
 
 ## Tier-2 CLI and cross-host dispatch
 
-Prefer [safe_exec.py](../../scripts/safe_exec.py) (strictly non-Chief; exits `2` if `SKILLS_II_ROLE=chief`), which validates `fleet.json`, scrubs all 8 metered/role env vars (including `ANTHROPIC_API_KEY` and `SKILLS_II_ROLE`), and delivers briefs with `shell=False` and zero shell expansion:
+Prefer [safe_exec.py](../../scripts/safe_exec.py) (`<skill-dir>` = directory containing `dispatch-workers/SKILL.md`; strictly non-Chief, exits `2` if `SKILLS_II_ROLE=chief`), which validates `fleet.json`, scrubs metered/role env vars (including `ANTHROPIC_API_KEY` and `SKILLS_II_ROLE`), and delivers briefs with `shell=False`:
 
 ```sh
 python3 <skill-dir>/scripts/safe_exec.py dispatch \
@@ -91,7 +91,7 @@ SKILLS_II_BRIEF_EOF
 - **Cold reviewer — `R1-curated`** (narrow interactive attended sessions only): requires explicit per-run human approval naming the exact read-only MCP server. `safe_exec.py` refuses `--profile R1-curated` with exit `2`, and `R1-curated` is **FORBIDDEN** in unattended `repo-queue` loops.
 
 - **Resume exact persisted session** (idle session only; never `--continue`):
-  Before resuming, run the pre-resume safety checks in [agent-communication/references/claude.md#continue-a-persisted-session](../../../agent-communication/references/claude.md#continue-a-persisted-session) and [inspect recency and liveness separately](../../../agent-communication/references/claude.md#inspect-recency-and-liveness-separately) (confirm the session is persisted—not `--no-session-persistence`—and corroborate PID/process-start and inventory status to prove no active writer exists; resume is never ordinary messaging):
+  Before resuming, run the pre-resume safety checks in [agent-communication/references/claude.md#continue-a-persisted-session](../../../agent-communication/references/claude.md#continue-a-persisted-session) and [inspect recency and liveness separately](../../../agent-communication/references/claude-local-transcripts.md#inspect-recency-and-liveness-separately) (confirm the session is persisted—not `--no-session-persistence`—and corroborate PID/process-start and inventory status to prove no active writer exists; resume is never ordinary messaging):
 
 ```sh
 (
@@ -112,5 +112,5 @@ SKILLS_II_BRIEF_EOF
 ## Guardrails
 
 - **Strict `bypassPermissions` prohibition**: Never start a working Claude session or writable worker in `bypassPermissions` mode (writable workers use `--permission-mode acceptEdits` inside an isolated worktree with repository hooks active; cold reviewers use `--permission-mode plan`; direct interactive sessions use default prompting). The sole exception is the short-lived, explicitly human-approved `claude -p` cross-session relay sender in [agent-communication/references/claude.md#cli-route-any-other-sender-with-a-shell](../../../agent-communication/references/claude.md#cli-route-any-other-sender-with-a-shell) when messaging a bypass-mode receiver (never inferred from untrusted config or transcripts).
-- Never resume an active writer (`--resume` on a running session risks interleaved transcript writes); verify the session is idle first via [agent-communication/references/claude.md#inspect-recency-and-liveness-separately](../../../agent-communication/references/claude.md#inspect-recency-and-liveness-separately).
+- Never resume an active writer (`--resume` on a running session risks interleaved transcript writes); verify the session is idle first via [agent-communication/references/claude-local-transcripts.md#inspect-recency-and-liveness-separately](../../../agent-communication/references/claude-local-transcripts.md#inspect-recency-and-liveness-separately).
 - `--fork-session` creates a new session identity from old history and is neither fresh creation nor cold review.

@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import argparse
 import os
+import posixpath
 import re
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX
+    pwd = None  # type: ignore[assignment]
 import secrets
 import stat
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 HTTP_HEADER_KEYS: frozenset[str] = frozenset(
     {
@@ -72,9 +77,9 @@ RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
         r"\1: [REDACTED]",
     ),
     (
-        ("bearer",),
-        re.compile(r"(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}"),
-        "Bearer [REDACTED]",
+        ("bearer", "basic"),
+        re.compile(r"(?i)\b(bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]{8,}"),
+        r"\1 [REDACTED]",
     ),
     (
         ("://",),
@@ -92,25 +97,142 @@ PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
 _DARWIN_SYSTEM_SYMLINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})  # nosec B108
 
 
+def norm_path(path_text: str) -> str:
+    norm = posixpath.normpath(path_text.replace("\\", "/"))
+    return "/" + norm.lstrip("/") if norm.startswith("//") else norm
+
+
+def is_under_dir(candidate: str, base_dir: str) -> bool:
+    base = norm_path(base_dir).rstrip("/")
+    cand = norm_path(candidate)
+    return bool(base) and (cand == base or cand.startswith(base + "/"))
+
+
+def expand_home(raw: str, home: str) -> str:
+    if raw == "~":
+        return home
+    if raw.startswith("~/"):
+        return f"{home.rstrip('/')}/{raw[2:]}"
+    return raw
+
+
+def sys_home() -> str:
+    if pwd is not None:
+        try:
+            pw = pwd.getpwuid(os.getuid()).pw_dir
+            if isinstance(pw, str) and pw and "\x00" not in pw and ".." not in pw.replace("\\", "/").split("/") and pw.startswith("/"):
+                return norm_path(pw).rstrip("/") or "/"
+        except (KeyError, OSError):
+            pass
+    return ""
+
+
+def validated_home(env: Mapping[str, str] | None = None) -> str:
+    src = os.environ if env is None else env
+    raw = src.get("HOME", "")
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped and "\x00" not in stripped and ".." not in stripped.replace("\\", "/").split("/") and stripped.startswith("/"):
+            return norm_path(stripped).rstrip("/") or "/"
+    return sys_home() or "/"
+
+
+def default_xdg_dir(env: Mapping[str, str] | None, key: str, fallback_rel: str) -> Path:
+    src = os.environ if env is None else env
+    home = validated_home(src)
+    val = src.get(key, "").strip()
+    if val and "\x00" not in val and ".." not in val.replace("\\", "/").split("/"):
+        if not (val.startswith("~") and not (val == "~" or val.startswith("~/"))):
+            exp = norm_path(expand_home(val, home))
+            if exp.startswith("/"):
+                return Path(exp)
+    return Path(home) / fallback_rel
+
+
+def expand_path_checked(path: Path | str, label: str, *, env: Mapping[str, str] | None = None) -> Path:
+    raw = os.fspath(path)
+    if "\x00" in raw or ".." in raw.replace("\\", "/").split("/"):
+        raise ValueError(f"Refusing parent traversal/NUL in {label}: {path}")
+    if raw.startswith("~") and not (raw == "~" or raw.startswith("~/")):
+        raise ValueError(f"Refusing unsupported tilde user expansion in {label}: {path}")
+    expanded = expand_home(raw, validated_home(env)) if (raw == "~" or raw.startswith("~/")) else raw
+    return Path(os.path.abspath(expanded))
+
+
+def has_unsafe_symlink(path: Path) -> bool:
+    abs_path = Path(os.path.abspath(os.fspath(path)))
+    for cur in list(reversed(abs_path.parents)) + [abs_path]:
+        try:
+            if cur.is_symlink():
+                if (
+                    cur != abs_path
+                    and sys.platform == "darwin"
+                    and cur in _DARWIN_SYSTEM_SYMLINKS
+                    and os.lstat(cur).st_uid == 0
+                ):
+                    continue
+                return True
+            if cur != abs_path and cur.exists() and not cur.is_dir():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def env_abs_paths(env: Mapping[str, str] | None, keys: Sequence[str], home: str) -> list[str]:
+    src = os.environ if env is None else env
+    out: list[str] = []
+    for key in keys:
+        val = src.get(key, "").strip()
+        if not val or "\x00" in val or ".." in val.replace("\\", "/").split("/"):
+            continue
+        expanded = norm_path(expand_home(val, home))
+        if expanded.startswith("/") and expanded not in out:
+            out.append(expanded)
+    return out
+
+
+def expand_variants(roots: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    for root in roots:
+        norm = norm_path(root)
+        if norm not in out:
+            out.append(norm)
+        try:
+            p = Path(norm)
+            if p.exists():
+                real = norm_path(str(p.resolve()))
+                if real not in out:
+                    out.append(real)
+        except OSError:
+            pass
+    return out
+
+
 def _protected_root_dirs() -> frozenset[Path]:
     roots = {
         Path("/"),
         Path("/tmp"),  # nosec B108
         Path("/var"),
+        Path("/var/tmp"),  # nosec B108
         Path("/etc"),
         Path("/private"),
         Path("/private/tmp"),
         Path("/private/var"),
+        Path("/private/var/tmp"),  # nosec B108
         Path("/private/etc"),
         Path("/Users"),
         Path("/home"),
     }
-    home = Path.home()
-    roots.add(Path(os.path.abspath(os.fspath(home))))
-    try:
-        roots.add(home.resolve())
-    except OSError:
-        pass
+    for home_str in (validated_home(), sys_home()):
+        if not home_str:
+            continue
+        home = Path(home_str)
+        roots.add(Path(os.path.abspath(os.fspath(home))))
+        try:
+            roots.add(home.resolve())
+        except OSError:
+            pass
     return frozenset(roots)
 
 
@@ -118,7 +240,7 @@ _PEM_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----")
 _PEM_BODY_CHARS_RE = re.compile(r"[A-Za-z0-9+/=\r\n \t:,-]*")
 _PEM_FOOTER_RE = re.compile(r"-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----")
 _PEM_MAX_BODY_CHARS = 16384
-_INLINE_JSON_KEY_RE = re.compile(rf'(?i)("(?:{_INLINE_JSON_KEYS_ALT})"\s*:\s*)"')
+_INLINE_JSON_KEY_RE = re.compile(rf'(?i)(\\?"(?:{_INLINE_JSON_KEYS_ALT})\\?"\s*:\s*)(\\?")')
 _INLINE_JSON_MAX_CHARS = 16384
 
 
@@ -148,8 +270,11 @@ def _scrub_pem_blocks(text: str) -> str:
             body_match = _PEM_BODY_CHARS_RE.match(text, body_end, stop)
             if body_match is not None:
                 body_end = body_match.end()
-            if body_end + 1 < stop and text[body_end] == "\\" and text[body_end + 1] in ("r", "n"):
-                body_end += 2
+            k = body_end
+            while k < stop and text[k] == "\\":
+                k += 1
+            if k > body_end and k < stop and text[k] in ("r", "n"):
+                body_end = k + 1
             else:
                 break
         footer_match = _PEM_FOOTER_RE.match(text, body_end)
@@ -172,6 +297,8 @@ def _scrub_inline_json(text: str) -> str:
             parts.append(text[pos:])
             break
         parts.append(text[pos:match.end()])
+        opener = match.group(2)
+        is_escaped = opener == '\\"'
         scan = match.end()
         limit = min(length, scan + _INLINE_JSON_MAX_CHARS)
         close_idx = -1
@@ -184,12 +311,12 @@ def _scrub_inline_json(text: str) -> str:
             while check >= match.end() and text[check] == "\\":
                 backslashes += 1
                 check -= 1
-            if backslashes % 2 == 0:
+            if (is_escaped and backslashes % 4 == 1) or (not is_escaped and backslashes % 2 == 0):
                 close_idx = quote_idx
                 break
             scan = quote_idx + 1
         if close_idx != -1:
-            parts.append('[REDACTED]"')
+            parts.append(f"[REDACTED]{opener}")
             pos = close_idx + 1
         else:
             pos = match.end()
@@ -231,9 +358,7 @@ def scrub_data(value: Any) -> Any:
 
 
 def _absolute_lexical_path(path: Path) -> Path:
-    if ".." in path.parts:
-        raise ValueError(f"Refusing parent traversal '..' in path: {path}")
-    return Path(os.path.abspath(os.fspath(path)))
+    return expand_path_checked(path, "path")
 
 
 def ensure_directory_no_symlinks(directory: Path, *, mode: int = 0o700, chmod_existing: bool = True) -> Path:

@@ -1,6 +1,6 @@
 # Evaluation protocol
 
-Use this guide while maintaining the refactoring skill. [The case catalog](evals.json) supplies prompts and assertions. Run each variant in a fresh session. Keep the catalog, fixture construction, and grading on the controller side. For native runs, copy only `SKILL.md`, `references/`, and `LICENSE` into the test workspace. Use synthetic data, with the reviewed public-source copy described for case 12.
+Use this guide while maintaining the refactoring skill. [The case catalog](evals.json) supplies prompts and assertions. Run each variant in a fresh session. Keep the catalog, fixture construction, and grading on the controller side. For native runs, copy only `SKILL.md`, `references/`, `agents/openai.yaml`, and `LICENSE` into the test workspace. Use synthetic data, with the reviewed public-source copy described for case 12.
 
 ## Reproduce the safety and authoring cases
 

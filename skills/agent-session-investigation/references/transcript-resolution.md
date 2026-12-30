@@ -10,7 +10,8 @@ Resolve the provider task ID and owning host first using [agent-communication](.
 - **Antigravity (`agy`)**: Resolve `<conversation-id>` under one of its three brain transcript roots:
   `<gemini-root>/{antigravity,antigravity-cli,antigravity-ide}/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`
   (where `<gemini-root>` defaults to `~/.gemini` unless overridden by the environment).
-- **Claude and other providers**: Follow their own provider references under `agent-communication`.
+- **Claude**: Read [local Claude transcripts](../../agent-communication/references/claude-local-transcripts.md).
+- **Other providers**: Follow their provider references under `agent-communication`.
 
 ## Remote-host inspection
 

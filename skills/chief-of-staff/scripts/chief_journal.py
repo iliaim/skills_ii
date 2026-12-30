@@ -40,13 +40,16 @@ COMPACT_THRESHOLD_BYTES = 524_288  # 512 KiB
 MAX_SESSION_POINTERS = 64
 MAX_HISTORY_RECORDS = 200
 _INACTIVE_STATUSES = frozenset({"ended", "closed", "done", "archived", "terminated", "resolved", "cancelled"})
+INACTIVE_STATUSES = _INACTIVE_STATUSES
+
+
+def _expand_path_checked(path: Path | str, label: str) -> Path:
+    return _REDACT.expand_path_checked(path, label, env=os.environ)
 
 
 def default_journal_path() -> Path:
     """Return default XDG state path for the Chief executive journal."""
-    state_home = os.environ.get("XDG_STATE_HOME", "").strip()
-    base = Path(state_home) if state_home else (Path.home() / ".local" / "state")
-    return base / "skills-ii" / "chief-journal.jsonl"
+    return _REDACT.default_xdg_dir(os.environ, "XDG_STATE_HOME", ".local/state") / "skills-ii" / "chief-journal.jsonl"
 
 
 def _utc_now() -> str:
@@ -65,9 +68,7 @@ def _parse_utc(value: str) -> datetime:
 
 def _validate_journal_path(journal_path: Path | None) -> Path:
     target = default_journal_path() if journal_path is None else Path(journal_path)
-    if ".." in target.parts:
-        raise ValueError(f"Refusing parent traversal '..' in journal path: {target}")
-    abs_target = Path(os.path.abspath(os.fspath(target)))
+    abs_target = _expand_path_checked(target, "journal path")
     if abs_target.is_symlink():
         raise ValueError(f"Refusing symlink journal path: {abs_target}")
     return abs_target
@@ -84,7 +85,7 @@ def _lock_path_for(journal_path: Path) -> Path:
 def _acquire_lock(journal_path: Path) -> Iterator[None]:
     _REDACT.ensure_private_dir(journal_path.parent)
     lock_path = _lock_path_for(journal_path)
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(lock_path, flags, 0o600)
     except OSError as exc:
@@ -108,7 +109,7 @@ def _acquire_lock(journal_path: Path) -> Iterator[None]:
 def _read_raw_records_unlocked(journal_path: Path) -> list[dict[str, Any]]:
     if journal_path.is_symlink():
         raise ValueError(f"Refusing symlink journal path: {journal_path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(journal_path, flags)
     except FileNotFoundError:
@@ -236,7 +237,7 @@ def append_event(
     with _acquire_lock(target):
         if target.is_symlink():
             raise ValueError(f"Refusing symlink journal path: {target}")
-        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(target, flags, 0o600)
         except OSError as exc:
@@ -278,15 +279,8 @@ def read_events(
     since_dt = _parse_utc(since) if since is not None else None
 
     target = _validate_journal_path(journal_path)
-    for anc in list(reversed(target.parents)):
-        if anc.is_symlink():
-            if (
-                sys.platform == "darwin"
-                and anc in _REDACT._DARWIN_SYSTEM_SYMLINKS
-                and os.lstat(anc).st_uid == 0
-            ):
-                continue
-            raise ValueError(f"Refusing symlink ancestor directory: {anc}")
+    if _REDACT.has_unsafe_symlink(target):
+        raise ValueError(f"Refusing symlink ancestor directory: {target}")
     records = _read_raw_records_unlocked(target)
 
     filtered: list[dict[str, Any]] = []
@@ -311,12 +305,12 @@ def read_events(
 
 
 def _load_data_file(path: Path) -> dict[str, Any]:
-    if ".." in path.parts:
-        raise ValueError(f"Refusing parent traversal '..' in --data-file: {path}")
-    abs_path = Path(os.path.abspath(os.fspath(path)))
+    abs_path = _expand_path_checked(path, "--data-file")
     if abs_path.is_symlink():
         raise ValueError(f"Refusing symlink for --data-file: {abs_path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if _REDACT.has_unsafe_symlink(abs_path):
+        raise ValueError(f"Refusing symlink ancestor directory: {abs_path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(abs_path, flags)
     try:
         st = os.fstat(fd)
