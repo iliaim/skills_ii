@@ -147,14 +147,23 @@ def _gemini_roots(home: str) -> list[str]:
 
 def _forbidden_track_work_roots() -> list[str]:
     home = _validated_home()
+    real_home = _redact.sys_home()
+    homes = [home]
+    if real_home and real_home != "/" and real_home not in homes:
+        homes.append(real_home)
     roots: list[str] = list(_TMP_ROOTS)
     roots.extend(_env_abs_paths(("TMPDIR", "TMP", "TEMP"), home))
     cfg_bases = _env_abs_paths(("XDG_CONFIG_HOME",), home) or [f"{home}/.config"]
     state_bases = _env_abs_paths(("XDG_STATE_HOME",), home) or [f"{home}/.local/state"]
-    for ns in _CHIEF_NAMESPACES:
-        for base in (*cfg_bases, *state_bases, f"{home}/.config", f"{home}/.local/state"):
-            roots.append(f"{base}/{ns}")
-    for gemini_root in _gemini_roots(home):
+    for h in homes:
+        for ns in _CHIEF_NAMESPACES:
+            for base in (*cfg_bases, *state_bases, f"{h}/.config", f"{h}/.local/state"):
+                roots.append(f"{base}/{ns}")
+    gemini_roots = _gemini_roots(home)
+    for h in homes:
+        if f"{h}/.gemini" not in gemini_roots:
+            gemini_roots.append(f"{h}/.gemini")
+    for gemini_root in gemini_roots:
         for profile in _GEMINI_BRAIN_PROFILES:
             roots.append(f"{gemini_root}/{profile}/brain")
     return _expand_variants(roots)

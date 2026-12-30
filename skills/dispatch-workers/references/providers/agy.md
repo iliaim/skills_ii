@@ -78,7 +78,7 @@ SKILLS_II_BRIEF_EOF
 <literal follow-up>
 SKILLS_II_BRIEF_EOF
 )
-  agy --conversation <id> "-p=$followup" < /dev/null
+  agy --settings <settings.json> --conversation <id> "-p=$followup" < /dev/null
 )
 ```
 

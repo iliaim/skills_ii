@@ -121,6 +121,8 @@ def _read_regular_nofollow(path: Path, label: str, *, require_0600: bool = False
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
             fd = -1
             return handle.read()
+    except UnicodeDecodeError as exc:
+        raise SafeExecError(f"Invalid UTF-8 in {label}: {exc}") from exc
     finally:
         if fd != -1:
             os.close(fd)
@@ -133,7 +135,7 @@ def _run_git_safe(argv: list[str]) -> subprocess.CompletedProcess[str]:
             shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True,
             env=_scrubbed_env(), timeout=_GIT_TIMEOUT_SECONDS, check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
         raise SafeExecError(f"git command failed: {exc}") from exc
 
 
@@ -411,7 +413,12 @@ def _resolve_ssh_target(args: argparse.Namespace, fleet: dict[str, Any]) -> str 
         if not isinstance(hcfg, dict):
             raise SafeExecError(f"Unknown host in fleet.json: {args.host!r}")
         if hcfg.get("transport") == "ssh":
-            ssh_target = str(hcfg.get("sshTarget") or hcfg.get("sshHost") or hcfg.get("host") or args.host)
+            ssh_target = next(
+                (v for v in (hcfg.get("sshTarget"), hcfg.get("sshHost"), hcfg.get("host"), args.host) if isinstance(v, str) and v),
+                None,
+            )
+            if ssh_target is None:
+                raise SafeExecError(f"Unsafe SSH target for host: {args.host!r}")
         elif hcfg.get("transport") != "local":
             raise SafeExecError(f"Unsupported host transport: {hcfg.get('transport')!r}")
     if ssh_target is not None:
@@ -432,7 +439,8 @@ def _validate_agy_settings(args: argparse.Namespace, ssh_target: str | None) -> 
         not raw_settings
         or raw_settings.startswith("-")
         or "\x00" in raw_settings
-        or ".." in raw_settings.replace("\\", "/").split("/")
+        or "\\" in raw_settings
+        or ".." in raw_settings.split("/")
     ):
         raise SafeExecError(f"Unsafe --agy-settings path: {raw_settings!r}")
     if ssh_target is not None:
@@ -440,14 +448,12 @@ def _validate_agy_settings(args: argparse.Namespace, ssh_target: str | None) -> 
             raise SafeExecError("Remote --agy-settings must be an absolute path on the target host.")
         return _norm_path(raw_settings)
     settings_abs = Path(os.path.abspath(_expand_user_checked(raw_settings, "--agy-settings")))
-    if _has_unsafe_symlink(settings_abs):
-        raise SafeExecError(f"Refusing symlinked --agy-settings path or ancestor: {raw_settings!r}")
     try:
         if not isinstance(json.loads(_read_regular_nofollow(settings_abs, "--agy-settings")), dict):
             raise SafeExecError("--agy-settings must contain a JSON object.")
     except json.JSONDecodeError as exc:
         raise SafeExecError(f"Invalid JSON in --agy-settings: {exc}") from exc
-    return _norm_path(str(settings_abs))
+    return str(settings_abs)
 
 
 def _run_dispatch(args: argparse.Namespace) -> int:
@@ -466,7 +472,7 @@ def _run_dispatch(args: argparse.Namespace) -> int:
             if not _has_unsafe_symlink(cwd_cand) and cwd_cand.is_dir():
                 validated_local_cwd = str(cwd_cand)
                 extra_untrusted.append(validated_local_cwd)
-        elif args.cwd.startswith("/") and ".." not in args.cwd.replace("\\", "/").split("/"):
+        elif args.cwd.startswith("/") and "\\" not in args.cwd and ".." not in args.cwd.split("/"):
             extra_untrusted.append(_norm_path(os.path.abspath(args.cwd)))
     binary = _validate_binary(prov_cfg.get("binary", args.provider), args.provider, extra_untrusted_roots=extra_untrusted)
     settings_path = _validate_agy_settings(args, ssh_target)
@@ -504,7 +510,12 @@ def _run_dispatch(args: argparse.Namespace) -> int:
                 if (args.provider == "agy" and args.role == "worker")
                 else ""
             )
-            remote = f"{unset_cmd} && cd -- {shlex.quote(run_cwd)} && {hooks_guard}{quoted}"
+            settings_guard = (
+                f"[ -f {shlex.quote(settings_path)} ] && [ ! -L {shlex.quote(settings_path)} ] && "
+                if settings_path is not None
+                else ""
+            )
+            remote = f"{unset_cmd} && cd -- {shlex.quote(run_cwd)} && {hooks_guard}{settings_guard}{quoted}"
             argv = ["ssh", "-n", "-o", "BatchMode=yes", "--", ssh_target, remote]
             proc_cwd = None
         else:
@@ -530,7 +541,7 @@ def _run_dispatch(args: argparse.Namespace) -> int:
         if validated_local_cwd is None:
             raise SafeExecError(f"Invalid or symlinked --cwd: {args.cwd}")
         return _exec_with_cwd(validated_local_cwd)
-    if ".." in args.cwd.replace("\\", "/").split("/") or "\x00" in args.cwd:
+    if "\\" in args.cwd or ".." in args.cwd.split("/") or "\x00" in args.cwd:
         raise SafeExecError(f"Unsafe remote --cwd: {args.cwd!r}")
     return _exec_with_cwd(_norm_path(args.cwd) if args.cwd.startswith("/") else args.cwd)
 

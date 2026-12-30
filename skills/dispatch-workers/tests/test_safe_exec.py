@@ -389,17 +389,25 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(
     assert _run_safe_exec(["dispatch", "--provider", "codex", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--agy-settings", str(settings), "--dry-run"]).returncode == 2
     remote_set = _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--host", "gpu1", "--cwd", "/srv/work", "--brief-file", str(brief), "--fleet-config", str(fleet), "--agy-settings", "/srv/cfg/ro.json", "--dry-run"])
     assert remote_set.returncode == 0, remote_set.stderr
-    assert "agy --settings /srv/cfg/ro.json --mode plan" in json.loads(remote_set.stdout)["argv"][-1]
+    remote_cmd = json.loads(remote_set.stdout)["argv"][-1]
+    assert "[ -f /srv/cfg/ro.json ] && [ ! -L /srv/cfg/ro.json ] && " in remote_cmd
+    assert "agy --settings /srv/cfg/ro.json --mode plan" in remote_cmd
     assert _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--host", "gpu1", "--cwd", "/srv/work", "--brief-file", str(brief), "--fleet-config", str(fleet), "--agy-settings", "cfg/ro.json", "--dry-run"]).returncode == 2
     sym_cfg_dir = tmp_path / "sym-cfg-dir"
     real_cfg_dir = tmp_path / "real-cfg-dir"
     real_cfg_dir.mkdir()
     (real_cfg_dir / "ro.json").write_text("{}", encoding="utf-8")
     sym_cfg_dir.symlink_to(real_cfg_dir, target_is_directory=True)
-    for bad_local_set in (sym_cfg_dir / "ro.json", Path("~otheruser/s.json")):
-        assert _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--agy-settings", str(bad_local_set), "--dry-run"]).returncode == 2
-    for bad_rem_set in (r"/srv/..\evil.json", "//srv/cfg/ro.json"):
+    bs_local_set = tmp_path / r"a\b.json"
+    bs_local_set.write_text("{}", encoding="utf-8")
+    non_utf8_set = tmp_path / "bad-utf8.json"
+    non_utf8_set.write_bytes(b"\xff\xfe")
+    for bad_local_set in (sym_cfg_dir / "ro.json", Path("~otheruser/s.json"), bs_local_set, non_utf8_set):
+        bad_res = _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--agy-settings", str(bad_local_set), "--dry-run"])
+        assert bad_res.returncode == 2 and "safe_exec denied:" in bad_res.stderr, f"Unexpected result for {bad_local_set!r}: {bad_res.returncode} {bad_res.stderr!r}"
+    for bad_rem_set in (r"/srv/..\evil.json", "//srv/cfg/ro.json", r"/srv/a\b.json"):
         assert _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--host", "gpu1", "--cwd", "/srv/work", "--brief-file", str(brief), "--fleet-config", str(fleet), "--agy-settings", bad_rem_set, "--dry-run"]).returncode == 2
+    assert _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--host", "gpu1", "--cwd", r"/srv/a\b", "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"]).returncode == 2
 
     # Grok reviewer emits --permission-mode plan --disable-web-search --single=<brief>; worker emits --single=<brief>.
     grok_rev = _run_safe_exec(["dispatch", "--provider", "grok", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"])

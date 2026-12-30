@@ -40,14 +40,7 @@ COMPACT_THRESHOLD_BYTES = 524_288  # 512 KiB
 MAX_SESSION_POINTERS = 64
 MAX_HISTORY_RECORDS = 200
 _INACTIVE_STATUSES = frozenset({"ended", "closed", "done", "archived", "terminated", "resolved", "cancelled"})
-
-
-def _norm_path(path_text: str) -> str:
-    return _REDACT.norm_path(path_text)
-
-
-def _validated_home() -> str:
-    return _REDACT.validated_home(os.environ)
+INACTIVE_STATUSES = _INACTIVE_STATUSES
 
 
 def _expand_path_checked(path: Path | str, label: str) -> Path:

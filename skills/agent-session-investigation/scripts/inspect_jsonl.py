@@ -608,19 +608,18 @@ def _fit_slice_entry_to_budget(
     if rem_out <= 0:
         return None
     clipped = redacted.encode("utf-8")[:rem_out].decode("utf-8", errors="ignore")
-    lo, hi, best = 1, len(clipped), 0
+    lo, hi, best, best_bytes = 1, len(clipped), 0, 0
     while lo <= hi:
         mid = (lo + hi) // 2
         cand_bytes = len(json.dumps({"line": physical_lines, "byte": line_start, "text": clipped[:mid]}, sort_keys=True).encode("utf-8"))
         if cand_bytes <= max_entry_bytes:
-            best = mid
+            best, best_bytes = mid, cand_bytes
             lo = mid + 1
         else:
             hi = mid - 1
     if best <= 0:
         return None
-    cand_entry = {"line": physical_lines, "byte": line_start, "text": clipped[:best]}
-    return cand_entry, len(json.dumps(cand_entry, sort_keys=True).encode("utf-8"))
+    return {"line": physical_lines, "byte": line_start, "text": clipped[:best]}, best_bytes
 
 
 def inspect_slice(

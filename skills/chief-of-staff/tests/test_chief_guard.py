@@ -1426,18 +1426,59 @@ def test_chief_iteration4_security_bypasses_and_hook_wrapper(tmp_path: Path) -> 
             _, chief_bad, _, _ = guard._env_roots(None)
             assert all(r.startswith("/") and "relative/bad" not in r for r in chief_bad)
 
-        # Low-security follow-ups: deny NUL in list-argv and leading '-' owner slug on queue.mjs.
-        rc, _ = guard.evaluate(
-            json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"argv": ["echo", "a\x00b"]}}),
+        # Low-security follow-ups + R1 P1/P2/P3 regressions (with positive controls so none are vacuous).
+        tw_dir = good_repo / ".agents" / "skills" / "track-work" / "scripts"
+        tw_dir.mkdir(parents=True)
+        (tw_dir / "queue.mjs").write_text("// q\n", encoding="utf-8")
+        (tw_dir / "issue.mjs").write_text("// i\n", encoding="utf-8")
+        assert guard.evaluate(
+            json.dumps({
+                "cwd": str(good_repo),
+                "tool_name": "Bash",
+                "tool_input": {"command": f"node {tw_dir / 'queue.mjs'} --repo acme/repo"},
+            }),
             env=env,
-        )
-        assert rc == 2
+        ) == (0, "")
         rc, _ = guard.evaluate(
             json.dumps({
                 "cwd": str(good_repo),
                 "tool_name": "Bash",
-                "tool_input": {"command": f"node {good_repo}/.agents/skills/track-work/scripts/queue.mjs --repo -evil/repo"},
+                "tool_input": {"command": f"node {tw_dir / 'queue.mjs'} --repo -evil/repo"},
             }),
             env=env,
         )
         assert rc == 2
+        assert guard.evaluate(
+            json.dumps({
+                "cwd": str(good_repo),
+                "tool_name": "Bash",
+                "tool_input": {"command": f"node '{tw_dir / 'issue.mjs'}' ready"},
+            }),
+            env=env,
+        ) == (0, "")
+        assert guard.evaluate(
+            json.dumps({
+                "cwd": str(good_repo),
+                "tool_name": "Bash",
+                "tool_input": {"command": f"python3 '{REPO_ROOT}/skills/chief-of-staff/scripts/setup_init.py'"},
+            }),
+            env=env,
+        ) == (0, "")
+        for bad_bs_payload in (
+            {"command": f"node '{tw_dir.parent}/scripts\\issue.mjs' ready"},
+            {"argv": ["node", f"{tw_dir.parent}/scripts\\issue.mjs", "ready"]},
+            {"command": f"python3 '{REPO_ROOT}/skills/chief-of-staff/scripts\\setup_init.py'"},
+            {"argv": ["echo", "a\x00b"]},
+            {"command": "claude agents --debug-file /tmp/x.log"},
+            {"command": "claude agents --debug-file=/tmp/x.log"},
+        ):
+            rc, _ = guard.evaluate(
+                json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": bad_bs_payload}),
+                env=env,
+            )
+            assert rc == 2, f"Expected deny for {bad_bs_payload!r}"
+        sh = guard._sys_home()
+        if sh not in ("", "/"):
+            _, chief_ovr, untrusted_ovr, _ = guard._env_roots({"HOME": "/var/empty"})
+            assert f"{sh}/.config/skills-ii" in untrusted_ovr
+            assert f"{sh}/.config/skills-ii" not in chief_ovr

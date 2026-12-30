@@ -209,20 +209,17 @@ def expand_variants(roots: Sequence[str]) -> list[str]:
     return out
 
 
-_norm_path = norm_path
-_sys_home = sys_home
-_validated_home = validated_home
-
-
 def _protected_root_dirs() -> frozenset[Path]:
     roots = {
         Path("/"),
         Path("/tmp"),  # nosec B108
         Path("/var"),
+        Path("/var/tmp"),  # nosec B108
         Path("/etc"),
         Path("/private"),
         Path("/private/tmp"),
         Path("/private/var"),
+        Path("/private/var/tmp"),  # nosec B108
         Path("/private/etc"),
         Path("/Users"),
         Path("/home"),

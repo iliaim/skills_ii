@@ -880,3 +880,60 @@ def test_probe_repo_hardening_and_scrub_before_slice(
         mp.setenv("HOME", "relative/bad")
         assert board._validated_home(os.environ).startswith("/")
         assert "relative/bad" not in board._validated_home(os.environ)
+
+    # R1 Cold-Review Regressions:
+    # 1. Non-zero git status exits early without calling tracker CLIs and stores redacted git["error"].
+    tracker_calls: list[list[str]] = []
+
+    def mock_git_status_fail(argv, *, timeout, cwd=None):
+        cmd = list(argv)
+        if cmd[0] == "git" and "status" in cmd:
+            return _fake_completed(cmd, returncode=128, stderr=f"fatal: dubious ownership token={secret_tok}")
+        if cmd[0] == "git" and "remote" in cmd:
+            return _fake_completed(cmd, stdout=f"{_GH_SSH}:acme/demo.git\n")
+        if cmd[0] == "git":
+            return _fake_completed(cmd, stdout="")
+        tracker_calls.append(cmd)
+        return _fake_completed(cmd, stdout="{}")
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", mock_git_status_fail)
+    fail_res = board._probe_repo(real_repo, {}, time.monotonic() + 5.0, env, [real_repo])
+    assert fail_res["git"]["status"] == "error"
+    assert secret_tok not in fail_res["git"].get("error", "")
+    assert "[REDACTED_API_KEY]" in fail_res["git"].get("error", "")
+    assert fail_res["tracker"]["status"] == "skipped"
+    assert tracker_calls == []
+
+    # 2. validate_track_work_skill_dir rejects POSIX literal backslashes.
+    bs_tw = fake_home / r".agents\skills" / "track-work"
+    (bs_tw / "scripts").mkdir(parents=True)
+    (bs_tw / "scripts" / "queue.mjs").write_text("// q\n", encoding="utf-8")
+    (bs_tw / "scripts" / "issue.mjs").write_text("// i\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="backslash"):
+        board.validate_track_work_skill_dir(str(bs_tw), env=env)
+
+    # 3. Non-dict JSON from issue.mjs claims --json degrades cleanly to partialCoverage without crashing.
+    tw_real = fake_home / ".agents" / "skills" / "track-work"
+    (tw_real / "scripts").mkdir(parents=True)
+    (tw_real / "scripts" / "queue.mjs").write_text("// q\n", encoding="utf-8")
+    (tw_real / "scripts" / "issue.mjs").write_text("// i\n", encoding="utf-8")
+    def mock_claims_list(argv, *, timeout, cwd=None):
+        cmd = list(argv)
+        if cmd[1].endswith("queue.mjs"):
+            return _fake_completed(cmd, stdout=json.dumps({"coverage": "complete", "rows": []}))
+        return _fake_completed(cmd, stdout="[]")
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", mock_claims_list)
+    tw_res = board._probe_track_work_tracker(
+        real_repo,
+        "acme/demo",
+        {"nodeBinary": "node"},
+        (tw_real, tw_real / "scripts" / "queue.mjs", tw_real / "scripts" / "issue.mjs"),
+        time.monotonic() + 5.0,
+        time.monotonic() + 8.0,
+        env,
+        [real_repo],
+        2.0,
+    )
+    assert tw_res["partialCoverage"] is True
+    assert "JSON object" in tw_res.get("claimsError", "")

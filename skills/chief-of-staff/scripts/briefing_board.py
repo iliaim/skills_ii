@@ -231,7 +231,7 @@ def parse_github_remote(url: str | None) -> str | None:
             if repo in (".", "..") or ".." in repo:
                 return None
             slug = f"{owner}/{repo}"
-            if _GITHUB_SLUG_RE.match(slug):
+            if _GITHUB_SLUG_RE.fullmatch(slug):
                 return slug
             return None
     return None
@@ -273,13 +273,22 @@ def _has_unsafe_symlink(path: Path) -> bool:
 
 def _chief_writable_roots(env: Mapping[str, str]) -> list[str]:
     home = _validated_home(env)
+    real_home = _REDACT.sys_home()
+    homes = [home]
+    if real_home and real_home != "/" and real_home not in homes:
+        homes.append(real_home)
     roots: list[str] = []
     cfg_bases = _env_abs_paths(env, ("XDG_CONFIG_HOME",), home) or [f"{home}/.config"]
     state_bases = _env_abs_paths(env, ("XDG_STATE_HOME",), home) or [f"{home}/.local/state"]
-    for ns in _CHIEF_NAMESPACES:
-        for base in (*cfg_bases, *state_bases, f"{home}/.config", f"{home}/.local/state"):
-            roots.append(f"{base}/{ns}")
-    for gemini_root in _gemini_roots(env, home):
+    for h in homes:
+        for ns in _CHIEF_NAMESPACES:
+            for base in (*cfg_bases, *state_bases, f"{h}/.config", f"{h}/.local/state"):
+                roots.append(f"{base}/{ns}")
+    gemini_roots = _gemini_roots(env, home)
+    for h in homes:
+        if f"{h}/.gemini" not in gemini_roots:
+            gemini_roots.append(f"{h}/.gemini")
+    for gemini_root in gemini_roots:
         for profile in _GEMINI_BRAIN_PROFILES:
             roots.append(f"{gemini_root}/{profile}/brain")
     return _expand_variants(roots)
@@ -315,9 +324,9 @@ def validate_track_work_skill_dir(
     if not isinstance(raw_skill_dir, (str, Path)):
         raise ValueError("trackWork.skillDir must be a string path")
     raw_text = os.fspath(raw_skill_dir).strip()
-    if not raw_text or "\x00" in raw_text:
-        raise ValueError("trackWork.skillDir is empty or contains NUL")
-    if ".." in raw_text.replace("\\", "/").split("/"):
+    if not raw_text or "\x00" in raw_text or "\\" in raw_text:
+        raise ValueError("trackWork.skillDir is empty or contains NUL/backslash")
+    if ".." in raw_text.split("/"):
         raise ValueError(f"Refusing parent traversal '..' in trackWork.skillDir: {raw_text}")
 
     source_env = os.environ if env is None else env
@@ -591,6 +600,8 @@ def _probe_repo_git(repo_path: Path, deadline: float) -> tuple[dict[str, Any], s
     git_info = _parse_git_status_porcelain(st_proc.stdout if st_proc.returncode == 0 else "")
     git_info["worktreeCount"] = _parse_worktrees(wt_proc.stdout) if wt_proc.returncode == 0 else 0
     git_info["status"] = "ok" if st_proc.returncode == 0 else "error"
+    if st_proc.returncode != 0:
+        git_info["error"] = _REDACT.scrub_secrets((st_proc.stderr or st_proc.stdout).strip())[:400] or f"exit {st_proc.returncode}"
     origin_url = rem_proc.stdout.strip() if rem_proc.returncode == 0 else None
     return git_info, origin_url
 
@@ -636,6 +647,8 @@ def _probe_track_work_claims(
         claims_data = json.loads(c_proc.stdout)
     except json.JSONDecodeError as exc:
         return {}, f"invalid claims JSON: {exc}", False, True
+    if not isinstance(claims_data, dict):
+        return {}, "claims output must be a JSON object", False, True
     cov_obj = claims_data.get("coverage")
     partial = (c_proc.returncode == 6) or (isinstance(cov_obj, dict) and cov_obj.get("complete") is False)
     return claims_data, None, False, partial
@@ -650,7 +663,7 @@ def _probe_track_work_claims_report(
 ) -> tuple[dict[str, Any] | None, bool]:
     r_timeout = _remaining(tracker_deadline, TRACKER_TIMEOUT_SECONDS)
     if r_timeout <= 0:
-        return None, False
+        return None, True
     try:
         r_proc = _run_readonly_cmd(
             [node_bin, str(issue_script), "report", "--claims-only", "--json", "--repo", repo_slug],
@@ -666,6 +679,8 @@ def _probe_track_work_claims_report(
     try:
         claims_report = json.loads(r_proc.stdout)
     except json.JSONDecodeError:
+        return None, True
+    if not isinstance(claims_report, dict):
         return None, True
     return claims_report, (r_proc.returncode == 6)
 
@@ -757,6 +772,15 @@ def _probe_github_tracker(
             ],
             timeout=i_timeout,
         )
+        if issues_proc.returncode != 0:
+            err_entry: dict[str, Any] = {
+                "status": "error",
+                "mode": "github",
+                "error": _REDACT.scrub_secrets((issues_proc.stderr or issues_proc.stdout).strip())[:400],
+            }
+            if tw_validation_error:
+                err_entry["trackWorkWarning"] = tw_validation_error
+            return err_entry
         p_timeout = _remaining(tracker_deadline, TRACKER_TIMEOUT_SECONDS)
         prs_proc = (
             _run_readonly_cmd(
@@ -770,15 +794,6 @@ def _probe_github_tracker(
             if p_timeout > 0
             else None
         )
-        if issues_proc.returncode != 0:
-            err_entry: dict[str, Any] = {
-                "status": "error",
-                "mode": "github",
-                "error": _REDACT.scrub_secrets((issues_proc.stderr or issues_proc.stdout).strip())[:400],
-            }
-            if tw_validation_error:
-                err_entry["trackWorkWarning"] = tw_validation_error
-            return err_entry
         issues = json.loads(issues_proc.stdout) if issues_proc.stdout.strip() else []
         prs = (
             json.loads(prs_proc.stdout)
@@ -839,7 +854,7 @@ def _probe_repo(
 
     git_info, origin_url = _probe_repo_git(repo_path, deadline)
     result["git"] = git_info
-    if git_info.get("timed_out") is True or "error" in git_info:
+    if git_info.get("status") != "ok":
         return result
 
     repo_slug = parse_github_remote(origin_url)
@@ -1007,7 +1022,7 @@ def _probe_journal(journal_path: Path) -> dict[str, Any]:
 
     sessions: dict[tuple[Any, ...], dict[str, Any]] = {}
     waits: dict[tuple[Any, ...], dict[str, Any]] = {}
-    inactive = _JOURNAL._INACTIVE_STATUSES
+    inactive = _JOURNAL.INACTIVE_STATUSES
     for idx, ev in enumerate(events):
         _apply_journal_event(summary, sessions, waits, idx, ev, inactive)
 
@@ -1067,8 +1082,9 @@ def _merge_cached_results(
                 or git_info.get("timed_out")
                 or tracker.get("timed_out")
             )
-            if tracker.get("error"):
-                cached["lastError"] = tracker["error"]
+            last_err = tracker.get("error") or git_info.get("error")
+            if last_err:
+                cached["lastError"] = last_err
             repo_entry = cached
             any_stale = True
         elif not failed_or_timeout:
@@ -1103,7 +1119,8 @@ def _collect_track_work_items(
     blocked_items: list[dict[str, Any]],
     in_flight: list[dict[str, Any]],
 ) -> None:
-    queue_rows = (tracker.get("queue") or {}).get("rows") or []
+    queue_obj = tracker.get("queue")
+    queue_rows = (queue_obj.get("rows") if isinstance(queue_obj, dict) else None) or []
     for row in queue_rows:
         if not isinstance(row, dict):
             continue
@@ -1128,7 +1145,8 @@ def _collect_track_work_items(
             blocked_items.append({"repo": label, "issue": num, "title": title, "reasons": reasons, "stale": is_stale_repo})
 
     surfaced_stale_issues: set[Any] = set()
-    claims_list = (tracker.get("claims") or {}).get("claims") or []
+    claims_obj = tracker.get("claims")
+    claims_list = (claims_obj.get("claims") if isinstance(claims_obj, dict) else None) or []
     for cl in claims_list:
         if not isinstance(cl, dict):
             continue

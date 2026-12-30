@@ -85,11 +85,11 @@ def _env_roots(env: Mapping[str, str] | None) -> tuple[str, list[str], list[str]
     gemini = [f"{home}/.gemini"] + [p for g in _env_paths(src, ("AGY_GEMINI_ROOT", "GEMINI_ROOT", "GEMINI_HOME", "GEMINI_CLI_HOME"), home) for p in (g, f"{g}/.gemini")]
     bases = [f"{home}/.config", f"{home}/.local/state"] + _env_paths(src, ("XDG_CONFIG_HOME", "XDG_STATE_HOME"), home)
     chief = [f"{b}/{ns}" for b in bases for ns in ("skills-ii", "chief-of-staff")] + [f"{g}/{p}/brain" for g in gemini for p in ("antigravity", "antigravity-cli", "antigravity-ide")]
-    untrusted = _expand_variants(chief + list(_TMP_ROOTS) + _env_paths(src, ("TMPDIR", "TMP", "TEMP"), home))
+    untrusted = _expand_variants(chief + ([] if (sh := _sys_home()) in ("", "/", home) else [f"{sh}/{p}" for p in (".config/skills-ii", ".config/chief-of-staff", ".local/state/skills-ii", ".local/state/chief-of-staff", ".gemini/antigravity/brain", ".gemini/antigravity-cli/brain", ".gemini/antigravity-ide/brain")]) + list(_TMP_ROOTS) + _env_paths(src, ("TMPDIR", "TMP", "TEMP"), home))
     std_cands = [f"{g}/config/plugins" for g in gemini] + [f"{home}/{p}" for p in (".claude/skills", ".codex/skills", ".agents/skills")] + [f"{e}/skills" for e in _env_paths(src, ("CLAUDE_CONFIG_DIR", "CODEX_HOME"), home)]
     return home, [_norm(r) for r in chief], untrusted, [r for r in _expand_variants(std_cands) if not any(_under(r, b) for b in untrusted)]
 def _resolve_path(raw: str | None, cwd: str | None, env: Mapping[str, str] | None) -> str | None:
-    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or _has_trav(raw): return None
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw or "\\" in raw or _has_trav(raw): return None
     if (exp := _exp_home(raw.strip(), _env_roots(env)[0])).startswith("~"): return None
     norm = _norm(exp) if exp.startswith("/") else (_norm(f"{c}/{exp}") if cwd is not None and (c := _resolve_path(cwd, None, env)) is not None else None)
     return None if norm is None or _has_trav(norm) else norm
@@ -260,8 +260,8 @@ def _check_node(args: list[str], cwd: str | None, env: Mapping[str, str] | None)
 
 def _check_cli_or_util(exe: str, args: list[str]) -> bool:
     if exe == "claude":
-        bad = {"-p", "--print", "-r", "--resume", "-c", "--continue", "--dangerously-skip-permissions", "--dangerously-bypass-permissions", "install", "uninstall", "enable", "disable", "configure", "stop", "kill", "rm", "purge"}
-        return bool(args) and not any(a in bad or a.startswith(("-p", "-r", "-c", "--print=", "--resume=", "--continue=", "--permission-mode", "--plugin-dir", "--mcp-config", "--settings", "--dangerously-", "--allow-dangerously-")) for a in args) and (args in (["--version"], ["-v"], ["--help"], ["-h"]) or args[0] in ("agents", "logs") or (args[0] in ("plugin", "plugins") and len(args) >= 2 and args[1] in ("list", "validate", "details")))
+        bad = {"-p", "--print", "-r", "--resume", "-c", "--continue", "--dangerously-skip-permissions", "--dangerously-bypass-permissions", "--debug-file", "install", "uninstall", "enable", "disable", "configure", "stop", "kill", "rm", "purge"}
+        return bool(args) and not any(a in bad or a.startswith(("-p", "-r", "-c", "--print=", "--resume=", "--continue=", "--permission-mode", "--plugin-dir", "--mcp-config", "--settings", "--debug-file=", "--dangerously-", "--allow-dangerously-")) for a in args) and (args in (["--version"], ["-v"], ["--help"], ["-h"]) or args[0] in ("agents", "logs") or (args[0] in ("plugin", "plugins") and len(args) >= 2 and args[1] in ("list", "validate", "details")))
     if exe == "agy":
         bad = {"-p", "--print", "--prompt", "-i", "--prompt-interactive", "--conversation", "-r", "--resume", "-c", "--continue", "--settings", "--yolo", "install", "uninstall", "enable", "disable", "import", "link", "clean", "compact", "delete", "rm", "create", "remove", "stop", "kill", "reset", "set", "update"}
         return bool(args) and not any(a in bad or a.startswith(("-p", "-r", "-c", "-i", "--print=", "--prompt=", "--prompt-interactive=", "--conversation=", "--resume=", "--continue=", "--settings=", "--permission-mode", "--dangerously-", "--yolo=")) for a in args) and (args in (["--version"], ["-v"], ["--help"], ["-h"]) or args[0] in ("usage", "models") or (args[0] in ("agents", "agent") and (len(args) == 1 or args[1] in ("list", "status", "help", "--help", "-h", "--json"))) or (args[0] == "conversations" and len(args) >= 2 and args[1] == "list") or (args[0] in ("plugin", "plugins") and len(args) >= 2 and args[1] in ("list", "validate", "help")))
