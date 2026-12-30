@@ -596,6 +596,33 @@ def inspect(
     return result
 
 
+def _fit_slice_entry_to_budget(
+    physical_lines: int,
+    line_start: int,
+    redacted: str,
+    max_entry_bytes: int,
+) -> tuple[dict[str, Any], int] | None:
+    """Binary-search the longest UTF-8 prefix of redacted whose JSON entry fits within max_entry_bytes."""
+    empty_overhead = len(json.dumps({"line": physical_lines, "byte": line_start, "text": ""}, sort_keys=True).encode("utf-8"))
+    rem_out = max_entry_bytes - empty_overhead
+    if rem_out <= 0:
+        return None
+    clipped = redacted.encode("utf-8")[:rem_out].decode("utf-8", errors="ignore")
+    lo, hi, best = 1, len(clipped), 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand_bytes = len(json.dumps({"line": physical_lines, "byte": line_start, "text": clipped[:mid]}, sort_keys=True).encode("utf-8"))
+        if cand_bytes <= max_entry_bytes:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best <= 0:
+        return None
+    cand_entry = {"line": physical_lines, "byte": line_start, "text": clipped[:best]}
+    return cand_entry, len(json.dumps(cand_entry, sort_keys=True).encode("utf-8"))
+
+
 def inspect_slice(
     path: str | os.PathLike[str],
     start_line: int,
@@ -677,28 +704,16 @@ def inspect_slice(
                 entry_json_bytes = len(json.dumps(entry, sort_keys=True).encode("utf-8"))
                 if emitted_bytes + sep_bytes + entry_json_bytes > max_output_bytes:
                     truncated = True
-                    empty_overhead = len(json.dumps({"line": physical_lines, "byte": line_start, "text": ""}, sort_keys=True).encode("utf-8"))
-                    rem_out = max_output_bytes - emitted_bytes - sep_bytes - empty_overhead
-                    if rem_out > 0:
-                        encoded = redacted.encode("utf-8")
-                        clipped = encoded[:rem_out].decode("utf-8", errors="ignore")
-                        lo, hi, best = 1, len(clipped), 0
-                        while lo <= hi:
-                            mid = (lo + hi) // 2
-                            cand_bytes = len(json.dumps({"line": physical_lines, "byte": line_start, "text": clipped[:mid]}, sort_keys=True).encode("utf-8"))
-                            if emitted_bytes + sep_bytes + cand_bytes <= max_output_bytes:
-                                best = mid
-                                lo = mid + 1
-                            else:
-                                hi = mid - 1
-                        if best > 0:
-                            cand_entry = {"line": physical_lines, "byte": line_start, "text": clipped[:best]}
-                            cand_bytes = len(json.dumps(cand_entry, sort_keys=True).encode("utf-8"))
-                            emitted.append(cand_entry)
-                            emitted_bytes += sep_bytes + cand_bytes
-                            if first_emitted_byte is None:
-                                first_emitted_byte = line_start
-                            last_emitted_byte = bytes_scanned
+                    fitted = _fit_slice_entry_to_budget(
+                        physical_lines, line_start, redacted, max_output_bytes - emitted_bytes - sep_bytes
+                    )
+                    if fitted is not None:
+                        cand_entry, cand_bytes = fitted
+                        emitted.append(cand_entry)
+                        emitted_bytes += sep_bytes + cand_bytes
+                        if first_emitted_byte is None:
+                            first_emitted_byte = line_start
+                        last_emitted_byte = bytes_scanned
                     break
 
                 emitted.append(entry)

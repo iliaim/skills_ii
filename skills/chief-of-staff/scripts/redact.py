@@ -14,7 +14,7 @@ import secrets
 import stat
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 HTTP_HEADER_KEYS: frozenset[str] = frozenset(
     {
@@ -97,15 +97,121 @@ PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
 _DARWIN_SYSTEM_SYMLINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})  # nosec B108
 
 
-def _sys_home() -> str:
+def norm_path(path_text: str) -> str:
+    norm = posixpath.normpath(path_text.replace("\\", "/"))
+    return "/" + norm.lstrip("/") if norm.startswith("//") else norm
+
+
+def is_under_dir(candidate: str, base_dir: str) -> bool:
+    base = norm_path(base_dir).rstrip("/")
+    cand = norm_path(candidate)
+    return bool(base) and (cand == base or cand.startswith(base + "/"))
+
+
+def expand_home(raw: str, home: str) -> str:
+    if raw == "~":
+        return home
+    if raw.startswith("~/"):
+        return f"{home.rstrip('/')}/{raw[2:]}"
+    return raw
+
+
+def sys_home() -> str:
     if pwd is not None:
         try:
             pw = pwd.getpwuid(os.getuid()).pw_dir
             if isinstance(pw, str) and pw and "\x00" not in pw and ".." not in pw.replace("\\", "/").split("/") and pw.startswith("/"):
-                return _norm_path(pw).rstrip("/") or "/"
+                return norm_path(pw).rstrip("/") or "/"
         except (KeyError, OSError):
             pass
     return ""
+
+
+def validated_home(env: Mapping[str, str] | None = None) -> str:
+    src = os.environ if env is None else env
+    raw = src.get("HOME", "")
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped and "\x00" not in stripped and ".." not in stripped.replace("\\", "/").split("/") and stripped.startswith("/"):
+            return norm_path(stripped).rstrip("/") or "/"
+    return sys_home() or "/"
+
+
+def default_xdg_dir(env: Mapping[str, str] | None, key: str, fallback_rel: str) -> Path:
+    src = os.environ if env is None else env
+    home = validated_home(src)
+    val = src.get(key, "").strip()
+    if val and "\x00" not in val and ".." not in val.replace("\\", "/").split("/"):
+        if not (val.startswith("~") and not (val == "~" or val.startswith("~/"))):
+            exp = norm_path(expand_home(val, home))
+            if exp.startswith("/"):
+                return Path(exp)
+    return Path(home) / fallback_rel
+
+
+def expand_path_checked(path: Path | str, label: str, *, env: Mapping[str, str] | None = None) -> Path:
+    raw = os.fspath(path)
+    if "\x00" in raw or ".." in raw.replace("\\", "/").split("/"):
+        raise ValueError(f"Refusing parent traversal/NUL in {label}: {path}")
+    if raw.startswith("~") and not (raw == "~" or raw.startswith("~/")):
+        raise ValueError(f"Refusing unsupported tilde user expansion in {label}: {path}")
+    expanded = expand_home(raw, validated_home(env)) if (raw == "~" or raw.startswith("~/")) else raw
+    return Path(os.path.abspath(expanded))
+
+
+def has_unsafe_symlink(path: Path) -> bool:
+    abs_path = Path(os.path.abspath(os.fspath(path)))
+    for cur in list(reversed(abs_path.parents)) + [abs_path]:
+        try:
+            if cur.is_symlink():
+                if (
+                    cur != abs_path
+                    and sys.platform == "darwin"
+                    and cur in _DARWIN_SYSTEM_SYMLINKS
+                    and os.lstat(cur).st_uid == 0
+                ):
+                    continue
+                return True
+            if cur != abs_path and cur.exists() and not cur.is_dir():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def env_abs_paths(env: Mapping[str, str] | None, keys: Sequence[str], home: str) -> list[str]:
+    src = os.environ if env is None else env
+    out: list[str] = []
+    for key in keys:
+        val = src.get(key, "").strip()
+        if not val or "\x00" in val or ".." in val.replace("\\", "/").split("/"):
+            continue
+        expanded = norm_path(expand_home(val, home))
+        if expanded.startswith("/") and expanded not in out:
+            out.append(expanded)
+    return out
+
+
+def expand_variants(roots: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    for root in roots:
+        norm = norm_path(root)
+        if norm not in out:
+            out.append(norm)
+        try:
+            p = Path(norm)
+            if p.exists():
+                real = norm_path(str(p.resolve()))
+                if real not in out:
+                    out.append(real)
+        except OSError:
+            pass
+    return out
+
+
+_norm_path = norm_path
+_sys_home = sys_home
+_validated_home = validated_home
 
 
 def _protected_root_dirs() -> frozenset[Path]:
@@ -121,7 +227,7 @@ def _protected_root_dirs() -> frozenset[Path]:
         Path("/Users"),
         Path("/home"),
     }
-    for home_str in (_validated_home(), _sys_home()):
+    for home_str in (validated_home(), sys_home()):
         if not home_str:
             continue
         home = Path(home_str)
@@ -254,30 +360,8 @@ def scrub_data(value: Any) -> Any:
     return value
 
 
-def _norm_path(path_text: str) -> str:
-    norm = posixpath.normpath(path_text.replace("\\", "/"))
-    return "/" + norm.lstrip("/") if norm.startswith("//") else norm
-
-
-def _validated_home() -> str:
-    raw = os.environ.get("HOME", "").strip()
-    if raw and "\x00" not in raw and ".." not in raw.replace("\\", "/").split("/") and raw.startswith("/"):
-        return _norm_path(raw).rstrip("/") or "/"
-    return _sys_home() or "/"
-
-
 def _absolute_lexical_path(path: Path) -> Path:
-    raw = os.fspath(path)
-    if "\x00" in raw or ".." in raw.replace("\\", "/").split("/"):
-        raise ValueError(f"Refusing parent traversal/NUL in path: {path}")
-    if raw.startswith("~") and not (raw == "~" or raw.startswith("~/")):
-        raise ValueError(f"Refusing unsupported tilde user expansion in path: {path}")
-    if raw == "~" or raw.startswith("~/"):
-        home = _validated_home()
-        expanded = home if raw == "~" else f"{home.rstrip('/')}/{raw[2:]}"
-    else:
-        expanded = raw
-    return Path(os.path.abspath(expanded))
+    return expand_path_checked(path, "path")
 
 
 def ensure_directory_no_symlinks(directory: Path, *, mode: int = 0o700, chmod_existing: bool = True) -> Path:

@@ -7,12 +7,7 @@ import fcntl
 import importlib.util
 import json
 import os
-import posixpath
 import stat
-try:
-    import pwd
-except ImportError:  # pragma: no cover - non-POSIX
-    pwd = None  # type: ignore[assignment]
 import sys
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -48,48 +43,20 @@ _INACTIVE_STATUSES = frozenset({"ended", "closed", "done", "archived", "terminat
 
 
 def _norm_path(path_text: str) -> str:
-    norm = posixpath.normpath(path_text.replace("\\", "/"))
-    return "/" + norm.lstrip("/") if norm.startswith("//") else norm
+    return _REDACT.norm_path(path_text)
 
 
 def _validated_home() -> str:
-    raw = os.environ.get("HOME", "").strip()
-    if raw and "\x00" not in raw and ".." not in raw.replace("\\", "/").split("/") and raw.startswith("/"):
-        return _norm_path(raw).rstrip("/") or "/"
-    if pwd is not None:
-        try:
-            pw = pwd.getpwuid(os.getuid()).pw_dir
-            if isinstance(pw, str) and pw and "\x00" not in pw and ".." not in pw.replace("\\", "/").split("/") and pw.startswith("/"):
-                return _norm_path(pw).rstrip("/") or "/"
-        except (KeyError, OSError):
-            pass
-    return "/"
+    return _REDACT.validated_home(os.environ)
 
 
 def _expand_path_checked(path: Path | str, label: str) -> Path:
-    raw = os.fspath(path)
-    if "\x00" in raw or ".." in raw.replace("\\", "/").split("/"):
-        raise ValueError(f"Refusing parent traversal/NUL in {label}: {path}")
-    if raw.startswith("~") and not (raw == "~" or raw.startswith("~/")):
-        raise ValueError(f"Refusing unsupported tilde user expansion in {label}: {path}")
-    if raw == "~" or raw.startswith("~/"):
-        home = _validated_home()
-        expanded = home if raw == "~" else f"{home.rstrip('/')}/{raw[2:]}"
-    else:
-        expanded = raw
-    return Path(os.path.abspath(expanded))
+    return _REDACT.expand_path_checked(path, label, env=os.environ)
 
 
 def default_journal_path() -> Path:
     """Return default XDG state path for the Chief executive journal."""
-    home = _validated_home()
-    state_home = os.environ.get("XDG_STATE_HOME", "").strip()
-    if state_home and "\x00" not in state_home and ".." not in state_home.replace("\\", "/").split("/"):
-        if not (state_home.startswith("~") and not (state_home == "~" or state_home.startswith("~/"))):
-            exp = _norm_path(home if state_home == "~" else (f"{home.rstrip('/')}/{state_home[2:]}" if state_home.startswith("~/") else state_home))
-            if exp.startswith("/"):
-                return Path(exp) / "skills-ii" / "chief-journal.jsonl"
-    return Path(home) / ".local" / "state" / "skills-ii" / "chief-journal.jsonl"
+    return _REDACT.default_xdg_dir(os.environ, "XDG_STATE_HOME", ".local/state") / "skills-ii" / "chief-journal.jsonl"
 
 
 def _utc_now() -> str:
@@ -319,15 +286,8 @@ def read_events(
     since_dt = _parse_utc(since) if since is not None else None
 
     target = _validate_journal_path(journal_path)
-    for anc in list(reversed(target.parents)):
-        if anc.is_symlink():
-            if (
-                sys.platform == "darwin"
-                and anc in _REDACT._DARWIN_SYSTEM_SYMLINKS
-                and os.lstat(anc).st_uid == 0
-            ):
-                continue
-            raise ValueError(f"Refusing symlink ancestor directory: {anc}")
+    if _REDACT.has_unsafe_symlink(target):
+        raise ValueError(f"Refusing symlink ancestor directory: {target}")
     records = _read_raw_records_unlocked(target)
 
     filtered: list[dict[str, Any]] = []
@@ -353,17 +313,10 @@ def read_events(
 
 def _load_data_file(path: Path) -> dict[str, Any]:
     abs_path = _expand_path_checked(path, "--data-file")
-    for anc in list(reversed(abs_path.parents)):
-        if anc.is_symlink():
-            if (
-                sys.platform == "darwin"
-                and anc in _REDACT._DARWIN_SYSTEM_SYMLINKS
-                and os.lstat(anc).st_uid == 0
-            ):
-                continue
-            raise ValueError(f"Refusing symlink ancestor directory: {anc}")
     if abs_path.is_symlink():
         raise ValueError(f"Refusing symlink for --data-file: {abs_path}")
+    if _REDACT.has_unsafe_symlink(abs_path):
+        raise ValueError(f"Refusing symlink ancestor directory: {abs_path}")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(abs_path, flags)
     try:

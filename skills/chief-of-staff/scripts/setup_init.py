@@ -7,24 +7,22 @@ import copy
 import importlib.util
 import json
 import os
-try:
-    import pwd
-except ImportError:  # pragma: no cover - non-POSIX
-    pwd = None  # type: ignore[assignment]
-import posixpath
 import shutil
 import stat
 import sys
 from pathlib import Path
 from typing import Any, Sequence
 
-_REDACT_PATH = Path(__file__).resolve().with_name("redact.py")
-_REDACT_SPEC = importlib.util.spec_from_file_location("chief_of_staff_redact", _REDACT_PATH)
-if _REDACT_SPEC is None or _REDACT_SPEC.loader is None:
-    raise ImportError(f"Unable to load redact module from {_REDACT_PATH}")
-_redact = importlib.util.module_from_spec(_REDACT_SPEC)
-sys.modules[_REDACT_SPEC.name] = _redact
-_REDACT_SPEC.loader.exec_module(_redact)
+_REDACT = sys.modules.get("chief_of_staff_redact")
+if _REDACT is None:
+    _REDACT_PATH = Path(__file__).resolve().with_name("redact.py")
+    _REDACT_SPEC = importlib.util.spec_from_file_location("chief_of_staff_redact", _REDACT_PATH)
+    if _REDACT_SPEC is None or _REDACT_SPEC.loader is None:
+        raise ImportError(f"Unable to load redact module from {_REDACT_PATH}")
+    _REDACT = importlib.util.module_from_spec(_REDACT_SPEC)
+    sys.modules[_REDACT_SPEC.name] = _REDACT
+    _REDACT_SPEC.loader.exec_module(_REDACT)
+_redact = _REDACT
 
 PROVIDER_NAMES: tuple[str, ...] = ("codex", "claude", "agy")
 DEFAULT_WORKER_CAPS: dict[str, int] = {
@@ -35,28 +33,11 @@ DEFAULT_WORKER_CAPS: dict[str, int] = {
 
 
 def _validated_home() -> str:
-    raw = os.environ.get("HOME", "").strip()
-    if raw and "\x00" not in raw and ".." not in raw.replace("\\", "/").split("/") and raw.startswith("/"):
-        return _norm_path(raw).rstrip("/") or "/"
-    if pwd is not None:
-        try:
-            pw = pwd.getpwuid(os.getuid()).pw_dir
-            if isinstance(pw, str) and pw and "\x00" not in pw and ".." not in pw.replace("\\", "/").split("/") and pw.startswith("/"):
-                return _norm_path(pw).rstrip("/") or "/"
-        except (KeyError, OSError):
-            pass
-    return "/"
+    return _redact.validated_home(os.environ)
 
 
 def default_fleet_config_path() -> Path:
-    home = _validated_home()
-    config_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    if config_home and "\x00" not in config_home and ".." not in config_home.replace("\\", "/").split("/"):
-        if not (config_home.startswith("~") and not (config_home == "~" or config_home.startswith("~/"))):
-            exp = _norm_path(_expand_home(config_home, home))
-            if exp.startswith("/"):
-                return Path(exp) / "skills-ii" / "fleet.json"
-    return Path(home) / ".config" / "skills-ii" / "fleet.json"
+    return _redact.default_xdg_dir(os.environ, "XDG_CONFIG_HOME", ".config") / "skills-ii" / "fleet.json"
 
 
 def _default_extra_bin_dirs() -> list[Path]:
@@ -135,51 +116,23 @@ _GEMINI_BRAIN_PROFILES = ("antigravity", "antigravity-cli", "antigravity-ide")
 
 
 def _norm_path(path_text: str) -> str:
-    norm = posixpath.normpath(path_text.replace("\\", "/"))
-    return "/" + norm.lstrip("/") if norm.startswith("//") else norm
+    return _redact.norm_path(path_text)
 
 
 def _is_under_dir(candidate: str, base_dir: str) -> bool:
-    base = _norm_path(base_dir).rstrip("/")
-    cand = _norm_path(candidate)
-    return bool(base) and (cand == base or cand.startswith(base + "/"))
+    return _redact.is_under_dir(candidate, base_dir)
 
 
 def _expand_home(raw: str, home: str) -> str:
-    if raw == "~":
-        return home
-    if raw.startswith("~/"):
-        return f"{home.rstrip('/')}/{raw[2:]}"
-    return raw
+    return _redact.expand_home(raw, home)
 
 
 def _env_abs_paths(keys: Sequence[str], home: str) -> list[str]:
-    out: list[str] = []
-    for key in keys:
-        val = os.environ.get(key, "").strip()
-        if not val or "\x00" in val or ".." in val.replace("\\", "/").split("/"):
-            continue
-        expanded = _norm_path(_expand_home(val, home))
-        if expanded.startswith("/") and expanded not in out:
-            out.append(expanded)
-    return out
+    return _redact.env_abs_paths(os.environ, keys, home)
 
 
 def _expand_variants(roots: Sequence[str]) -> list[str]:
-    out: list[str] = []
-    for root in roots:
-        norm = _norm_path(root)
-        if norm not in out:
-            out.append(norm)
-        try:
-            p = Path(norm)
-            if p.exists():
-                real = _norm_path(str(p.resolve()))
-                if real not in out:
-                    out.append(real)
-        except OSError:
-            pass
-    return out
+    return _redact.expand_variants(roots)
 
 
 def _gemini_roots(home: str) -> list[str]:
@@ -449,33 +402,11 @@ def _validate_command_fields(obj: Any, path_prefix: str = "") -> None:
 
 
 def _expand_path_checked(path: Path, label: str) -> Path:
-    raw = os.fspath(path)
-    if "\x00" in raw or ".." in raw.replace("\\", "/").split("/"):
-        raise ValueError(f"Refusing parent traversal/NUL in {label}: {path}")
-    if raw.startswith("~") and not (raw == "~" or raw.startswith("~/")):
-        raise ValueError(f"Refusing unsupported tilde user expansion in {label}: {path}")
-    expanded = _expand_home(raw, _validated_home()) if (raw == "~" or raw.startswith("~/")) else raw
-    return Path(os.path.abspath(expanded))
+    return _redact.expand_path_checked(path, label, env=os.environ)
 
 
 def _has_unsafe_symlink(path: Path) -> bool:
-    abs_path = Path(os.path.abspath(os.fspath(path)))
-    for cur in list(reversed(abs_path.parents)) + [abs_path]:
-        try:
-            if cur.is_symlink():
-                if (
-                    cur != abs_path
-                    and sys.platform == "darwin"
-                    and cur in _redact._DARWIN_SYSTEM_SYMLINKS
-                    and os.lstat(cur).st_uid == 0
-                ):
-                    continue
-                return True
-            if cur != abs_path and cur.exists() and not cur.is_dir():
-                return True
-        except OSError:
-            return True
-    return False
+    return _redact.has_unsafe_symlink(path)
 
 
 def _reject_symlink(path: Path, label: str) -> None:

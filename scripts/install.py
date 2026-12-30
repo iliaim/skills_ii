@@ -12,7 +12,7 @@ import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 try:
     import tomllib
@@ -265,6 +265,46 @@ def _check_symlink_in_repo(cand: Path, root_resolved: Path) -> Path:
     return resolved
 
 
+def _check_prefix_symlinks(src_abs: Path, root_abs: Path, root_resolved: Path) -> None:
+    for base in (root_abs, root_resolved):
+        if src_abs.is_relative_to(base):
+            cur = base
+            for part in src_abs.relative_to(base).parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    _check_symlink_in_repo(cur, root_resolved)
+            return
+    if src_abs.is_symlink():
+        _check_symlink_in_repo(src_abs, root_resolved)
+
+
+def _walk_dir_no_escaping_symlinks(
+    src_abs: Path,
+    src_real: Path,
+    repo_root: Path,
+    root_resolved: Path,
+    visited: set[Path],
+    clean_dirs: set[Path],
+) -> None:
+    for dirpath, dirnames, filenames in os.walk(src_abs, followlinks=False):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in COPY_IGNORE_NAMES and not d.endswith((".pyc", ".pyo"))
+        ]
+        for entry in (*dirnames, *filenames):
+            if entry in COPY_IGNORE_NAMES or entry.endswith((".pyc", ".pyo")):
+                continue
+            cand = Path(dirpath) / entry
+            if not cand.is_symlink():
+                continue
+            resolved = _check_symlink_in_repo(cand, root_resolved)
+            if not resolved.is_dir():
+                continue
+            if resolved in visited or src_real.is_relative_to(resolved):
+                raise RuntimeError(f"Refusing cyclic symlink directory during copy: {cand} -> {resolved}")
+            _assert_no_escaping_symlinks(resolved, repo_root, _visited=visited, _clean_dirs=clean_dirs)
+
+
 def _assert_no_escaping_symlinks(
     src: Path,
     repo_root: Path,
@@ -276,51 +316,23 @@ def _assert_no_escaping_symlinks(
     root_resolved = repo_root.resolve()
     root_abs = Path(os.path.abspath(os.fspath(repo_root)))
     src_abs = Path(os.path.abspath(os.fspath(src)))
-    if src_abs.is_relative_to(root_abs):
-        cur = root_abs
-        for part in src_abs.relative_to(root_abs).parts:
-            cur = cur / part
-            if cur.is_symlink():
-                _check_symlink_in_repo(cur, root_resolved)
-    elif src_abs.is_relative_to(root_resolved):
-        cur = root_resolved
-        for part in src_abs.relative_to(root_resolved).parts:
-            cur = cur / part
-            if cur.is_symlink():
-                _check_symlink_in_repo(cur, root_resolved)
-    elif src_abs.is_symlink():
-        _check_symlink_in_repo(src_abs, root_resolved)
-    if not os.path.lexists(src_abs):
+    _check_prefix_symlinks(src_abs, root_abs, root_resolved)
+    if not os.path.lexists(src_abs) or not src_abs.is_dir():
         return
-    if src_abs.is_dir():
-        try:
-            src_real = src_abs.resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
-            raise RuntimeError(f"Refusing broken/looping directory during copy: {src_abs}") from exc
-        if src_real in visited:
-            raise RuntimeError(f"Refusing cyclic symlink directory during copy: {src_abs} -> {src_real}")
-        if src_real in clean_dirs:
-            return
-        visited.add(src_real)
-        try:
-            for dirpath, dirnames, filenames in os.walk(src_abs, followlinks=False):
-                dirnames[:] = [
-                    d for d in dirnames
-                    if d not in COPY_IGNORE_NAMES and not d.endswith((".pyc", ".pyo"))
-                ]
-                for entry in (*dirnames, *filenames):
-                    if entry in COPY_IGNORE_NAMES or entry.endswith((".pyc", ".pyo")):
-                        continue
-                    cand = Path(dirpath) / entry
-                    if cand.is_symlink():
-                        resolved = _check_symlink_in_repo(cand, root_resolved)
-                        if resolved.is_dir():
-                            if resolved in visited or src_real.is_relative_to(resolved):
-                                raise RuntimeError(f"Refusing cyclic symlink directory during copy: {cand} -> {resolved}")
-                            _assert_no_escaping_symlinks(resolved, repo_root, _visited=visited, _clean_dirs=clean_dirs)
-            clean_dirs.add(src_real)
-        finally:
-            visited.discard(src_real)
+    try:
+        src_real = src_abs.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError(f"Refusing broken/looping directory during copy: {src_abs}") from exc
+    if src_real in visited:
+        raise RuntimeError(f"Refusing cyclic symlink directory during copy: {src_abs} -> {src_real}")
+    if src_real in clean_dirs:
+        return
+    visited.add(src_real)
+    try:
+        _walk_dir_no_escaping_symlinks(src_abs, src_real, repo_root, root_resolved, visited, clean_dirs)
+        clean_dirs.add(src_real)
+    finally:
+        visited.discard(src_real)
 
 
 def _validate_copy_source(spec: TargetSpec, repo_root: Path) -> None:
@@ -699,20 +711,14 @@ def _run_manifest_sync_check(repo_root: Path) -> tuple[str, DoctorFinding | None
     return "ok", None
 
 
-def run_doctor(
+def _doctor_check_installed_targets(
     repo_root: Path,
     providers: list[str],
     dirs: dict[str, Path],
-    *,
-    env: dict[str, str] | None = None,
-) -> tuple[int, dict[str, Any]]:
-    """Run read-only diagnostics across skill roots, hooks, symlinks, legacy dirs, and manifests."""
-    source_env = env if env is not None else os.environ
-    findings: list[DoctorFinding] = []
-    canonical_skills = discover_skills(repo_root)
-    canonical_names = [s.name for s in canonical_skills]
-
-    # 1. Inspect installed entries for broken/mismatched symlinks, incomplete installs, and partial roots.
+    canonical_names: list[str],
+    findings: list[DoctorFinding],
+) -> tuple[dict[str, dict[str, Path]], Path | None]:
+    """Inspect installed entries for broken/mismatched symlinks, incomplete installs, and partial roots."""
     installed_by_root: dict[str, dict[str, Path]] = {}
     for provider in providers:
         targets = build_targets(repo_root, [provider], dirs)
@@ -781,8 +787,17 @@ def run_doctor(
             for name in canonical_names
             if (agy_standalone_dir / name).is_symlink() or (agy_standalone_dir / name).exists()
         }
+    return installed_by_root, agy_standalone_dir
 
-    # 2. Cross-root duplicate skill detection.
+
+def _doctor_check_duplicates_and_legacy(
+    providers: list[str],
+    dirs: dict[str, Path],
+    installed_by_root: dict[str, dict[str, Path]],
+    agy_standalone_dir: Path | None,
+    findings: list[DoctorFinding],
+) -> None:
+    """Detect cross-root duplicate skills and legacy removed skill directories."""
     overlap_pairs = (
         ("antigravity", "universal", "Antigravity discovers both plugin and ~/.agents/skills"),
         ("codex", "universal", "Codex discovers both $CODEX_HOME/skills and ~/.agents/skills"),
@@ -790,23 +805,21 @@ def run_doctor(
         ("antigravity", "antigravity_standalone", "Antigravity discovers both plugin and standalone skills dir"),
     )
     for left, right, detail in overlap_pairs:
-        left_skills = installed_by_root.get(left, {})
-        right_skills = installed_by_root.get(right, {})
-        dups = sorted(set(left_skills) & set(right_skills))
-        if dups:
-            left_root = dirs[left] / PLUGIN_NAME if left == "antigravity" else dirs[left]
-            right_root = agy_standalone_dir if right == "antigravity_standalone" else dirs[right]
-            findings.append(
-                DoctorFinding(
-                    severity="error",
-                    code="duplicate_skill_root",
-                    provider=f"{left}+{right}",
-                    path=f"{left_root} | {right_root}",
-                    message=f"Duplicate skills ({', '.join(dups)}) across {left} ({left_root}) and {right} ({right_root}): {detail}.",
-                )
+        dups = sorted(set(installed_by_root.get(left, {})) & set(installed_by_root.get(right, {})))
+        if not dups:
+            continue
+        left_root = dirs[left] / PLUGIN_NAME if left == "antigravity" else dirs[left]
+        right_root = agy_standalone_dir if right == "antigravity_standalone" else dirs[right]
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="duplicate_skill_root",
+                provider=f"{left}+{right}",
+                path=f"{left_root} | {right_root}",
+                message=f"Duplicate skills ({', '.join(dups)}) across {left} ({left_root}) and {right} ({right_root}): {detail}.",
             )
+        )
 
-    # 3. Legacy removed skill directories.
     legacy_scan_dirs: list[tuple[str, Path]] = []
     seen_scan_dirs: set[Path] = set()
     for provider in providers:
@@ -838,7 +851,16 @@ def run_doctor(
                     )
                 )
 
-    # 4. Guard prerequisites and inactive chief_guard hooks.
+
+def _doctor_check_guard_hooks(
+    repo_root: Path,
+    providers: list[str],
+    dirs: dict[str, Path],
+    installed_by_root: dict[str, dict[str, Path]],
+    source_env: Mapping[str, str],
+    findings: list[DoctorFinding],
+) -> None:
+    """Check guard prerequisites and inactive chief_guard hooks across providers."""
     env_path = source_env["PATH"] if "PATH" in source_env else os.environ.get("PATH", "")
     if not shutil.which("python3", path=env_path):
         findings.append(
@@ -977,7 +999,26 @@ def run_doctor(
                 )
             )
 
-    # 5. Manifest sync parity (gracefully skipped when sync_manifests.py is absent).
+
+def run_doctor(
+    repo_root: Path,
+    providers: list[str],
+    dirs: dict[str, Path],
+    *,
+    env: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Run read-only diagnostics across skill roots, hooks, symlinks, legacy dirs, and manifests."""
+    source_env = env if env is not None else os.environ
+    findings: list[DoctorFinding] = []
+    canonical_names = [s.name for s in discover_skills(repo_root)]
+
+    installed_by_root, agy_standalone_dir = _doctor_check_installed_targets(
+        repo_root, providers, dirs, canonical_names, findings
+    )
+    _doctor_check_duplicates_and_legacy(providers, dirs, installed_by_root, agy_standalone_dir, findings)
+    _doctor_check_guard_hooks(repo_root, providers, dirs, installed_by_root, source_env, findings)
+
+    # Manifest sync parity (gracefully skipped when sync_manifests.py is absent).
     manifest_sync_status, manifest_finding = _run_manifest_sync_check(repo_root)
     if manifest_finding is not None:
         findings.append(manifest_finding)

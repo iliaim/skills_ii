@@ -399,15 +399,9 @@ def _run_repo_cmd(args: argparse.Namespace) -> int:
     return subprocess.run(argv, shell=False, cwd=str(repo_root), stdin=subprocess.DEVNULL, env=_scrubbed_env(), check=False).returncode
 
 
-def _run_dispatch(args: argparse.Namespace) -> int:
-    _assert_not_chief()
-    if args.profile == "R1-curated":
-        raise SafeExecError("Profile R1-curated is interactive-attended-only and refused by safe_exec.py.")
+def _resolve_ssh_target(args: argparse.Namespace, fleet: dict[str, Any]) -> str | None:
     if args.host != "local" and args.ssh_host:
         raise SafeExecError("Specify either --host or --ssh-host, not both.")
-    fleet = _load_fleet(args.fleet_config, required=(args.fleet_config is not None or args.host != "local"))
-    providers = fleet.get("providers") if isinstance(fleet.get("providers"), dict) else {}
-    prov_cfg = providers.get(args.provider) if isinstance(providers.get(args.provider), dict) else {}
     ssh_target: str | None = None
     if args.ssh_host:
         ssh_target = args.ssh_host
@@ -425,6 +419,45 @@ def _run_dispatch(args: argparse.Namespace) -> int:
             raise SafeExecError(f"Unsafe SSH target: {ssh_target!r}")
         if args.role == "lookup":
             raise SafeExecError("--role lookup must run locally in an isolated 0700 temp directory.")
+    return ssh_target
+
+
+def _validate_agy_settings(args: argparse.Namespace, ssh_target: str | None) -> str | None:
+    if args.agy_settings is None:
+        return None
+    if args.provider != "agy":
+        raise SafeExecError("--agy-settings applies only to --provider agy.")
+    raw_settings = os.fspath(args.agy_settings)
+    if (
+        not raw_settings
+        or raw_settings.startswith("-")
+        or "\x00" in raw_settings
+        or ".." in raw_settings.replace("\\", "/").split("/")
+    ):
+        raise SafeExecError(f"Unsafe --agy-settings path: {raw_settings!r}")
+    if ssh_target is not None:
+        if not raw_settings.startswith("/") or raw_settings.startswith("//"):
+            raise SafeExecError("Remote --agy-settings must be an absolute path on the target host.")
+        return _norm_path(raw_settings)
+    settings_abs = Path(os.path.abspath(_expand_user_checked(raw_settings, "--agy-settings")))
+    if _has_unsafe_symlink(settings_abs):
+        raise SafeExecError(f"Refusing symlinked --agy-settings path or ancestor: {raw_settings!r}")
+    try:
+        if not isinstance(json.loads(_read_regular_nofollow(settings_abs, "--agy-settings")), dict):
+            raise SafeExecError("--agy-settings must contain a JSON object.")
+    except json.JSONDecodeError as exc:
+        raise SafeExecError(f"Invalid JSON in --agy-settings: {exc}") from exc
+    return _norm_path(str(settings_abs))
+
+
+def _run_dispatch(args: argparse.Namespace) -> int:
+    _assert_not_chief()
+    if args.profile == "R1-curated":
+        raise SafeExecError("Profile R1-curated is interactive-attended-only and refused by safe_exec.py.")
+    fleet = _load_fleet(args.fleet_config, required=(args.fleet_config is not None or args.host != "local"))
+    providers = fleet.get("providers") if isinstance(fleet.get("providers"), dict) else {}
+    prov_cfg = providers.get(args.provider) if isinstance(providers.get(args.provider), dict) else {}
+    ssh_target = _resolve_ssh_target(args, fleet)
     extra_untrusted: list[str] = []
     validated_local_cwd: str | None = None
     if args.role != "lookup" and args.cwd and "\x00" not in args.cwd and not args.cwd.startswith("-"):
@@ -436,32 +469,7 @@ def _run_dispatch(args: argparse.Namespace) -> int:
         elif args.cwd.startswith("/") and ".." not in args.cwd.replace("\\", "/").split("/"):
             extra_untrusted.append(_norm_path(os.path.abspath(args.cwd)))
     binary = _validate_binary(prov_cfg.get("binary", args.provider), args.provider, extra_untrusted_roots=extra_untrusted)
-    settings_path: str | None = None
-    if args.agy_settings is not None:
-        if args.provider != "agy":
-            raise SafeExecError("--agy-settings applies only to --provider agy.")
-        raw_settings = os.fspath(args.agy_settings)
-        if (
-            not raw_settings
-            or raw_settings.startswith("-")
-            or "\x00" in raw_settings
-            or ".." in raw_settings.replace("\\", "/").split("/")
-        ):
-            raise SafeExecError(f"Unsafe --agy-settings path: {raw_settings!r}")
-        if ssh_target is None:
-            settings_abs = Path(os.path.abspath(_expand_user_checked(raw_settings, "--agy-settings")))
-            if _has_unsafe_symlink(settings_abs):
-                raise SafeExecError(f"Refusing symlinked --agy-settings path or ancestor: {raw_settings!r}")
-            try:
-                if not isinstance(json.loads(_read_regular_nofollow(settings_abs, "--agy-settings")), dict):
-                    raise SafeExecError("--agy-settings must contain a JSON object.")
-            except json.JSONDecodeError as exc:
-                raise SafeExecError(f"Invalid JSON in --agy-settings: {exc}") from exc
-            settings_path = _norm_path(str(settings_abs))
-        elif not raw_settings.startswith("/") or raw_settings.startswith("//"):
-            raise SafeExecError("Remote --agy-settings must be an absolute path on the target host.")
-        else:
-            settings_path = _norm_path(raw_settings)
+    settings_path = _validate_agy_settings(args, ssh_target)
     if args.brief_file is not None:
         brief = _read_regular_nofollow(args.brief_file, "--brief-file")
     elif args.brief_stdin:
