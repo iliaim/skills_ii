@@ -26,7 +26,7 @@ Initialized non-destructively by [scripts/setup_init.py](../scripts/setup_init.p
 Defaults to `~/.config/skills-ii/fleet.json` (overridable via `--fleet-config <path>`):
 
 - `hosts`: personal host entries.
-- `providers`: resolved provider executable paths (`codex`, `claude`, `agy`) and per-provider `workerCap`.
+- `providers`: resolved provider executable paths (`codex`, `claude`, `agy`) and per-provider `workerCap` (add optional `grok` manually when enabled on the host; `setup_init.py` auto-detects `codex`, `claude`, and `agy`).
 - `observabilityRemoteSinkCommand`: optional `argv` array (`list[str]` or `null`).
 - `trackWork`: detected local `track-work` paths (`installed`, `nodeBinary`, `skillDir`, `hasIssueScript`, `hasQueueScript`).
 

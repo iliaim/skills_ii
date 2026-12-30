@@ -1,6 +1,6 @@
 # Advanced delegation
 
-Load the resource-claim section for contested shared resources or writer coordination that must survive turn boundaries. Load descendant rules only when an explicitly authorized orchestration permits a user-visible descendant. Ordinary native work uses its scoped brief, native identity, and verified isolated checkout; this annex adds no authority or template requirement to that path.
+Load resource claims for contested shared resources or cross-turn writes; load descendant rules only when explicitly authorized orchestration permits user-visible descendants.
 
 ## Writable-child resource claims
 

@@ -9,6 +9,10 @@ import hashlib
 import importlib.util
 import json
 import os
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX
+    pwd = None  # type: ignore[assignment]
 import posixpath
 import re
 import stat
@@ -50,7 +54,7 @@ TRACKER_TIMEOUT_SECONDS = 5.0
 GLOBAL_TIMEOUT_SECONDS = 8.0
 STALE_REPORT_MIN_REMAINING_SECONDS = 2.0
 
-_GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$")
+_GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$")
 _GITHUB_REMOTE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^git@github\.com:([^/\s]+)/([^/\s]+?)(?:\.git)?/?$"),
     re.compile(r"^ssh://(?:[^@\s/]+@)?github\.com/([^/\s]+)/([^/\s]+?)(?:\.git)?/?$"),
@@ -87,25 +91,46 @@ _SYSTEM_TRUSTED_BIN_PREFIXES = (
 )
 
 
+def _validated_home(env: Mapping[str, str]) -> str:
+    raw = env.get("HOME", "")
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped and "\x00" not in stripped and ".." not in stripped.replace("\\", "/").split("/") and stripped.startswith("/"):
+            return _norm_path(stripped).rstrip("/") or "/"
+    if pwd is not None:
+        try:
+            pw = pwd.getpwuid(os.getuid()).pw_dir
+            if isinstance(pw, str) and pw and "\x00" not in pw and ".." not in pw.replace("\\", "/").split("/") and pw.startswith("/"):
+                return _norm_path(pw).rstrip("/") or "/"
+        except (KeyError, OSError):
+            pass
+    return "/"
+
+
+def _default_xdg_dir(env: Mapping[str, str], key: str, fallback_rel: str) -> Path:
+    home = _validated_home(env)
+    val = env.get(key, "").strip()
+    if val and "\x00" not in val and ".." not in val.replace("\\", "/").split("/"):
+        if not (val.startswith("~") and not (val == "~" or val.startswith("~/"))):
+            exp = _norm_path(_expand_home(val, home))
+            if exp.startswith("/"):
+                return Path(exp)
+    return Path(home) / fallback_rel
+
+
 def default_fleet_config_path(env: Mapping[str, str] | None = None) -> Path:
     source_env = os.environ if env is None else env
-    cfg_home = source_env.get("XDG_CONFIG_HOME", "").strip()
-    base = Path(cfg_home) if cfg_home else (Path(source_env.get("HOME") or str(Path.home())) / ".config")
-    return base / "skills-ii" / "fleet.json"
+    return _default_xdg_dir(source_env, "XDG_CONFIG_HOME", ".config") / "skills-ii" / "fleet.json"
 
 
 def default_journal_path(env: Mapping[str, str] | None = None) -> Path:
     source_env = os.environ if env is None else env
-    state_home = source_env.get("XDG_STATE_HOME", "").strip()
-    base = Path(state_home) if state_home else (Path(source_env.get("HOME") or str(Path.home())) / ".local" / "state")
-    return base / "skills-ii" / "chief-journal.jsonl"
+    return _default_xdg_dir(source_env, "XDG_STATE_HOME", ".local/state") / "skills-ii" / "chief-journal.jsonl"
 
 
 def default_cache_path(env: Mapping[str, str] | None = None) -> Path:
     source_env = os.environ if env is None else env
-    state_home = source_env.get("XDG_STATE_HOME", "").strip()
-    base = Path(state_home) if state_home else (Path(source_env.get("HOME") or str(Path.home())) / ".local" / "state")
-    return base / "skills-ii" / "briefing-cache.json"
+    return _default_xdg_dir(source_env, "XDG_STATE_HOME", ".local/state") / "skills-ii" / "briefing-cache.json"
 
 
 def _utc_now() -> str:
@@ -179,13 +204,25 @@ def write_snapshot(output_path: Path, state: dict[str, Any]) -> Path:
     return target
 
 
-def _load_json_regular(path: Path, label: str, *, missing_ok: bool = False) -> dict[str, Any] | None:
-    if ".." in path.parts:
-        raise ValueError(f"Refusing parent traversal '..' in {label}: {path}")
-    abs_path = Path(os.path.abspath(os.fspath(path)))
-    if abs_path.is_symlink():
+def _expand_path_checked(path: Path | str, label: str, *, env: Mapping[str, str] | None = None) -> Path:
+    raw = os.fspath(path)
+    if "\x00" in raw or ".." in raw.replace("\\", "/").split("/"):
+        raise ValueError(f"Refusing parent traversal/NUL in {label}: {path}")
+    if raw.startswith("~") and not (raw == "~" or raw.startswith("~/")):
+        raise ValueError(f"Refusing unsupported tilde user expansion in {label}: {path}")
+    if raw == "~" or raw.startswith("~/"):
+        src_env = os.environ if env is None else env
+        expanded = _expand_home(raw, _validated_home(src_env))
+    else:
+        expanded = raw
+    return Path(os.path.abspath(expanded))
+
+
+def _load_json_regular(path: Path, label: str, *, missing_ok: bool = False, env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    abs_path = _expand_path_checked(path, label, env=env)
+    if abs_path.is_symlink() or _has_unsafe_symlink(abs_path):
         raise ValueError(f"Refusing symlink for {label}: {abs_path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(abs_path, flags)
     except FileNotFoundError:
@@ -235,7 +272,8 @@ def parse_github_remote(url: str | None) -> str | None:
 
 
 def _norm_path(path_text: str) -> str:
-    return posixpath.normpath(path_text.replace("\\", "/"))
+    norm = posixpath.normpath(path_text.replace("\\", "/"))
+    return "/" + norm.lstrip("/") if norm.startswith("//") else norm
 
 
 def _is_under_dir(candidate: str, base_dir: str) -> bool:
@@ -248,7 +286,7 @@ def _expand_home(raw: str, home: str) -> str:
     if raw == "~":
         return home
     if raw.startswith("~/"):
-        return f"{home}/{raw[2:]}"
+        return f"{home.rstrip('/')}/{raw[2:]}"
     return raw
 
 
@@ -311,26 +349,31 @@ def _has_unsafe_symlink(path: Path) -> bool:
     return False
 
 
-def _forbidden_skill_roots(env: Mapping[str, str], repo_roots: Sequence[Path] = ()) -> list[str]:
-    _ = repo_roots
-    home = (env.get("HOME") or str(Path.home())).rstrip("/") or "/"
-    roots: list[str] = list(_TMP_ROOTS)
-    roots.extend(_env_abs_paths(env, ("TMPDIR", "TMP", "TEMP"), home))
-    cfg_home = env.get("XDG_CONFIG_HOME", "").strip() or f"{home}/.config"
-    state_home = env.get("XDG_STATE_HOME", "").strip() or f"{home}/.local/state"
+def _chief_writable_roots(env: Mapping[str, str]) -> list[str]:
+    home = _validated_home(env)
+    roots: list[str] = []
+    cfg_bases = _env_abs_paths(env, ("XDG_CONFIG_HOME",), home) or [f"{home}/.config"]
+    state_bases = _env_abs_paths(env, ("XDG_STATE_HOME",), home) or [f"{home}/.local/state"]
     for ns in _CHIEF_NAMESPACES:
-        roots.append(f"{cfg_home}/{ns}")
-        roots.append(f"{state_home}/{ns}")
-        roots.append(f"{home}/.config/{ns}")
-        roots.append(f"{home}/.local/state/{ns}")
+        for base in (*cfg_bases, *state_bases, f"{home}/.config", f"{home}/.local/state"):
+            roots.append(f"{base}/{ns}")
     for gemini_root in _gemini_roots(env, home):
         for profile in _GEMINI_BRAIN_PROFILES:
             roots.append(f"{gemini_root}/{profile}/brain")
     return _expand_variants(roots)
 
 
+def _forbidden_skill_roots(env: Mapping[str, str], repo_roots: Sequence[Path] = ()) -> list[str]:
+    _ = repo_roots
+    home = _validated_home(env)
+    roots: list[str] = list(_TMP_ROOTS)
+    roots.extend(_env_abs_paths(env, ("TMPDIR", "TMP", "TEMP"), home))
+    roots.extend(_chief_writable_roots(env))
+    return _expand_variants(roots)
+
+
 def _trusted_standard_skill_roots(env: Mapping[str, str], forbidden: Sequence[str]) -> list[str]:
-    home = (env.get("HOME") or str(Path.home())).rstrip("/") or "/"
+    home = _validated_home(env)
     gemini = _gemini_roots(env, home)
     std_cands = (
         [f"{g}/config/plugins" for g in gemini]
@@ -356,11 +399,9 @@ def validate_track_work_skill_dir(
         raise ValueError(f"Refusing parent traversal '..' in trackWork.skillDir: {raw_text}")
 
     source_env = os.environ if env is None else env
-    home = (source_env.get("HOME") or str(Path.home())).rstrip("/") or "/"
-    if raw_text == "~":
-        expanded = home
-    elif raw_text.startswith("~/"):
-        expanded = f"{home}/{raw_text[2:]}"
+    home = _validated_home(source_env)
+    if raw_text == "~" or raw_text.startswith("~/"):
+        expanded = _expand_home(raw_text, home)
     elif raw_text.startswith("~"):
         raise ValueError(f"Refusing unsupported tilde user expansion in trackWork.skillDir: {raw_text}")
     else:
@@ -392,7 +433,10 @@ def validate_track_work_skill_dir(
 
     in_repo = False
     for repo in repo_roots:
-        repo_abs = Path(os.path.abspath(os.fspath(repo)))
+        try:
+            repo_abs = _expand_path_checked(repo, "repo root", env=source_env)
+        except ValueError:
+            continue
         repo_norm = _norm_path(str(repo_abs))
         expected_repo_tw = f"{repo_norm}/.agents/skills/track-work"
         if lexical_norm != expected_repo_tw:
@@ -435,28 +479,29 @@ def validate_track_work_skill_dir(
 
 def _is_trusted_bin_dir(parent_dir: str, home: str) -> bool:
     norm_parent = _norm_path(parent_dir)
+    h = home.rstrip("/")
     home_exact = {
-        f"{home}/.local/bin",
-        f"{home}/bin",
-        f"{home}/.cargo/bin",
-        f"{home}/.volta/bin",
-        f"{home}/.asdf/shims",
-        f"{home}/.mise/shims",
-        f"{home}/.nodenv/shims",
-        f"{home}/.npm-global/bin",
-        f"{home}/.antigravity/antigravity/bin",
+        f"{h}/.local/bin",
+        f"{h}/bin",
+        f"{h}/.cargo/bin",
+        f"{h}/.volta/bin",
+        f"{h}/.asdf/shims",
+        f"{h}/.mise/shims",
+        f"{h}/.nodenv/shims",
+        f"{h}/.npm-global/bin",
+        f"{h}/.antigravity/antigravity/bin",
     }
     if norm_parent in _SYSTEM_TRUSTED_BIN_DIRS or norm_parent in home_exact:
         return True
     if norm_parent.endswith(("/bin", "/shims")):
         home_prefixes = (
-            f"{home}/.nvm/",
-            f"{home}/.fnm/",
-            f"{home}/.nodenv/",
-            f"{home}/.asdf/",
-            f"{home}/.mise/",
-            f"{home}/.local/share/",
-            f"{home}/.antigravity/",
+            f"{h}/.nvm/",
+            f"{h}/.fnm/",
+            f"{h}/.nodenv/",
+            f"{h}/.asdf/",
+            f"{h}/.mise/",
+            f"{h}/.local/share/",
+            f"{h}/.antigravity/",
         )
         if any(norm_parent.startswith(pfx) for pfx in (*_SYSTEM_TRUSTED_BIN_PREFIXES, *home_prefixes)):
             return True
@@ -491,9 +536,15 @@ def _validate_binary_token(
         raise ValueError(f"Normalized binary basename must equal {default!r}, got {token!r}")
     parent = posixpath.dirname(norm)
     source_env = os.environ if env is None else env
-    home = (source_env.get("HOME") or str(Path.home())).rstrip("/") or "/"
+    home = _validated_home(source_env)
     forbidden = _forbidden_skill_roots(source_env, repo_roots)
-    repo_norms = _expand_variants([os.path.abspath(os.fspath(r)) for r in repo_roots])
+    repo_raw_norms: list[str] = []
+    for r in repo_roots:
+        try:
+            repo_raw_norms.append(str(_expand_path_checked(r, "repo root", env=source_env)))
+        except ValueError:
+            continue
+    repo_norms = _expand_variants(repo_raw_norms)
     blocked = [*forbidden, *repo_norms]
 
     check_paths = [norm, parent]
@@ -604,30 +655,48 @@ def _probe_repo(
     *,
     min_stale_report_budget: float = STALE_REPORT_MIN_REMAINING_SECONDS,
 ) -> dict[str, Any]:
-    repo_path = Path(os.path.abspath(os.fspath(repo_root)))
+    try:
+        repo_path = _expand_path_checked(repo_root, "repo root", env=env)
+    except ValueError as exc:
+        return {
+            "repoRoot": os.fspath(repo_root),
+            "name": Path(os.fspath(repo_root)).name,
+            "git": {"status": "error", "error": str(exc)},
+            "tracker": {"status": "skipped", "mode": "none"},
+        }
     result: dict[str, Any] = {
         "repoRoot": str(repo_path),
         "name": repo_path.name,
         "git": {"status": "ok"},
         "tracker": {"status": "skipped", "mode": "none"},
     }
-    if repo_path.is_symlink() or not repo_path.is_dir():
+    if repo_path.is_symlink() or _has_unsafe_symlink(repo_path) or not repo_path.is_dir():
         result["git"] = {"status": "error", "error": "invalid or symlinked repo root"}
         return result
+    try:
+        repo_resolved = _norm_path(str(repo_path.resolve(strict=True)))
+    except (OSError, RuntimeError):
+        result["git"] = {"status": "error", "error": "invalid or unreadable repo root"}
+        return result
+    forbidden_roots = _forbidden_skill_roots(env, repo_roots)
+    if any(_is_under_dir(cand, bad) for cand in (_norm_path(str(repo_path)), repo_resolved) for bad in forbidden_roots):
+        result["git"] = {"status": "error", "error": "refusing repo root inside untrusted or Chief-writable path"}
+        return result
 
+    git_base = ["git", "-C", str(repo_path), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
     git_deadline = min(deadline, time.monotonic() + GIT_TIMEOUT_SECONDS)
     origin_url: str | None = None
     try:
         st_proc = _run_readonly_cmd(
-            ["git", "-C", str(repo_path), "status", "--porcelain=v1", "-b"],
+            [*git_base, "status", "--porcelain=v1", "-b"],
             timeout=_remaining(git_deadline, GIT_TIMEOUT_SECONDS),
         )
         wt_proc = _run_readonly_cmd(
-            ["git", "-C", str(repo_path), "worktree", "list", "--porcelain"],
+            [*git_base, "worktree", "list", "--porcelain"],
             timeout=_remaining(git_deadline, GIT_TIMEOUT_SECONDS),
         )
         rem_proc = _run_readonly_cmd(
-            ["git", "-C", str(repo_path), "remote", "get-url", "origin"],
+            [*git_base, "remote", "get-url", "origin"],
             timeout=_remaining(git_deadline, GIT_TIMEOUT_SECONDS),
         )
         git_info = _parse_git_status_porcelain(st_proc.stdout if st_proc.returncode == 0 else "")
@@ -651,7 +720,7 @@ def _probe_repo(
 
     orch_kind = "github"
     try:
-        orch_cfg = _load_json_regular(repo_path / ".agents" / "orchestration.json", "orchestration.json", missing_ok=True)
+        orch_cfg = _load_json_regular(repo_path / ".agents" / "orchestration.json", "orchestration.json", missing_ok=True, env=env)
         if isinstance(orch_cfg, dict):
             tracker_block = orch_cfg.get("tracker")
             if isinstance(tracker_block, dict) and isinstance(tracker_block.get("kind"), str):
@@ -690,7 +759,7 @@ def _probe_repo(
                     "status": "error",
                     "mode": "track-work",
                     "exitCode": q_proc.returncode,
-                    "error": (q_proc.stderr or q_proc.stdout).strip()[:400],
+                    "error": _REDACT.scrub_secrets((q_proc.stderr or q_proc.stdout).strip())[:400],
                 }
                 return result
 
@@ -718,7 +787,7 @@ def _probe_repo(
                 else:
                     if c_proc.returncode not in (0, 6):
                         partial_coverage = True
-                        claims_error = (c_proc.stderr or c_proc.stdout).strip()[:400] or f"exit {c_proc.returncode}"
+                        claims_error = _REDACT.scrub_secrets((c_proc.stderr or c_proc.stdout).strip())[:400] or f"exit {c_proc.returncode}"
                     elif not c_proc.stdout.strip():
                         partial_coverage = True
                         claims_error = "empty claims output"
@@ -813,7 +882,7 @@ def _probe_repo(
             result["tracker"] = {
                 "status": "error",
                 "mode": "github",
-                "error": (issues_proc.stderr or issues_proc.stdout).strip()[:400],
+                "error": _REDACT.scrub_secrets((issues_proc.stderr or issues_proc.stdout).strip())[:400],
             }
             if tw_validation_error:
                 result["tracker"]["trackWorkWarning"] = tw_validation_error
@@ -867,11 +936,13 @@ def _probe_native_provider(
     if name == "agy":
         argv = [binary, "usage"]
     elif name == "claude":
-        argv = [binary, "agents"]
+        argv = [binary, "agents", "--json"]
     elif name == "codex":
         argv = [binary, "--version"]
+    elif name == "grok":
+        argv = [binary, "--version"]
     else:
-        entry["status"] = "ok"
+        entry["status"] = "unsupported"
         return entry
 
     timeout = _remaining(deadline, NATIVE_TIMEOUT_SECONDS)
@@ -883,12 +954,19 @@ def _probe_native_provider(
         proc = _run_readonly_cmd(argv, timeout=timeout)
         entry["status"] = "ok" if proc.returncode == 0 else "error"
         summary_line = next((ln.strip() for ln in proc.stdout.splitlines() if ln.strip()), "")
+        if name == "claude" and proc.returncode == 0 and proc.stdout.strip():
+            try:
+                parsed_agents = json.loads(proc.stdout)
+                if isinstance(parsed_agents, list):
+                    summary_line = f"{len(parsed_agents)} active session(s)"
+            except json.JSONDecodeError:
+                pass
         if summary_line:
-            entry["summary"] = summary_line[:240]
+            entry["summary"] = _REDACT.scrub_secrets(summary_line)[:240]
         if proc.returncode != 0:
             err_line = next((ln.strip() for ln in proc.stderr.splitlines() if ln.strip()), "")
             if err_line:
-                entry["error"] = err_line[:240]
+                entry["error"] = _REDACT.scrub_secrets(err_line)[:240]
     except subprocess.TimeoutExpired:
         entry["status"] = "timed_out"
         entry["timed_out"] = True
@@ -918,10 +996,12 @@ def _probe_journal(journal_path: Path) -> dict[str, Any]:
 
     sessions: dict[tuple[Any, ...], dict[str, Any]] = {}
     waits: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for ev in events:
+    inactive = _JOURNAL._INACTIVE_STATUSES
+    for idx, ev in enumerate(events):
         kind = ev.get("kind")
         data = ev.get("data", {})
         ts = ev.get("ts")
+        status = str(data.get("status", "")).strip().lower()
         if kind == "mode" and isinstance(data.get("mode"), str):
             summary["mode"] = data["mode"]
         elif kind == "briefing_cursor":
@@ -929,15 +1009,16 @@ def _probe_journal(journal_path: Path) -> dict[str, Any]:
         elif kind == "decision":
             summary["decisions"].append({"ts": ts, **data})
         elif kind == "wait":
-            key = (data.get("repo"), data.get("issue"), data.get("who"))
-            if data.get("resolved") is True or data.get("active") is False:
+            raw_key = (data.get("repo"), data.get("issue"), data.get("who"))
+            key = raw_key if any(v is not None for v in raw_key) else ("__unique__", idx)
+            if data.get("resolved") is True or data.get("active") is False or status in inactive:
                 waits.pop(key, None)
             else:
                 waits[key] = {"ts": ts, **data}
         elif kind == "session_pointer":
-            key = (data.get("repo"), data.get("host"), data.get("provider"), data.get("session_id"))
-            status = str(data.get("status", "")).strip().lower()
-            if data.get("active") is False or status in ("ended", "closed", "done", "archived", "terminated"):
+            raw_key = (data.get("repo"), data.get("host"), data.get("provider"), data.get("session_id"))
+            key = raw_key if any(v is not None for v in raw_key) else ("__unique__", idx)
+            if data.get("active") is False or status in inactive:
                 sessions.pop(key, None)
             else:
                 sessions[key] = {"ts": ts, **data}
@@ -954,9 +1035,9 @@ def _probe_journal(journal_path: Path) -> dict[str, Any]:
     return summary
 
 
-def _load_prior_cache(cache_path: Path) -> dict[str, Any]:
+def _load_prior_cache(cache_path: Path, *, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     try:
-        loaded = _load_json_regular(cache_path, "briefing-cache.json", missing_ok=True)
+        loaded = _load_json_regular(cache_path, "briefing-cache.json", missing_ok=True, env=env)
         return loaded if isinstance(loaded, dict) else {}
     except (ValueError, OSError, json.JSONDecodeError):
         return {}
@@ -983,19 +1064,19 @@ def collect_briefing(
     """Collect parallel bounded git, tracker, native CLI, and journal briefing state."""
     source_env = os.environ if env is None else env
     roots = [Path.cwd()] if not repo_roots else [Path(r) for r in repo_roots]
-    fleet_path = default_fleet_config_path(source_env) if fleet_config_path is None else Path(fleet_config_path)
-    jpath = default_journal_path(source_env) if journal_path is None else Path(journal_path)
-    cpath = default_cache_path(source_env) if cache_path is None else Path(cache_path)
+    fleet_path = _expand_path_checked(default_fleet_config_path(source_env) if fleet_config_path is None else fleet_config_path, "fleet.json", env=source_env)
+    jpath = _expand_path_checked(default_journal_path(source_env) if journal_path is None else journal_path, "journal", env=source_env)
+    cpath = _expand_path_checked(default_cache_path(source_env) if cache_path is None else cache_path, "cache", env=source_env)
 
     fleet_cfg: dict[str, Any] = {}
     try:
-        loaded_fleet = _load_json_regular(fleet_path, "fleet.json", missing_ok=True)
+        loaded_fleet = _load_json_regular(fleet_path, "fleet.json", missing_ok=True, env=source_env)
         if isinstance(loaded_fleet, dict):
             fleet_cfg = loaded_fleet
     except (ValueError, OSError, json.JSONDecodeError):
         fleet_cfg = {}
 
-    prior_cache = _load_prior_cache(cpath)
+    prior_cache = _load_prior_cache(cpath, env=source_env)
     prior_repos = prior_cache.get("repos") if isinstance(prior_cache.get("repos"), dict) else {}
     prior_providers = prior_cache.get("providers") if isinstance(prior_cache.get("providers"), dict) else {}
 
@@ -1009,7 +1090,11 @@ def collect_briefing(
     try:
         futures[pool.submit(_probe_journal, jpath)] = ("journal", "journal")
         for idx, repo in enumerate(roots):
-            repo_key = str(Path(os.path.abspath(os.fspath(repo))))
+            try:
+                repo_key = str(_expand_path_checked(repo, "repo root", env=source_env))
+            except ValueError:
+                raw_repo = os.fspath(repo)
+                repo_key = raw_repo if "\x00" in raw_repo else str(Path(os.path.abspath(raw_repo)))
             fut = pool.submit(
                 _probe_repo,
                 repo,
@@ -1301,19 +1386,11 @@ def collect_briefing(
         tree_children.append(repo_node)
 
     for wait in journal_info.get("waits", []) or []:
-        decisions_needed.append(
+        blocked_items.append(
             {
                 "repo": wait.get("repo", ""),
                 "issue": wait.get("issue"),
                 "title": f"Waiting on {wait.get('who', 'external')}: {wait.get('ends_when', '')}",
-            }
-        )
-    for dec in journal_info.get("decisions", []) or []:
-        shipped.append(
-            {
-                "repo": dec.get("repo", ""),
-                "issue": dec.get("issue"),
-                "title": f"Decision recorded: {dec.get('choice', '')}",
             }
         )
     for sp in journal_info.get("sessionPointers", []) or []:
@@ -1324,11 +1401,13 @@ def collect_briefing(
                 "title": f"{sp.get('role', 'worker')} {sp.get('provider', '')}:{sp.get('session_id', '')} ({sp.get('host', 'local')})",
             }
         )
+    rate_limits: list[dict[str, Any]] = []
     for rl in journal_info.get("rateLimits", []) or []:
-        blocked_items.append(
+        rate_limits.append(
             {
-                "repo": "fleet",
-                "title": f"Rate limit {rl.get('status_code', 429)} on {rl.get('provider', 'provider')} (backoff until {rl.get('backoff_until', 'n/a')})",
+                "provider": rl.get("provider", "provider"),
+                "statusCode": rl.get("status_code", 429),
+                "backoffUntil": rl.get("backoff_until", "n/a"),
             }
         )
 
@@ -1354,6 +1433,7 @@ def collect_briefing(
         "blocked": blocked_items,
         "shipped": shipped,
         "inFlight": in_flight,
+        "rateLimits": rate_limits,
         "quotas": quotas,
         "providers": providers_out,
         "repos": repos_list,
@@ -1412,7 +1492,7 @@ def render_markdown(state: dict[str, Any]) -> str:
             repo_pfx = f"[{item['repo']}] " if item.get("repo") else ""
             lines.append(f"- {repo_pfx}{ref}{item.get('title', '')}")
     else:
-        lines.append("- None recorded since last cursor.")
+        lines.append("- None.")
 
     lines.extend(["", "## In Flight"])
     in_flight = scrubbed.get("inFlight") or []
@@ -1433,6 +1513,8 @@ def render_markdown(state: dict[str, Any]) -> str:
 
     lines.extend(["", "## Provider Headroom"])
     quotas = scrubbed.get("quotas") or {}
+    rate_limits = scrubbed.get("rateLimits") or []
+    wrote_headroom = False
     if isinstance(quotas, dict) and quotas:
         for name, info in sorted(quotas.items()):
             if not isinstance(info, dict):
@@ -1440,7 +1522,16 @@ def render_markdown(state: dict[str, Any]) -> str:
             tag = " [stale]" if info.get("stale") else ""
             cap_str = f" (cap {info['cap']})" if info.get("cap") is not None else ""
             lines.append(f"- **{name}**{cap_str}: {info.get('summary', info.get('status', 'unknown'))}{tag}")
-    else:
+            wrote_headroom = True
+    for rl in rate_limits:
+        if not isinstance(rl, dict):
+            continue
+        lines.append(
+            f"- Rate limit {rl.get('statusCode', 429)} on {rl.get('provider', 'provider')} "
+            f"(backoff until {rl.get('backoffUntil', 'n/a')})"
+        )
+        wrote_headroom = True
+    if not wrote_headroom:
         lines.append("- No providers configured in fleet.json.")
 
     return "\n".join(lines) + "\n"

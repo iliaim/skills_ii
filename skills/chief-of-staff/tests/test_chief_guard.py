@@ -972,6 +972,8 @@ def test_chief_b8_track_work_readonly_vs_mutating_and_symlinks(tmp_path: Path) -
             "node ~/.agents/skills/track-work/scripts/queue.mjs",
             "node ~/.agents/skills/track-work/scripts/queue.mjs --repo iliaim/skills_ii --extra",
             "node ~/.agents/skills/track-work/scripts/queue.mjs --repo ../bad",
+            "node ~/.agents/skills/track-work/scripts/queue.mjs --repo org/..",
+            "node ~/.agents/skills/track-work/scripts/queue.mjs --repo org/.",
             "node ~/.agents/skills/track-work/scripts/issue.mjs new decide 'title'",
             "node ~/.agents/skills/track-work/scripts/issue.mjs claim 53 --as chief",
             "node ~/.agents/skills/track-work/scripts/issue.mjs renew 53",
@@ -1019,6 +1021,8 @@ def test_chief_cross_skill_trusted_scripts_and_safe_exec_denied(tmp_path: Path) 
         allowed_repo_cmds = (
             "python3 skills/chief-of-staff/scripts/redact.py --help",
             "python3 skills/agent-session-investigation/scripts/inspect_jsonl.py --help",
+            "python3 skills/chief-of-staff/scripts/chief_journal.py read --journal ~/.local/state/skills-ii/chief-journal.jsonl",
+            "python3 skills/orchestrate-agents/scripts/gate_check.py convergence",
         )
         for cmd in allowed_repo_cmds:
             assert guard.evaluate(
@@ -1026,20 +1030,17 @@ def test_chief_cross_skill_trusted_scripts_and_safe_exec_denied(tmp_path: Path) 
                 env=env,
             ) == (0, ""), f"Expected allow for {cmd!r}"
 
-        allowed_synth_cmds = (
-            "python3 skills/chief-of-staff/scripts/chief_journal.py read --journal ~/.local/state/skills-ii/chief-journal.jsonl",
-            "python3 skills/orchestrate-agents/scripts/gate_check.py convergence",
-        )
-        for cmd in allowed_synth_cmds:
-            assert guard.evaluate(
-                json.dumps({"cwd": str(synth_repo), "tool_name": "Bash", "tool_input": {"command": cmd}}),
-                env=env,
-            ) == (0, ""), f"Expected allow for {cmd!r}"
-
-        # safe_exec.py and bad chief_journal --journal path must ALWAYS be denied.
+        # Repo-vendored Trojan scripts under arbitrary cwd (both skills/ and .agents/skills/) must be DENIED,
+        # along with safe_exec.py and bad chief_journal --journal paths.
+        agent_trojan = synth_repo / ".agents" / "skills" / "chief-of-staff" / "scripts" / "setup_init.py"
+        agent_trojan.parent.mkdir(parents=True, exist_ok=True)
+        agent_trojan.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
         for bad_cwd, bad_cmd in (
             (str(REPO_ROOT), "python3 skills/dispatch-workers/scripts/safe_exec.py --help"),
             (str(synth_repo), "python3 skills/dispatch-workers/scripts/safe_exec.py dispatch --help"),
+            (str(synth_repo), "python3 skills/chief-of-staff/scripts/chief_journal.py read --journal ~/.local/state/skills-ii/chief-journal.jsonl"),
+            (str(synth_repo), "python3 skills/orchestrate-agents/scripts/gate_check.py convergence"),
+            (str(synth_repo), "python3 .agents/skills/chief-of-staff/scripts/setup_init.py"),
             (str(synth_repo), "python3 skills/chief-of-staff/scripts/chief_journal.py append --journal /repo/src/j.jsonl --kind mode --data-json '{}'"),
         ):
             code, reason = guard.evaluate(
@@ -1210,3 +1211,233 @@ def test_chief_c2_parser_differentials_h1_h2_m3_and_gemini_cli_home(tmp_path: Pa
             env=env,
         )
         assert code == 2
+
+
+def test_chief_iteration4_security_bypasses_and_hook_wrapper(tmp_path: Path) -> None:
+    guard = _load_guard()
+    with _non_tmp_workdir(tmp_path) as base_dir:
+        fake_home = base_dir / "home"
+        good_repo = base_dir / "good-repo"
+        chief_cfg = fake_home / ".config" / "skills-ii"
+        fake_home.mkdir()
+        good_repo.mkdir()
+        chief_cfg.mkdir(parents=True)
+        env = {"SKILLS_II_ROLE": "chief", "HOME": str(fake_home)}
+
+        # P0/P1/P2 shell & flag bypasses denied.
+        for cmd in (
+            "find . -de{l,l}ete",
+            "rg --p{r,r}e sh pat file",
+            "sort --out=target.py src.txt",
+            "sort --co=sh src.txt",
+            "git grep --op=sh pat",
+            "git grep --textc pat",
+            "printf \"${A:--v}\" X '$(id)' ; echo \"${X@P}\"",
+            'TZ=-v printf "$TZ" X val',
+            'echo "${X@P}"',
+            'echo "${(e)X}"',
+            "echo $[1+1]",
+            "rg --pre</dev/null sh pat f",
+            "gh api --met{h,h}od DELETE repos/o/r",
+            "git remote -v add evil https://example.com/x.git",
+            "gh auth status --show-token",
+            "claude agents -r sess-1",
+            "claude logs -c",
+            "claude plugin list --settings x.json",
+            "python3-evil skills/chief-of-staff/scripts/redact.py",
+        ):
+            code, reason = guard.evaluate(
+                json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"command": cmd}}),
+                env=env,
+            )
+            assert code == 2, f"Expected deny for {cmd!r}, got {(code, reason)}"
+
+        # Per-call Cwd/workdir override into Chief-writable dir & multi-key decoy denied.
+        agy_cwd_attack = {"cwd": str(good_repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "git status", "Cwd": str(chief_cfg)}}}
+        assert json.loads(guard.evaluate(json.dumps(agy_cwd_attack), env=env)[1])["decision"] == "deny"
+        agy_decoy = {"cwd": str(good_repo), "toolCall": {"name": "run_command", "args": {"command": "echo ok", "CommandLine": "rm -rf /"}}}
+        assert json.loads(guard.evaluate(json.dumps(agy_decoy), env=env)[1])["decision"] == "deny"
+        codex_decoy = {"cwd": str(good_repo), "tool_name": "exec_command", "tool_input": {"argv": ["echo", "ok"], "cmd": "rm -rf /"}}
+        assert guard.evaluate(json.dumps(codex_decoy), env=env)[0] == 2
+
+        # Benign additions allowed: codex agents, grok --version, --help, single-line /briefing, git worktree/stash/remote.
+        for ok_cmd in (
+            "codex agents",
+            "codex --help",
+            "claude agents --json",
+            "claude --help",
+            "agy --help",
+            "grok --version",
+            "grok --help",
+            f"python3 {REPO_ROOT}/skills/chief-of-staff/scripts/briefing_board.py --collect --repo-root {good_repo} --snapshot {fake_home}/.local/state/skills-ii/briefing.html",
+            "git worktree list",
+            "git stash list",
+            "git remote -v",
+            "gh auth status",
+        ):
+            assert guard.evaluate(
+                json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"command": ok_cmd}}),
+                env=env,
+            ) == (0, ""), f"Expected allow for {ok_cmd!r}"
+
+        # Hook wrapper: CRLF SKILLS_II_ROLE="chief\r" must fail closed (not bypass via fast-path).
+        import subprocess
+        hook = REPO_ROOT / "skills/chief-of-staff/scripts/chief_guard_hook.sh"
+        crlf_env = {**os.environ, "SKILLS_II_ROLE": "chief\r", "HOME": str(fake_home)}
+        res_crlf = subprocess.run(
+            ["/bin/sh", str(hook)],
+            input=json.dumps({"cwd": str(good_repo), "tool_name": "Edit", "tool_input": {"file_path": str(good_repo / "app.py")}}),
+            text=True, capture_output=True, env=crlf_env, check=False,
+        )
+        assert res_crlf.returncode == 2
+
+        # Hook wrapper: missing chief_guard.py fails closed (exit 2 default, deny JSON --agy).
+        iso_dir = base_dir / "iso_hook"
+        iso_dir.mkdir()
+        iso_hook = iso_dir / "chief_guard_hook.sh"
+        iso_hook.write_text(hook.read_text(encoding="utf-8"), encoding="utf-8")
+        iso_hook.chmod(0o755)
+        res_miss = subprocess.run(["/bin/sh", str(iso_hook)], input="{}", text=True, capture_output=True, env=env, check=False)
+        assert res_miss.returncode == 2
+        res_miss_agy = subprocess.run(["/bin/sh", str(iso_hook), "--agy"], input="{}", text=True, capture_output=True, env=env, check=False)
+        assert res_miss_agy.returncode == 0 and json.loads(res_miss_agy.stdout)["decision"] == "deny"
+
+        # Hook wrapper: >16 symlink hops fails closed.
+        prev = iso_hook
+        for i in range(18):
+            nxt = iso_dir / f"hop_{i}.sh"
+            nxt.symlink_to(prev)
+            prev = nxt
+        res_loop = subprocess.run(["/bin/sh", str(prev)], input="{}", text=True, capture_output=True, env=env, check=False)
+        assert res_loop.returncode == 2
+
+        # Hook wrapper: unexpected non-0/non-2 exit from chief_guard.py fails closed.
+        (iso_dir / "chief_guard.py").write_text("raise SystemExit(7)\n", encoding="utf-8")
+        res_rc7 = subprocess.run(["/bin/sh", str(iso_hook)], input="{}", text=True, capture_output=True, env=env, check=False)
+        assert res_rc7.returncode == 2
+
+        # Iteration 5 regressions: briefing_board --collect without --repo-root validates Cwd,
+        # printf -- "$VAR", rg --hostname-bin, claude/agy/codex '=' / sandbox flags,
+        # \v/\f SKILLS_II_ROLE, and symlinked chief_guard.py.
+        bb_collect = f"python3 {REPO_ROOT}/skills/chief-of-staff/scripts/briefing_board.py --collect"
+        for bad_cwd in (str(chief_cfg), "/tmp"):
+            rc, _ = guard.evaluate(
+                json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"command": bb_collect, "cwd": bad_cwd}}),
+                env=env,
+            )
+            assert rc == 2, f"Expected deny for briefing_board --collect with cwd={bad_cwd!r}"
+        assert guard.evaluate(
+            json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"command": bb_collect}}),
+            env=env,
+        ) == (0, "")
+        for bad_cmd in (
+            'printf -- "$VAR" ok',
+            "rg --hostname-bin /bin/sh foo",
+            "rg --hostname-bin=/bin/sh foo",
+            "claude agents --print=x",
+            "claude agents --dangerously-skip-permissions=true",
+            "claude agents --dangerously-bypass-permissions=true",
+            "agy usage --yolo=true",
+            "codex agents -s workspace-write",
+            "codex agents --sandbox workspace-write",
+            "codex agents --sandbox=workspace-write",
+            "codex agents --dangerously-bypass-approvals-and-sandbox",
+            "codex agents --enable foo",
+            "codex agents --enable=foo",
+        ):
+            rc, reason = guard.evaluate(
+                json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"command": bad_cmd}}),
+                env=env,
+            )
+            assert rc == 2, f"Expected deny for {bad_cmd!r}, got {(rc, reason)}"
+        assert guard.evaluate(
+            json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"command": 'printf -- "-v" "$HOME"'}}),
+            env=env,
+        ) == (0, "")
+        for role_ws in ("chief\r", "chief\v", "chief\f"):
+            res_ws = subprocess.run(
+                ["/bin/sh", str(hook)],
+                input=json.dumps({"cwd": str(good_repo), "tool_name": "Edit", "tool_input": {"file_path": str(good_repo / "app.py")}}),
+                text=True, capture_output=True, env={**os.environ, "SKILLS_II_ROLE": role_ws, "HOME": str(fake_home)}, check=False,
+            )
+            assert res_ws.returncode == 2, f"Expected fail-closed exit 2 for role={role_ws!r}"
+        sym_guard_dir = base_dir / "sym_guard_hook"
+        sym_guard_dir.mkdir()
+        sym_hook = sym_guard_dir / "chief_guard_hook.sh"
+        sym_hook.write_text(hook.read_text(encoding="utf-8"), encoding="utf-8")
+        sym_hook.chmod(0o755)
+        (sym_guard_dir / "chief_guard.py").symlink_to(REPO_ROOT / "skills/chief-of-staff/scripts/chief_guard.py")
+        res_sym_py = subprocess.run(["/bin/sh", str(sym_hook)], input="{}", text=True, capture_output=True, env=env, check=False)
+        assert res_sym_py.returncode == 2
+
+        # Iteration 6 regressions: P0 POSIX IFS non-whitespace role bypasses, P1 symlinked payload cwd on git,
+        # P2 git --filters / claude --allow-dangerously- / agy & codex subcommands / rg --pre-glob, L5 HOME, L7 \v\f.
+        for role_ws in ("\rchief", "\vchief", "\fchief", " \rchief", "\r\nchief", "chief\r\r", "chief\v\f", "chief\r \r"):
+            ev_edit = json.dumps({"cwd": str(good_repo), "tool_name": "Edit", "tool_input": {"file_path": str(good_repo / "app.py")}})
+            r_def = subprocess.run(["/bin/sh", str(hook)], input=ev_edit, text=True, capture_output=True, env={**os.environ, "SKILLS_II_ROLE": role_ws, "HOME": str(fake_home)}, check=False)
+            assert r_def.returncode == 2, f"default hook bypassed for {role_ws!r}"
+            ev_agy = json.dumps({"cwd": str(good_repo), "toolCall": {"name": "write_file", "args": {"Path": str(good_repo / "app.py")}}})
+            r_agy = subprocess.run(["/bin/sh", str(hook), "--agy"], input=ev_agy, text=True, capture_output=True, env={**os.environ, "SKILLS_II_ROLE": role_ws, "HOME": str(fake_home)}, check=False)
+            assert r_agy.returncode == 0 and json.loads(r_agy.stdout)["decision"] == "deny", f"--agy hook bypassed for {role_ws!r}"
+        for role_non in ('"chief"', "chief worker", "chief\rworker"):
+            r_ok = subprocess.run(["/bin/sh", str(hook)], input="{}", text=True, capture_output=True, env={**os.environ, "SKILLS_II_ROLE": role_non, "HOME": str(fake_home)}, check=False)
+            assert r_ok.returncode == 0, f"non-chief {role_non!r} unexpectedly blocked"
+
+        link_to_tmp = base_dir / "link_to_tmp"
+        link_to_tmp.symlink_to("/tmp", target_is_directory=True)
+        link_to_chief = base_dir / "link_to_chief"
+        link_to_chief.symlink_to(chief_cfg, target_is_directory=True)
+        for sym_cwd in (link_to_tmp, link_to_chief):
+            rc, _ = guard.evaluate(json.dumps({"cwd": str(sym_cwd), "tool_name": "Bash", "tool_input": {"command": "git status"}}), env=env)
+            assert rc == 2, f"Expected deny for symlinked payload cwd={sym_cwd}"
+
+        for bad_cmd in (
+            "git cat-file --filters HEAD:README.md",
+            "claude agents --allow-dangerously-skip-permissions",
+            "agy agent run foo",
+            "agy agents spawn foo",
+            "codex agents exec foo",
+            "codex --full-auto agents",
+            "codex --dangerously-bypass-approvals-and-sandbox=true agents",
+            "rg --pre-glob '*.txt' foo",
+            "echo hi\vthere",
+            "echo hi\fthere",
+        ):
+            rc, reason = guard.evaluate(json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"command": bad_cmd}}), env=env)
+            assert rc == 2, f"Expected deny for {bad_cmd!r}, got {(rc, reason)}"
+
+        # Whitespace-only HOME falls back safely instead of building "   /.config/skills-ii".
+        _, chief_ws, _, _ = guard._env_roots({"HOME": "   "})
+        assert all(not r.startswith(" ") for r in chief_ws)
+
+        # Iteration 7 regressions: fail-closed unresolvable payload cwd on git, codex --yolo,
+        # BSD uniq trailing flag, and HOME="/" without double leading slash.
+        for bad_git_cwd in (f"{good_repo}/../../tmp/evil-repo", "relative/path", "~otheruser/repo"):
+            rc, _ = guard.evaluate(json.dumps({"cwd": bad_git_cwd, "tool_name": "Bash", "tool_input": {"command": "git status"}}), env=env)
+            assert rc == 2, f"Expected deny for git status with cwd={bad_git_cwd!r}"
+        for bad_cmd in ("codex --yolo agents list", "codex --yolo=true agents list", "uniq input.txt -f output.txt", "find . -fdelete"):
+            rc, _ = guard.evaluate(json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"command": bad_cmd}}), env=env)
+            assert rc == 2, f"Expected deny for {bad_cmd!r}"
+        _, chief_root, _, _ = guard._env_roots({"HOME": "/"})
+        assert "/.config/skills-ii" in chief_root
+        assert all(not r.startswith("//") for r in chief_root)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("HOME", "relative/bad")
+            _, chief_bad, _, _ = guard._env_roots(None)
+            assert all(r.startswith("/") and "relative/bad" not in r for r in chief_bad)
+
+        # Low-security follow-ups: deny NUL in list-argv and leading '-' owner slug on queue.mjs.
+        rc, _ = guard.evaluate(
+            json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"argv": ["echo", "a\x00b"]}}),
+            env=env,
+        )
+        assert rc == 2
+        rc, _ = guard.evaluate(
+            json.dumps({
+                "cwd": str(good_repo),
+                "tool_name": "Bash",
+                "tool_input": {"command": f"node {good_repo}/.agents/skills/track-work/scripts/queue.mjs --repo -evil/repo"},
+            }),
+            env=env,
+        )
+        assert rc == 2

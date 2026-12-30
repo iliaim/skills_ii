@@ -121,7 +121,7 @@ They do not establish native transport reliability or a statistical provider suc
 
 ## Reproduction and limits
 
-From the repository root, follow the [evaluation methodology](../../skills/agent-communication/references/eval-methodology.md#paired-senderreceiver-evaluations):
+From the repository root, follow the [evaluation methodology](../../skills/agent-communication/evals/methodology.md#paired-senderreceiver-evaluations):
 
 ```sh
 python3 -m pytest -q skills

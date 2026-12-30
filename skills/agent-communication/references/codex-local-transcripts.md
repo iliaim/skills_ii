@@ -6,13 +6,6 @@ Read this reference only after an exact Codex task ID is known and local rollout
 For artifact inspection, apply [agent-session-investigation](../../agent-session-investigation/SKILL.md)'s metadata-first, bounded-read and snapshot procedure
 to the already selected source. Do not restart task discovery. Its helper supports plain JSONL; it neither resolves identity nor reads databases.
 
-## Contents
-
-- [Where local Codex transcripts live](#where-local-codex-transcripts-live)
-- [Inspect recency without dumping content](#inspect-recency-without-dumping-content)
-- [Read the answer to a message you sent](#read-the-answer-to-a-message-you-sent)
-- [Privacy boundary](#privacy-boundary)
-
 ## Where local Codex transcripts live
 
 Define the config root as `CODEX_HOME` when set, otherwise `~/.codex`. Persisted local Codex rollouts normally live at:
@@ -45,9 +38,9 @@ The current macOS implementation uses a versioned `state_*.sqlite` database whos
 
 When native evidence is unavailable or contradictory, validate that `THREAD_ID` is an exact UUID, then feature-detect databases in the known root instead of
 guessing a version. Bound lock waits, read in place and close each connection immediately. A busy/failed store is unavailable evidence; do not retry it or copy
-it to bypass live access:
+it to bypass live access (run in bash or zsh):
 
-```zsh
+```bash
 find "$CODEX_TRANSCRIPT_ROOT" -maxdepth 1 -type f -name 'state_*.sqlite' -print0 |
 while IFS= read -r -d '' CODEX_STATE_DB; do
   REQUIRED_COLUMNS="$(sqlite3 -readonly "$CODEX_STATE_DB" ".timeout 250" "PRAGMA query_only=ON; SELECT count(*) FROM pragma_table_info('threads') WHERE name IN ('id','rollout_path','cwd');")" || continue

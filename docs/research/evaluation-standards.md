@@ -1,7 +1,7 @@
 # Evaluation harness research (Batch 1)
 
 Scope: review of `skills/agent-communication/scripts/run_behavioral_evals.py`, its contract
-tests, scenario/result schemas, and `references/eval-methodology.md`. This note is advisory; it
+tests, scenario/result schemas, and `evals/methodology.md`. This note is advisory; it
 does not prescribe application infrastructure. Sources below are primary documentation/specifications.
 
 ## Current implementation against sources

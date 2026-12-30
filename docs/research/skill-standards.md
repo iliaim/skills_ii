@@ -1,5 +1,7 @@
 # Skill packaging and instruction guidance
 
+> Historical snapshot (2026-09-30, pre-v2): counts and plugin caveats below reflect the repository before v2 expanded to six skills and added root/provider plugin manifests.
+
 Research checked 2026-09-30. This note separates format requirements from authoring advice and local audit suggestions. Standards evolve; consult the linked source before changing packaging rules.
 
 ## Standards and product-specific requirements

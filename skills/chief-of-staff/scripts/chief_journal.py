@@ -7,7 +7,12 @@ import fcntl
 import importlib.util
 import json
 import os
+import posixpath
 import stat
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX
+    pwd = None  # type: ignore[assignment]
 import sys
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -42,11 +47,49 @@ MAX_HISTORY_RECORDS = 200
 _INACTIVE_STATUSES = frozenset({"ended", "closed", "done", "archived", "terminated", "resolved", "cancelled"})
 
 
+def _norm_path(path_text: str) -> str:
+    norm = posixpath.normpath(path_text.replace("\\", "/"))
+    return "/" + norm.lstrip("/") if norm.startswith("//") else norm
+
+
+def _validated_home() -> str:
+    raw = os.environ.get("HOME", "").strip()
+    if raw and "\x00" not in raw and ".." not in raw.replace("\\", "/").split("/") and raw.startswith("/"):
+        return _norm_path(raw).rstrip("/") or "/"
+    if pwd is not None:
+        try:
+            pw = pwd.getpwuid(os.getuid()).pw_dir
+            if isinstance(pw, str) and pw and "\x00" not in pw and ".." not in pw.replace("\\", "/").split("/") and pw.startswith("/"):
+                return _norm_path(pw).rstrip("/") or "/"
+        except (KeyError, OSError):
+            pass
+    return "/"
+
+
+def _expand_path_checked(path: Path | str, label: str) -> Path:
+    raw = os.fspath(path)
+    if "\x00" in raw or ".." in raw.replace("\\", "/").split("/"):
+        raise ValueError(f"Refusing parent traversal/NUL in {label}: {path}")
+    if raw.startswith("~") and not (raw == "~" or raw.startswith("~/")):
+        raise ValueError(f"Refusing unsupported tilde user expansion in {label}: {path}")
+    if raw == "~" or raw.startswith("~/"):
+        home = _validated_home()
+        expanded = home if raw == "~" else f"{home.rstrip('/')}/{raw[2:]}"
+    else:
+        expanded = raw
+    return Path(os.path.abspath(expanded))
+
+
 def default_journal_path() -> Path:
     """Return default XDG state path for the Chief executive journal."""
+    home = _validated_home()
     state_home = os.environ.get("XDG_STATE_HOME", "").strip()
-    base = Path(state_home) if state_home else (Path.home() / ".local" / "state")
-    return base / "skills-ii" / "chief-journal.jsonl"
+    if state_home and "\x00" not in state_home and ".." not in state_home.replace("\\", "/").split("/"):
+        if not (state_home.startswith("~") and not (state_home == "~" or state_home.startswith("~/"))):
+            exp = _norm_path(home if state_home == "~" else (f"{home.rstrip('/')}/{state_home[2:]}" if state_home.startswith("~/") else state_home))
+            if exp.startswith("/"):
+                return Path(exp) / "skills-ii" / "chief-journal.jsonl"
+    return Path(home) / ".local" / "state" / "skills-ii" / "chief-journal.jsonl"
 
 
 def _utc_now() -> str:
@@ -65,9 +108,7 @@ def _parse_utc(value: str) -> datetime:
 
 def _validate_journal_path(journal_path: Path | None) -> Path:
     target = default_journal_path() if journal_path is None else Path(journal_path)
-    if ".." in target.parts:
-        raise ValueError(f"Refusing parent traversal '..' in journal path: {target}")
-    abs_target = Path(os.path.abspath(os.fspath(target)))
+    abs_target = _expand_path_checked(target, "journal path")
     if abs_target.is_symlink():
         raise ValueError(f"Refusing symlink journal path: {abs_target}")
     return abs_target
@@ -84,7 +125,7 @@ def _lock_path_for(journal_path: Path) -> Path:
 def _acquire_lock(journal_path: Path) -> Iterator[None]:
     _REDACT.ensure_private_dir(journal_path.parent)
     lock_path = _lock_path_for(journal_path)
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(lock_path, flags, 0o600)
     except OSError as exc:
@@ -108,7 +149,7 @@ def _acquire_lock(journal_path: Path) -> Iterator[None]:
 def _read_raw_records_unlocked(journal_path: Path) -> list[dict[str, Any]]:
     if journal_path.is_symlink():
         raise ValueError(f"Refusing symlink journal path: {journal_path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(journal_path, flags)
     except FileNotFoundError:
@@ -236,7 +277,7 @@ def append_event(
     with _acquire_lock(target):
         if target.is_symlink():
             raise ValueError(f"Refusing symlink journal path: {target}")
-        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(target, flags, 0o600)
         except OSError as exc:
@@ -311,12 +352,19 @@ def read_events(
 
 
 def _load_data_file(path: Path) -> dict[str, Any]:
-    if ".." in path.parts:
-        raise ValueError(f"Refusing parent traversal '..' in --data-file: {path}")
-    abs_path = Path(os.path.abspath(os.fspath(path)))
+    abs_path = _expand_path_checked(path, "--data-file")
+    for anc in list(reversed(abs_path.parents)):
+        if anc.is_symlink():
+            if (
+                sys.platform == "darwin"
+                and anc in _REDACT._DARWIN_SYSTEM_SYMLINKS
+                and os.lstat(anc).st_uid == 0
+            ):
+                continue
+            raise ValueError(f"Refusing symlink ancestor directory: {anc}")
     if abs_path.is_symlink():
         raise ValueError(f"Refusing symlink for --data-file: {abs_path}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(abs_path, flags)
     try:
         st = os.fstat(fd)

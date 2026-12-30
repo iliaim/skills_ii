@@ -5,23 +5,7 @@ steps to an ordinary bounded graph.
 
 ## Proportionate independent assurance
 
-The parent validates every child against its delegated criteria and remains the acceptance owner.
-Ordinary work needs no additional checker when the parent can directly verify sufficient objective
-evidence. Require one cold, read-only review of the exact candidate revision when user or project policy (including `review.makerChecker`) requires it or consequential security, permission, destructive, integration, deployment, shared-state, or evidence-ambiguity risk needs independent review. Add another reviewer only for a distinct assurance requirement; do not stack reviewers merely because a policy trigger and risk both apply.
-
-Use an authorized subagent when the review can return in the current response. A separate
-user-visible checker task still requires explicit task-creation authority. Give the checker the
-frozen criteria, exact artifact or revision, and raw evidence needed to judge them, without maker
-instructions or suspected conclusions. The checker does not edit, integrate, mutate goals, or own
-acceptance.
-
-When checker acceptance is required, risky dependants and integration remain closed until its
-revision-bound evidence passes. The checker must identify the exact artifact path and artifact
-revision/digest it reviewed; evidence for another revision, a pre-image, or a matching title/path is
-rejected. A supported finding returns to the same maker as a bounded in-scope correction; changed reviewed evidence requires a fresh review of the exact postimage. Reuse an independent reviewer when policy permits; a new revision does not by itself require another reviewer. For a maker–checker disagreement,
-obtain at most one focused evidence response and reassessment within the run's bounds. The parent
-resolves from the objective criteria, not votes; unresolved material conflict goes to a pre-authorized
-adjudicator or the user.
+Follow the proportionate trigger and cold-context rules in [SKILL.md §3a](../SKILL.md#3a-maker-and-checker) and [cold-review.md](../../dispatch-workers/references/cold-review.md). For an authorized review, keep risky dependants and integration closed until revision-bound evidence passes: the checker must name the exact artifact path and revision/digest reviewed (matching title/path or pre-image evidence is rejected). Supported findings return to the same maker branch; changed evidence requires re-review of the exact postimage. On maker–checker disagreement, take at most one focused evidence response within run bounds; resolve from objective criteria, or escalate unresolved material conflict to a pre-authorized adjudicator or the user.
 
 ## Optional nesting
 

@@ -5,14 +5,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX
+    pwd = None  # type: ignore[assignment]
 import shlex
 import stat
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 SCRUB_ENV_VARS: tuple[str, ...] = (
     "ANTHROPIC_API_KEY",
@@ -32,12 +37,15 @@ ALLOWED_REPO_CMD_KEYS = frozenset({
     "merge.publishCommand",
 })
 _DARWIN_SYS_LINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})  # nosec B108
+_TMP_ROOTS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")  # nosec B108
+_PROVIDER_BINARIES = {"claude": "claude", "codex": "codex", "agy": "agy", "grok": "grok"}
 _BINARY_RE = re.compile(r"^(?:[A-Za-z0-9_][A-Za-z0-9._+-]*|/[A-Za-z0-9._/+:-]+)$")
-_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]*$")
+_SSH_HOST_RE = re.compile(r"^(?:[A-Za-z0-9][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._:-]*$")
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
 _REF_FORBIDDEN_RE = re.compile(r"[\s\x00]")
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _EMPTY_MCP_JSON = '{"mcpServers":{}}'
+_GIT_TIMEOUT_SECONDS = 15.0
 
 
 class SafeExecError(ValueError):
@@ -46,7 +54,7 @@ class SafeExecError(ValueError):
 
 def _assert_not_chief(env: Mapping[str, str] | None = None) -> None:
     src = env if env is not None else os.environ
-    if str(src.get("SKILLS_II_ROLE", "")).strip().lower() == "chief":
+    if str(src.get("SKILLS_II_ROLE", "")).strip(" \t\n\r\v\f").lower() == "chief":
         raise SafeExecError("safe_exec.py is strictly forbidden in Chief of Staff sessions (SKILLS_II_ROLE=chief).")
 
 
@@ -72,14 +80,34 @@ def _has_unsafe_symlink(path: Path) -> bool:
     return False
 
 
+def _sys_home() -> str:
+    if pwd is not None:
+        try:
+            pw = pwd.getpwuid(os.getuid()).pw_dir
+            if isinstance(pw, str) and pw and "\x00" not in pw and ".." not in pw.replace("\\", "/").split("/") and pw.startswith("/"):
+                return _norm_path(pw).rstrip("/") or "/"
+        except (KeyError, OSError):
+            pass
+    return "/"
+
+
+def _expand_user_checked(raw: str, label: str) -> str:
+    if "\x00" in raw or ".." in raw.replace("\\", "/").split("/"):
+        raise SafeExecError(f"Refusing traversal/NUL in {label}: {raw}")
+    if raw.startswith("~") and not (raw == "~" or raw.startswith("~/")):
+        raise SafeExecError(f"Refusing unsupported tilde user expansion in {label}: {raw}")
+    if raw == "~" or raw.startswith("~/"):
+        home = _validated_home()
+        return home if raw == "~" else f"{home.rstrip('/')}/{raw[2:]}"
+    return raw
+
+
 def _read_regular_nofollow(path: Path, label: str, *, require_0600: bool = False) -> str:
     raw = os.fspath(path)
-    if ".." in Path(raw).parts or "\x00" in raw:
-        raise SafeExecError(f"Refusing traversal/NUL in {label}: {raw}")
-    expanded = Path(os.path.abspath(os.path.expanduser(raw)))
+    expanded = Path(os.path.abspath(_expand_user_checked(raw, label)))
     if _has_unsafe_symlink(expanded):
         raise SafeExecError(f"Refusing symlink in {label} or parent directory: {expanded}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(expanded, flags)
     except OSError as exc:
@@ -98,20 +126,31 @@ def _read_regular_nofollow(path: Path, label: str, *, require_0600: bool = False
             os.close(fd)
 
 
+def _run_git_safe(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            argv,
+            shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            env=_scrubbed_env(), timeout=_GIT_TIMEOUT_SECONDS, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SafeExecError(f"git command failed: {exc}") from exc
+
+
 def _read_orchestration_from_git(repo_root: Path, base_ref: str) -> dict[str, Any]:
     if not isinstance(base_ref, str) or not base_ref or base_ref.startswith("-") or _REF_FORBIDDEN_RE.search(base_ref):
         raise SafeExecError(f"Invalid --base-ref: {base_ref!r}")
-    rev = subprocess.run(
-        ["git", "-C", str(repo_root), "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"],
-        shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-    )
+    git_base = ["git", "-C", str(repo_root), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+    top = _run_git_safe([*git_base, "rev-parse", "--show-toplevel"])
+    if top.returncode != 0 or not top.stdout.strip():
+        raise SafeExecError("Failed to verify git top-level for --repo-root.")
+    if Path(top.stdout.strip()).resolve() != repo_root.resolve():
+        raise SafeExecError(f"--repo-root must be the git repository root ({top.stdout.strip()}), got {repo_root}")
+    rev = _run_git_safe([*git_base, "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"])
     commit_sha = rev.stdout.strip()
     if rev.returncode != 0 or not _HEX_SHA_RE.fullmatch(commit_sha):
         raise SafeExecError(f"Unable to resolve trusted commit for --base-ref {base_ref!r}")
-    ls = subprocess.run(
-        ["git", "-C", str(repo_root), "ls-tree", "-z", commit_sha, "--", ".agents/orchestration.json"],
-        shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-    )
+    ls = _run_git_safe([*git_base, "ls-tree", "-z", commit_sha, "--", ".agents/orchestration.json"])
     if ls.returncode != 0 or not ls.stdout:
         raise SafeExecError(f"Unable to locate .agents/orchestration.json at {base_ref!r}")
     entries = [chunk for chunk in ls.stdout.split("\x00") if chunk]
@@ -123,10 +162,7 @@ def _read_orchestration_from_git(repo_root: Path, base_ref: str) -> dict[str, An
     parts = header.split()
     if len(parts) != 3 or parts[0] not in ("100644", "100755") or parts[1] != "blob":
         raise SafeExecError(f"Rejected non-regular git entry for .agents/orchestration.json: {header!r}")
-    cat = subprocess.run(
-        ["git", "-C", str(repo_root), "cat-file", "blob", parts[2]],
-        shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-    )
+    cat = _run_git_safe([*git_base, "cat-file", "blob", parts[2]])
     if cat.returncode != 0:
         raise SafeExecError("Failed to read orchestration.json blob from git.")
     try:
@@ -139,20 +175,130 @@ def _read_orchestration_from_git(repo_root: Path, base_ref: str) -> dict[str, An
 
 
 def _validate_argv_array(val: Any, label: str, *, allow_empty: bool = False) -> list[str]:
-    if not isinstance(val, list) or (not allow_empty and not val) or not all(isinstance(x, str) and x != "" for x in val):
-        raise SafeExecError(f"{label} must be a {'list[str]' if allow_empty else 'non-empty list[str]'} argv array.")
+    if not isinstance(val, list) or (not allow_empty and not val) or not all(isinstance(x, str) and x != "" and "\x00" not in x for x in val):
+        raise SafeExecError(f"{label} must be a {'list[str]' if allow_empty else 'non-empty list[str]'} argv array without NUL bytes.")
     return list(val)
 
 
-def _validate_binary(binary: Any, provider: str) -> str:
-    if not isinstance(binary, str) or not _BINARY_RE.fullmatch(binary) or ".." in binary.split("/"):
+def _norm_path(path_text: str) -> str:
+    norm = posixpath.normpath(path_text.replace("\\", "/"))
+    return "/" + norm.lstrip("/") if norm.startswith("//") else norm
+
+
+def _validated_home(src: Mapping[str, str] | None = None) -> str:
+    raw = (os.environ if src is None else src).get("HOME", "")
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped and "\x00" not in stripped and ".." not in stripped.replace("\\", "/").split("/") and stripped.startswith("/"):
+            return _norm_path(stripped).rstrip("/") or "/"
+    return _sys_home()
+
+
+def _env_abs_paths(src: Mapping[str, str], keys: Sequence[str], home: str) -> list[str]:
+    out: list[str] = []
+    for k in keys:
+        v = src.get(k, "").strip()
+        if not v or "\x00" in v or ".." in v.replace("\\", "/").split("/"):
+            continue
+        if v.startswith("~") and not (v == "~" or v.startswith("~/")):
+            continue
+        exp = home if v == "~" else (f"{home.rstrip('/')}/{v[2:]}" if v.startswith("~/") else v)
+        norm = _norm_path(exp)
+        if norm.startswith("/"):
+            out.append(norm)
+    return out
+
+
+def _untrusted_binary_roots(env: Mapping[str, str] | None = None) -> list[str]:
+    src = env if env is not None else os.environ
+    home = _validated_home(src)
+    homes = [home]
+    real_home = _sys_home()
+    if real_home and real_home != "/" and real_home not in homes:
+        homes.append(real_home)
+    roots = list(_TMP_ROOTS) + _env_abs_paths(src, ("TMPDIR", "TMP", "TEMP"), home)
+    cfg_bases = [f"{h}/.config" for h in homes] + [f"{h}/.local/state" for h in homes] + _env_abs_paths(src, ("XDG_CONFIG_HOME", "XDG_STATE_HOME"), home)
+    for base in cfg_bases:
+        for ns in ("skills-ii", "chief-of-staff"):
+            roots.append(f"{base}/{ns}")
+    gemini_roots = [f"{h}/.gemini" for h in homes]
+    for g in _env_abs_paths(src, ("AGY_GEMINI_ROOT", "GEMINI_ROOT", "GEMINI_HOME", "GEMINI_CLI_HOME"), home):
+        gemini_roots.extend((g, f"{g}/.gemini"))
+    for g in gemini_roots:
+        for profile in ("antigravity", "antigravity-cli", "antigravity-ide"):
+            roots.append(f"{g}/{profile}/brain")
+    out: list[str] = []
+    for r in roots:
+        norm = _norm_path(r)
+        if norm not in out:
+            out.append(norm)
+        try:
+            if Path(norm).exists():
+                real = _norm_path(str(Path(norm).resolve()))
+                if real not in out:
+                    out.append(real)
+        except OSError:
+            pass
+    return out
+
+
+def _validate_binary(
+    binary: Any,
+    provider: str,
+    *,
+    extra_untrusted_roots: Sequence[str] = (),
+) -> str:
+    if not isinstance(binary, str) or not _BINARY_RE.fullmatch(binary) or ".." in binary.split("/") or "\x00" in binary:
         raise SafeExecError(f"Unsafe binary for provider {provider!r}: {binary!r}")
+    expected_name = _PROVIDER_BINARIES.get(provider)
+    if expected_name is None or Path(binary).name != expected_name:
+        raise SafeExecError(f"Binary basename for provider {provider!r} must equal {expected_name!r}, got {binary!r}")
+    if "/" in binary:
+        norm_bin = _norm_path(binary)
+        bin_path = Path(norm_bin)
+        if _has_unsafe_symlink(bin_path):
+            raise SafeExecError(f"Refusing symlinked binary or parent dir: {binary!r}")
+        untrusted = _untrusted_binary_roots()
+        for raw_extra in extra_untrusted_roots:
+            norm = _norm_path(os.path.abspath(raw_extra))
+            if norm not in untrusted:
+                untrusted.append(norm)
+            try:
+                if Path(norm).exists():
+                    real = _norm_path(str(Path(norm).resolve()))
+                    if real not in untrusted:
+                        untrusted.append(real)
+            except OSError:
+                pass
+        candidates = [_norm_path(os.path.abspath(norm_bin))]
+        try:
+            if bin_path.exists():
+                candidates.append(_norm_path(str(bin_path.resolve())))
+        except OSError:
+            pass
+        for cand in candidates:
+            for bad in untrusted:
+                b = bad.rstrip("/")
+                if b and (cand == b or cand.startswith(b + "/")):
+                    raise SafeExecError(f"Refusing binary under untrusted root {bad}: {binary!r}")
+        return norm_bin
     return binary
 
 
 def _load_fleet(fleet_arg: Path | None, *, required: bool) -> dict[str, Any]:
-    path = fleet_arg if fleet_arg is not None else Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "skills-ii" / "fleet.json"
-    if fleet_arg is None and not os.path.lexists(os.path.expanduser(os.fspath(path))):
+    if fleet_arg is not None:
+        path = fleet_arg
+    else:
+        home = _validated_home()
+        xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        base = Path(home) / ".config"
+        if xdg and "\x00" not in xdg and ".." not in xdg.replace("\\", "/").split("/"):
+            if not (xdg.startswith("~") and not (xdg == "~" or xdg.startswith("~/"))):
+                exp = _norm_path(home if xdg == "~" else (f"{home.rstrip('/')}/{xdg[2:]}" if xdg.startswith("~/") else xdg))
+                if exp.startswith("/"):
+                    base = Path(exp)
+        path = base / "skills-ii" / "fleet.json"
+    if fleet_arg is None and not os.path.lexists(_norm_path(os.path.abspath(_expand_user_checked(os.fspath(path), "fleet.json")))):
         if required:
             raise SafeExecError(f"Required fleet config missing: {path}")
         return {}
@@ -167,7 +313,7 @@ def _load_fleet(fleet_arg: Path | None, *, required: bool) -> dict[str, Any]:
 
 
 def _pos_brief(brief: str) -> list[str]:
-    return ["--", brief] if brief.startswith("-") else [brief]
+    return ["--", brief]
 
 
 def _build_provider_argv(
@@ -177,6 +323,8 @@ def _build_provider_argv(
     if profile == "R1-curated":
         raise SafeExecError("Profile R1-curated is interactive-attended-only and refused by safe_exec.py.")
     if role == "lookup":
+        if profile not in (None, "R0+split"):
+            raise SafeExecError(f"--role lookup accepts only --profile R0+split (or omitted), not {profile!r}.")
         if provider == "claude":
             return [binary, "-p", "--restricted", "--permission-mode", "plan", "--tools", "WebSearch,WebFetch", "--strict-mcp-config", "--mcp-config", _EMPTY_MCP_JSON, "--", brief]
         if provider == "codex":
@@ -197,11 +345,11 @@ def _build_provider_argv(
         if eff == "R0-runtime":
             if provider == "claude":
                 return [binary, "-p", "--permission-mode", "plan", "--disallowed-tools", "WebSearch,WebFetch", "--strict-mcp-config", "--mcp-config", _EMPTY_MCP_JSON, "--", brief]
-            if provider == "agy" and not strict_r0:
-                return [binary, "--mode", "plan", "--sandbox", "--output-format", "stream-json", f"-p={brief}"]
-            raise SafeExecError(f"Profile R0-runtime is unsupported for {provider!r} (strict_r0={strict_r0}).")
+            raise SafeExecError(f"Profile R0-runtime is supported only on claude (not {provider!r}; strict_r0={strict_r0}).")
         raise SafeExecError(f"Unsupported review profile: {eff!r}")
     if role == "worker":
+        if profile is not None:
+            raise SafeExecError(f"--profile {profile!r} is only valid for reviewer/lookup roles, not --role worker.")
         if provider == "claude":
             return [binary, "-p", "--permission-mode", "acceptEdits", "--strict-mcp-config", "--mcp-config", _EMPTY_MCP_JSON, "--", brief]
         if provider == "codex":
@@ -210,6 +358,8 @@ def _build_provider_argv(
             return [binary, "--output-format", "stream-json", f"-p={brief}"]
         return [binary, f"--single={brief}"]
     if role == "resume":
+        if profile is not None:
+            raise SafeExecError(f"--profile {profile!r} is only valid for reviewer/lookup roles, not --role resume.")
         if not session_id or not _SESSION_ID_RE.fullmatch(session_id):
             raise SafeExecError("--role resume requires a valid --session-id.")
         if provider == "claude":
@@ -226,8 +376,9 @@ def _run_repo_cmd(args: argparse.Namespace) -> int:
     _assert_not_chief()
     if args.config_key not in ALLOWED_REPO_CMD_KEYS:
         raise SafeExecError(f"Disallowed --config-key: {args.config_key!r}")
-    repo_root = Path(os.path.abspath(os.path.expanduser(os.fspath(args.repo_root))))
-    if ".." in Path(args.repo_root).parts or _has_unsafe_symlink(repo_root) or not repo_root.is_dir():
+    raw_repo_root = os.fspath(args.repo_root)
+    repo_root = Path(os.path.abspath(_expand_user_checked(raw_repo_root, "--repo-root")))
+    if _has_unsafe_symlink(repo_root) or not repo_root.is_dir():
         raise SafeExecError(f"Invalid or symlinked --repo-root: {args.repo_root}")
     cfg = _read_orchestration_from_git(repo_root, args.base_ref)
     runtime = cfg.get("runtime") if isinstance(cfg.get("runtime"), dict) else {}
@@ -238,7 +389,10 @@ def _run_repo_cmd(args: argparse.Namespace) -> int:
     if not isinstance(sec_obj, dict) or sec_obj.get(field) is None:
         raise SafeExecError(f"{args.config_key} is not configured in .agents/orchestration.json.")
     cmd = _validate_argv_array(sec_obj[field], args.config_key)
-    argv = prefix + cmd + list(args.extra_arg or [])
+    extra_args = list(args.extra_arg or [])
+    if any("\x00" in item for item in extra_args):
+        raise SafeExecError("Refusing NUL byte in --extra-arg.")
+    argv = prefix + cmd + extra_args
     if args.dry_run:
         sys.stdout.write(json.dumps({"argv": argv, "cwd": str(repo_root), "scrubbed_env_vars": list(SCRUB_ENV_VARS)}) + "\n")
         return 0
@@ -254,7 +408,6 @@ def _run_dispatch(args: argparse.Namespace) -> int:
     fleet = _load_fleet(args.fleet_config, required=(args.fleet_config is not None or args.host != "local"))
     providers = fleet.get("providers") if isinstance(fleet.get("providers"), dict) else {}
     prov_cfg = providers.get(args.provider) if isinstance(providers.get(args.provider), dict) else {}
-    binary = _validate_binary(prov_cfg.get("binary", args.provider), args.provider)
     ssh_target: str | None = None
     if args.ssh_host:
         ssh_target = args.ssh_host
@@ -272,24 +425,43 @@ def _run_dispatch(args: argparse.Namespace) -> int:
             raise SafeExecError(f"Unsafe SSH target: {ssh_target!r}")
         if args.role == "lookup":
             raise SafeExecError("--role lookup must run locally in an isolated 0700 temp directory.")
+    extra_untrusted: list[str] = []
+    validated_local_cwd: str | None = None
+    if args.role != "lookup" and args.cwd and "\x00" not in args.cwd and not args.cwd.startswith("-"):
+        if ssh_target is None:
+            cwd_cand = Path(os.path.abspath(_expand_user_checked(args.cwd, "--cwd")))
+            if not _has_unsafe_symlink(cwd_cand) and cwd_cand.is_dir():
+                validated_local_cwd = str(cwd_cand)
+                extra_untrusted.append(validated_local_cwd)
+        elif args.cwd.startswith("/") and ".." not in args.cwd.replace("\\", "/").split("/"):
+            extra_untrusted.append(_norm_path(os.path.abspath(args.cwd)))
+    binary = _validate_binary(prov_cfg.get("binary", args.provider), args.provider, extra_untrusted_roots=extra_untrusted)
     settings_path: str | None = None
     if args.agy_settings is not None:
         if args.provider != "agy":
             raise SafeExecError("--agy-settings applies only to --provider agy.")
         raw_settings = os.fspath(args.agy_settings)
-        if raw_settings.startswith("-") or "\x00" in raw_settings or ".." in Path(raw_settings).parts:
+        if (
+            not raw_settings
+            or raw_settings.startswith("-")
+            or "\x00" in raw_settings
+            or ".." in raw_settings.replace("\\", "/").split("/")
+        ):
             raise SafeExecError(f"Unsafe --agy-settings path: {raw_settings!r}")
         if ssh_target is None:
+            settings_abs = Path(os.path.abspath(_expand_user_checked(raw_settings, "--agy-settings")))
+            if _has_unsafe_symlink(settings_abs):
+                raise SafeExecError(f"Refusing symlinked --agy-settings path or ancestor: {raw_settings!r}")
             try:
-                if not isinstance(json.loads(_read_regular_nofollow(args.agy_settings, "--agy-settings")), dict):
+                if not isinstance(json.loads(_read_regular_nofollow(settings_abs, "--agy-settings")), dict):
                     raise SafeExecError("--agy-settings must contain a JSON object.")
             except json.JSONDecodeError as exc:
                 raise SafeExecError(f"Invalid JSON in --agy-settings: {exc}") from exc
-            settings_path = os.path.abspath(os.path.expanduser(raw_settings))
-        elif not raw_settings.startswith("/"):
+            settings_path = _norm_path(str(settings_abs))
+        elif not raw_settings.startswith("/") or raw_settings.startswith("//"):
             raise SafeExecError("Remote --agy-settings must be an absolute path on the target host.")
         else:
-            settings_path = raw_settings
+            settings_path = _norm_path(raw_settings)
     if args.brief_file is not None:
         brief = _read_regular_nofollow(args.brief_file, "--brief-file")
     elif args.brief_stdin:
@@ -298,6 +470,9 @@ def _run_dispatch(args: argparse.Namespace) -> int:
         brief = ""
     else:
         raise SafeExecError(f"--role {args.role} requires --brief-file or --brief-stdin.")
+
+    if "\x00" in brief:
+        raise SafeExecError("Refusing NUL byte in brief payload.")
 
     def _exec_with_cwd(run_cwd: str) -> int:
         if ssh_target is None and args.provider == "agy" and args.role == "worker":
@@ -317,7 +492,7 @@ def _run_dispatch(args: argparse.Namespace) -> int:
             unset_cmd = "unset " + " ".join(SCRUB_ENV_VARS)
             quoted = " ".join(shlex.quote(tok) for tok in inner)
             hooks_guard = (
-                "[ -f .agents/hooks.json ] && [ ! -L .agents/hooks.json ] && "
+                "[ -d .agents ] && [ ! -L .agents ] && [ -f .agents/hooks.json ] && [ ! -L .agents/hooks.json ] && "
                 if (args.provider == "agy" and args.role == "worker")
                 else ""
             )
@@ -339,16 +514,17 @@ def _run_dispatch(args: argparse.Namespace) -> int:
             return _exec_with_cwd(tmp_dir)
     if not args.cwd:
         raise SafeExecError(f"--role {args.role} requires --cwd.")
+    if "\x00" in args.cwd:
+        raise SafeExecError("Refusing NUL byte in --cwd.")
     if args.cwd.startswith("-"):
         raise SafeExecError(f"Unsafe leading '-' in --cwd: {args.cwd!r}")
     if ssh_target is None:
-        cwd_path = Path(os.path.abspath(os.path.expanduser(args.cwd)))
-        if ".." in Path(args.cwd).parts or _has_unsafe_symlink(cwd_path) or not cwd_path.is_dir():
+        if validated_local_cwd is None:
             raise SafeExecError(f"Invalid or symlinked --cwd: {args.cwd}")
-        return _exec_with_cwd(str(cwd_path))
-    if ".." in args.cwd.split("/") or "\x00" in args.cwd:
+        return _exec_with_cwd(validated_local_cwd)
+    if ".." in args.cwd.replace("\\", "/").split("/") or "\x00" in args.cwd:
         raise SafeExecError(f"Unsafe remote --cwd: {args.cwd!r}")
-    return _exec_with_cwd(args.cwd)
+    return _exec_with_cwd(_norm_path(args.cwd) if args.cwd.startswith("/") else args.cwd)
 
 
 def main(argv: list[str] | None = None) -> int:

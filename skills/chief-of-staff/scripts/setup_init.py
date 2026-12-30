@@ -7,6 +7,10 @@ import copy
 import importlib.util
 import json
 import os
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX
+    pwd = None  # type: ignore[assignment]
 import posixpath
 import shutil
 import stat
@@ -30,15 +34,34 @@ DEFAULT_WORKER_CAPS: dict[str, int] = {
 }
 
 
+def _validated_home() -> str:
+    raw = os.environ.get("HOME", "").strip()
+    if raw and "\x00" not in raw and ".." not in raw.replace("\\", "/").split("/") and raw.startswith("/"):
+        return _norm_path(raw).rstrip("/") or "/"
+    if pwd is not None:
+        try:
+            pw = pwd.getpwuid(os.getuid()).pw_dir
+            if isinstance(pw, str) and pw and "\x00" not in pw and ".." not in pw.replace("\\", "/").split("/") and pw.startswith("/"):
+                return _norm_path(pw).rstrip("/") or "/"
+        except (KeyError, OSError):
+            pass
+    return "/"
+
+
 def default_fleet_config_path() -> Path:
-    config_home = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(config_home) if config_home else (Path.home() / ".config")
-    return base / "skills-ii" / "fleet.json"
+    home = _validated_home()
+    config_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if config_home and "\x00" not in config_home and ".." not in config_home.replace("\\", "/").split("/"):
+        if not (config_home.startswith("~") and not (config_home == "~" or config_home.startswith("~/"))):
+            exp = _norm_path(_expand_home(config_home, home))
+            if exp.startswith("/"):
+                return Path(exp) / "skills-ii" / "fleet.json"
+    return Path(home) / ".config" / "skills-ii" / "fleet.json"
 
 
 def _default_extra_bin_dirs() -> list[Path]:
     return [
-        Path.home() / ".local" / "bin",
+        Path(_validated_home()) / ".local" / "bin",
         Path("/opt/homebrew/bin"),
         Path("/usr/local/bin"),
     ]
@@ -58,7 +81,7 @@ def _build_search_path(extra_bin_dirs: Sequence[Path] | None = None) -> str:
 
 
 def detect_providers(extra_bin_dirs: Sequence[Path] | None = None) -> dict[str, dict[str, Any]]:
-    """Detect installed provider CLIs across PATH + extra_bin_dirs, recording only installed/basename."""
+    """Detect installed provider CLIs across PATH + extra_bin_dirs, recording installed flag and detected binary path."""
     search_path = _build_search_path(extra_bin_dirs)
 
     detected: dict[str, dict[str, Any]] = {}
@@ -112,7 +135,8 @@ _GEMINI_BRAIN_PROFILES = ("antigravity", "antigravity-cli", "antigravity-ide")
 
 
 def _norm_path(path_text: str) -> str:
-    return posixpath.normpath(path_text.replace("\\", "/"))
+    norm = posixpath.normpath(path_text.replace("\\", "/"))
+    return "/" + norm.lstrip("/") if norm.startswith("//") else norm
 
 
 def _is_under_dir(candidate: str, base_dir: str) -> bool:
@@ -125,7 +149,7 @@ def _expand_home(raw: str, home: str) -> str:
     if raw == "~":
         return home
     if raw.startswith("~/"):
-        return f"{home}/{raw[2:]}"
+        return f"{home.rstrip('/')}/{raw[2:]}"
     return raw
 
 
@@ -169,16 +193,14 @@ def _gemini_roots(home: str) -> list[str]:
 
 
 def _forbidden_track_work_roots() -> list[str]:
-    home = str(Path.home()).rstrip("/") or "/"
+    home = _validated_home()
     roots: list[str] = list(_TMP_ROOTS)
     roots.extend(_env_abs_paths(("TMPDIR", "TMP", "TEMP"), home))
-    cfg_home = os.environ.get("XDG_CONFIG_HOME", "").strip() or f"{home}/.config"
-    state_home = os.environ.get("XDG_STATE_HOME", "").strip() or f"{home}/.local/state"
+    cfg_bases = _env_abs_paths(("XDG_CONFIG_HOME",), home) or [f"{home}/.config"]
+    state_bases = _env_abs_paths(("XDG_STATE_HOME",), home) or [f"{home}/.local/state"]
     for ns in _CHIEF_NAMESPACES:
-        roots.append(f"{cfg_home}/{ns}")
-        roots.append(f"{state_home}/{ns}")
-        roots.append(f"{home}/.config/{ns}")
-        roots.append(f"{home}/.local/state/{ns}")
+        for base in (*cfg_bases, *state_bases, f"{home}/.config", f"{home}/.local/state"):
+            roots.append(f"{base}/{ns}")
     for gemini_root in _gemini_roots(home):
         for profile in _GEMINI_BRAIN_PROFILES:
             roots.append(f"{gemini_root}/{profile}/brain")
@@ -186,7 +208,7 @@ def _forbidden_track_work_roots() -> list[str]:
 
 
 def _default_track_work_skill_roots(repo_root: Path | None = None) -> list[tuple[Path, bool]]:
-    home_str = str(Path.home()).rstrip("/") or "/"
+    home_str = _validated_home()
     home = Path(home_str)
     roots: list[tuple[Path, bool]] = []
     seen: set[str] = set()
@@ -215,7 +237,7 @@ def _default_track_work_skill_roots(repo_root: Path | None = None) -> list[tuple
 
 def _format_portable_skill_dir(candidate: Path) -> str:
     abs_candidate = Path(os.path.abspath(os.fspath(candidate)))
-    home_abs = Path(os.path.abspath(os.fspath(Path.home())))
+    home_abs = Path(os.path.abspath(_validated_home()))
     try:
         rel = abs_candidate.relative_to(home_abs)
         return f"~/{rel.as_posix()}" if rel.parts else "~"
@@ -237,39 +259,60 @@ def detect_track_work(
     node_found = shutil.which("node", path=search_path) is not None if search_path else False
     forbidden = _forbidden_track_work_roots()
 
+    home = _validated_home()
+    repo_abs_checked: Path | None = None
     repo_vendored_abs: Path | None = None
     if repo_root is not None:
-        repo_vendored_abs = Path(os.path.abspath(os.fspath(repo_root / ".agents" / "skills" / "track-work")))
+        try:
+            checked = _expand_path_checked(repo_root, "repo_root")
+            repo_abs_checked = Path(_norm_path(str(checked)))
+            repo_vendored_abs = Path(_norm_path(str(repo_abs_checked / ".agents" / "skills" / "track-work")))
+        except ValueError:
+            repo_abs_checked = None
+            repo_vendored_abs = None
 
     if skill_roots is None:
-        candidates = _default_track_work_skill_roots(repo_root)
+        candidates = _default_track_work_skill_roots(repo_abs_checked)
     else:
         candidates = []
         for root in skill_roots:
-            abs_r = Path(os.path.abspath(os.fspath(root)))
+            raw_r = os.fspath(root)
+            if "\x00" in raw_r or ".." in raw_r.replace("\\", "/").split("/"):
+                continue
+            if raw_r.startswith("~") and not (raw_r == "~" or raw_r.startswith("~/")):
+                continue
+            expanded_r = _expand_home(raw_r, home) if (raw_r == "~" or raw_r.startswith("~/")) else raw_r
+            abs_r = Path(_norm_path(os.path.abspath(expanded_r)))
             allow_sym = repo_vendored_abs is None or abs_r != repo_vendored_abs
             candidates.append((root, allow_sym))
 
     for candidate, allow_root_symlink in candidates:
-        if ".." in candidate.parts:
+        raw_cand = os.fspath(candidate)
+        if "\x00" in raw_cand or ".." in raw_cand.replace("\\", "/").split("/"):
             continue
-        abs_cand = Path(os.path.abspath(os.fspath(candidate)))
+        if raw_cand.startswith("~") and not (raw_cand == "~" or raw_cand.startswith("~/")):
+            continue
+        expanded_cand = _expand_home(raw_cand, home) if (raw_cand == "~" or raw_cand.startswith("~/")) else raw_cand
+        abs_cand = Path(_norm_path(os.path.abspath(expanded_cand)))
         try:
             if not allow_root_symlink:
-                if repo_root is not None:
-                    repo_abs = Path(os.path.abspath(os.fspath(repo_root)))
+                if _has_unsafe_symlink(abs_cand):
+                    continue
+                if repo_abs_checked is not None:
+                    repo_abs = repo_abs_checked
                     if (
-                        (repo_abs / ".agents").is_symlink()
+                        _has_unsafe_symlink(repo_abs)
+                        or (repo_abs / ".agents").is_symlink()
                         or (repo_abs / ".agents" / "skills").is_symlink()
                         or abs_cand.is_symlink()
                     ):
                         continue
                 elif abs_cand.is_symlink():
                     continue
-                resolved = abs_cand
+                resolved = abs_cand.resolve(strict=True)
             else:
                 resolved = abs_cand.resolve()
-        except OSError:
+        except (OSError, RuntimeError):
             continue
 
         if _has_forbidden_root(str(abs_cand), forbidden) or _has_forbidden_root(str(resolved), forbidden):
@@ -394,9 +437,9 @@ def _validate_command_fields(obj: Any, path_prefix: str = "") -> None:
                         raise ValueError(
                             f"Field {full_key!r} must be None or a non-empty list[str] argv array, got empty list"
                         )
-                    if not all(isinstance(item, str) and item != "" for item in value):
+                    if not all(isinstance(item, str) and item != "" and "\x00" not in item for item in value):
                         raise ValueError(
-                            f"Field {full_key!r} argv elements must all be non-empty str"
+                            f"Field {full_key!r} argv elements must all be non-empty str without NUL bytes"
                         )
             else:
                 _validate_command_fields(value, full_key)
@@ -405,28 +448,61 @@ def _validate_command_fields(obj: Any, path_prefix: str = "") -> None:
             _validate_command_fields(item, f"{path_prefix}[{idx}]")
 
 
+def _expand_path_checked(path: Path, label: str) -> Path:
+    raw = os.fspath(path)
+    if "\x00" in raw or ".." in raw.replace("\\", "/").split("/"):
+        raise ValueError(f"Refusing parent traversal/NUL in {label}: {path}")
+    if raw.startswith("~") and not (raw == "~" or raw.startswith("~/")):
+        raise ValueError(f"Refusing unsupported tilde user expansion in {label}: {path}")
+    expanded = _expand_home(raw, _validated_home()) if (raw == "~" or raw.startswith("~/")) else raw
+    return Path(os.path.abspath(expanded))
+
+
+def _has_unsafe_symlink(path: Path) -> bool:
+    abs_path = Path(os.path.abspath(os.fspath(path)))
+    for cur in list(reversed(abs_path.parents)) + [abs_path]:
+        try:
+            if cur.is_symlink():
+                if (
+                    cur != abs_path
+                    and sys.platform == "darwin"
+                    and cur in _redact._DARWIN_SYSTEM_SYMLINKS
+                    and os.lstat(cur).st_uid == 0
+                ):
+                    continue
+                return True
+            if cur != abs_path and cur.exists() and not cur.is_dir():
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _reject_symlink(path: Path, label: str) -> None:
-    if ".." in path.parts:
-        raise ValueError(f"Refusing parent traversal '..' in {label}: {path}")
+    if "\x00" in os.fspath(path) or ".." in os.fspath(path).replace("\\", "/").split("/"):
+        raise ValueError(f"Refusing parent traversal/NUL in {label}: {path}")
     if path.is_symlink():
         raise ValueError(f"Refusing symlink for {label}: {path}")
 
 
 def _read_existing_json_object(path: Path, label: str) -> dict[str, Any] | None:
-    _reject_symlink(path, label)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    abs_path = _expand_path_checked(path, label)
+    _reject_symlink(abs_path, label)
+    if _has_unsafe_symlink(abs_path):
+        raise ValueError(f"Refusing symlink in {label} or ancestor directory: {abs_path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(abs_path, flags)
     except FileNotFoundError:
         return None
     except OSError as exc:
-        if path.is_symlink():
-            raise ValueError(f"Refusing symlink for {label}: {path}") from exc
+        if abs_path.is_symlink():
+            raise ValueError(f"Refusing symlink for {label}: {abs_path}") from exc
         raise
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Expected regular file for {label}: {path}")
+            raise ValueError(f"Expected regular file for {label}: {abs_path}")
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
             fd = -1
             raw = handle.read()
@@ -435,7 +511,7 @@ def _read_existing_json_object(path: Path, label: str) -> dict[str, Any] | None:
             os.close(fd)
     parsed = json.loads(raw)
     if not isinstance(parsed, dict):
-        raise ValueError(f"Expected JSON object in {label}: {path}")
+        raise ValueError(f"Expected JSON object in {label}: {abs_path}")
     return parsed
 
 
@@ -446,9 +522,11 @@ def initialize_setup(
     skill_roots: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
     """Initialize or non-destructively update repo orchestration.json and private fleet.json."""
-    repo_path = Path(os.path.abspath(os.fspath(repo_root)))
+    repo_path = _expand_path_checked(repo_root, "repo_root")
     _reject_symlink(repo_root, "repo_root")
     _reject_symlink(repo_path, "repo_root")
+    if _has_unsafe_symlink(repo_path):
+        raise ValueError(f"Refusing symlink in repo_root or ancestor directory: {repo_path}")
     if not repo_path.exists():
         raise ValueError(f"repo_root does not exist: {repo_path}")
     if not stat.S_ISDIR(os.lstat(repo_path).st_mode):
@@ -462,9 +540,11 @@ def initialize_setup(
     raw_fleet = default_fleet_config_path() if fleet_config_path is None else fleet_config_path
     _reject_symlink(raw_fleet.parent, "fleet_config_path.parent")
     _reject_symlink(raw_fleet, "fleet_config_path")
-    fleet_path = Path(os.path.abspath(os.fspath(raw_fleet)))
+    fleet_path = _expand_path_checked(raw_fleet, "fleet_config_path")
     _reject_symlink(fleet_path.parent, "fleet_config_path.parent")
     _reject_symlink(fleet_path, "fleet_config_path")
+    if _has_unsafe_symlink(fleet_path):
+        raise ValueError(f"Refusing symlink in fleet_config_path or ancestor directory: {fleet_path}")
 
     detected = detect_providers(extra_bin_dirs=extra_bin_dirs)
     repo_has_track_work = detect_repo_track_work(repo_path)
@@ -526,20 +606,29 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to private fleet.json (defaults to ~/.config/skills-ii/fleet.json).",
     )
     args = parser.parse_args(argv)
-    summary = initialize_setup(
-        repo_root=args.repo_root,
-        fleet_config_path=args.fleet_config,
-    )
-    # Publish local status flags without invoking binaries or exposing configuration.
-    public_summary = {"status": summary["status"], "providers": {}}
-    providers = summary["fleet"].get("providers")
-    for name, info in summary["providers"].items():
-        configured = providers.get(name) if isinstance(providers, dict) else None
-        binary = configured.get("binary") if isinstance(configured, dict) else None
-        public_summary["providers"][name] = {
-            "installed": info["installed"],
-            "configured_binary_found": isinstance(binary, str) and bool(binary) and shutil.which(binary) is not None,
-        }
+    try:
+        summary = initialize_setup(
+            repo_root=args.repo_root,
+            fleet_config_path=args.fleet_config,
+        )
+        # Publish local status flags without invoking binaries or exposing configuration.
+        public_summary = {"status": summary["status"], "providers": {}}
+        providers = summary["fleet"].get("providers")
+        for name, info in summary["providers"].items():
+            configured = providers.get(name) if isinstance(providers, dict) else None
+            binary = configured.get("binary") if isinstance(configured, dict) else None
+            public_summary["providers"][name] = {
+                "installed": info["installed"],
+                "configured_binary_found": (
+                    isinstance(binary, str)
+                    and bool(binary)
+                    and "\x00" not in binary
+                    and shutil.which(binary) is not None
+                ),
+            }
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 2
     sys.stdout.write(json.dumps(public_summary, indent=2) + "\n")
     return 0
 

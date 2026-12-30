@@ -32,7 +32,7 @@ def digest(value):
 
 
 def source_files():
-    paths = [PACKAGE / "SKILL.md", PACKAGE / "LICENSE", *(PACKAGE / "references").glob("*.md")]
+    paths = [PACKAGE / "SKILL.md", PACKAGE / "LICENSE", PACKAGE / "agents" / "openai.yaml", *(PACKAGE / "references").glob("*.md")]
     return {path.relative_to(PACKAGE).as_posix(): path.read_text(encoding="utf-8") for path in paths}
 
 

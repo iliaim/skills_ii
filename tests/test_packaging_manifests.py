@@ -221,6 +221,15 @@ def test_manifests_and_hooks_are_consistent() -> None:
     missing_from_matcher = sorted(tool for tool in agy_tools if not matcher_re.match(tool))
     assert not missing_from_matcher, f"Antigravity hooks.json matcher missing tools: {missing_from_matcher}"
 
+    # Claude matcher is tightened (not wildcard '*') and covers Claude write/shell tools only.
+    claude_matcher = claude_entry["matcher"]
+    assert claude_matcher != "*", "Claude hooks.json matcher must be tightened instead of '*'"
+    claude_re = re.compile(f"^(?:{claude_matcher})$")
+    for required_claude in ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"):
+        assert claude_re.match(required_claude), f"Claude matcher missing tool {required_claude}"
+    for readonly_tool in ("Read", "Grep", "Glob", "WebFetch"):
+        assert not claude_re.match(readonly_tool), f"Claude matcher should not match read-only tool {readonly_tool}"
+
     # Codex matcher is tightened (not wildcard '*') and covers all guarded write/shell/destructive tools.
     codex_matcher = codex_entry["matcher"]
     assert codex_matcher != "*", "Codex hooks.json matcher must be tightened instead of '*'"
@@ -392,8 +401,19 @@ def test_hook_configs_execute_in_real_subprocesses(tmp_path: Path) -> None:
                 f"Expected Claude hook fail-closed exit 2 for env={bad_claude_env}, got {res}"
             )
 
-        res = _run_shell_hook(codex_cmd, stdin_text=claude_edit_payload, cwd=outside_cwd, env=chief_env)
-        assert res.returncode == 2 and res.stderr.strip() != ""
+        for bad_codex_env in (
+            chief_env,
+            {**chief_env, "CODEX_PLUGIN_ROOT": ""},
+            {**chief_env, "CODEX_PLUGIN_ROOT": "."},
+            {**chief_env, "CODEX_PLUGIN_ROOT": "relative/path"},
+            {**chief_env, "CODEX_PLUGIN_ROOT": str(base_dir / "missing-plugin-root")},
+            {**chief_env, "PLUGIN_ROOT": ""},
+            {**chief_env, "PLUGIN_ROOT": "relative/path"},
+        ):
+            res = _run_shell_hook(codex_cmd, stdin_text=claude_edit_payload, cwd=outside_cwd, env=bad_codex_env)
+            assert res.returncode == 2 and res.stderr.strip() != "", (
+                f"Expected Codex hook fail-closed exit 2 for env={bad_codex_env}, got {res}"
+            )
 
         # 5. Chief fail-closed in wrapper when python3 is unavailable.
         chief_no_py = {**no_py_env, "SKILLS_II_ROLE": "chief"}
@@ -517,6 +537,14 @@ def test_install_script_link_copy_check_force_and_uninstall(tmp_path: Path) -> N
     assert (copied_plugin / codex_hook_rel).is_file(), f"Dangling relative path in copied plugin.json: {codex_hook_rel}"
     for name in EXPECTED_SKILLS:
         assert (copied_plugin / "skills" / name / "SKILL.md").is_file()
+        assert (copied_plugin / "skills" / name / "LICENSE").is_file()
+        assert (copied_plugin / "skills" / name / "agents" / "openai.yaml").is_file()
+        for non_runtime in ("tests", "evals", "research"):
+            assert not (copied_plugin / "skills" / name / non_runtime).exists(), (
+                f"Copy mode should omit non-runtime {name}/{non_runtime}"
+            )
+    assert (copied_plugin / "skills" / "chief-of-staff" / "assets" / "briefing-template.html").is_file()
+    assert (copied_plugin / "skills" / "dispatch-workers" / "references" / "cold-review.md").is_file()
     assert (copied_plugin / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh").stat().st_mode & stat.S_IXUSR
     assert _run_install([*common, "--check"]).returncode == 0
 
@@ -940,7 +968,7 @@ def test_install_doctor_claude_and_codex_hooks_plugins_overlap_and_malformed_con
                 "hooks": {
                     "PreToolUse": [
                         {
-                            "matcher": "Edit|Write|Bash",
+                            "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
                             "hooks": [{"type": "command", "command": "/opt/plugins/skills-ii/chief_guard_hook.sh"}],
                         }
                     ]
@@ -1024,7 +1052,7 @@ def test_install_doctor_claude_and_codex_hooks_plugins_overlap_and_malformed_con
                 "hooks": {
                     "PreToolUse": [
                         {
-                            "matcher": "exec_command|apply_patch",
+                            "matcher": "Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|bash|Shell|shell|exec_command|shell_command|write_stdin|delete_file|remove_file|move_file|rename_file",
                             "hooks": [{"type": "command", "command": "/opt/skills-ii/chief_guard_hook.sh"}],
                         }
                     ]
@@ -1099,6 +1127,22 @@ def test_install_doctor_claude_and_codex_hooks_plugins_overlap_and_malformed_con
     assert {f["provider"] for f in rep["findings"] if f["code"] == "inactive_chief_guard_hook"} == {"claude", "codex"}
 
 
+def test_all_skills_have_consistent_openai_yaml_metadata() -> None:
+    for skill_name in EXPECTED_SKILLS:
+        yaml_path = REPO_ROOT / "skills" / skill_name / "agents" / "openai.yaml"
+        assert yaml_path.is_file(), f"Missing {yaml_path}"
+        text = yaml_path.read_text(encoding="utf-8")
+        assert "display_name:" in text, f"{skill_name}: missing display_name"
+        short_match = re.search(r'^\s*short_description:\s*"([^"]+)"', text, flags=re.MULTILINE)
+        assert short_match is not None, f"{skill_name}: missing quoted short_description"
+        short_len = len(short_match.group(1))
+        assert 25 <= short_len <= 64, f"{skill_name}: short_description len={short_len}"
+        assert f"${skill_name}" in text, f"{skill_name}: default_prompt must mention ${skill_name}"
+        assert re.search(r"^\s*allow_implicit_invocation:\s*true\s*$", text, flags=re.MULTILINE), (
+            f"{skill_name}: missing policy.allow_implicit_invocation: true"
+        )
+
+
 def test_offline_validation_ci_workflow_gates() -> None:
     workflow_path = REPO_ROOT / ".github" / "workflows" / "offline-validation.yml"
     assert workflow_path.is_file(), f"Missing CI workflow: {workflow_path}"
@@ -1115,6 +1159,7 @@ def test_offline_validation_ci_workflow_gates() -> None:
         "sync_manifests.py --check",
         "shellcheck -s sh skills/chief-of-staff/scripts/chief_guard_hook.sh",
         "run_behavioral_evals.py --list",
+        "run_paired_evals.py --list",
         "install.py --mode link --dry-run",
         "skillevaluator validate",
     ):
@@ -1135,6 +1180,156 @@ def test_offline_validation_ci_workflow_gates() -> None:
             "sync_manifests.py --check",
             "shellcheck -s sh skills/chief-of-staff/scripts/chief_guard_hook.sh",
             "run_behavioral_evals.py --list",
+            "run_paired_evals.py --list",
             "install.py --mode link --dry-run",
         ):
             assert required_cmd in run_blocks
+
+
+def test_doctor_rejects_comment_only_and_readonly_matcher_hooks(tmp_path: Path) -> None:
+    install = _load_module("install_doctor_hardening_test", REPO_ROOT / "scripts" / "install.py")
+    bad_comment = tmp_path / "comment.json"
+    bad_comment.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [{"type": "command", "command": "true # chief_guard_hook.sh"}]}]}}), encoding="utf-8")
+    assert install._has_pre_tool_use_guard(bad_comment, provider="claude") is False
+
+    bad_matcher = tmp_path / "matcher.json"
+    bad_matcher.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Read|Grep", "hooks": [{"type": "command", "command": "/opt/chief_guard_hook.sh"}]}]}}), encoding="utf-8")
+    assert install._has_pre_tool_use_guard(bad_matcher, provider="claude") is False
+
+    good_agy = tmp_path / "agy-hooks.json"
+    good_agy.write_text(json.dumps({"chief-of-staff-guard": {"PreToolUse": [{"matcher": "write_to_file|write_file|edit_file|create_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|apply_patch|run_command|send_command_input", "hooks": [{"type": "command", "command": "skills/chief-of-staff/scripts/chief_guard_hook.sh --agy"}]}]}}), encoding="utf-8")
+    assert install._has_pre_tool_use_guard(good_agy, provider="antigravity") is True
+
+    empty_agy = tmp_path / "empty-agy.json"
+    empty_agy.write_text("{}", encoding="utf-8")
+    assert install._has_pre_tool_use_guard(empty_agy, provider="antigravity") is False
+
+    # Disabled marketplace plugin ID disables bare plugins/skills-ii fallback in Claude.
+    c_home = tmp_path / "claude-home"
+    (c_home / "plugins" / "skills-ii").mkdir(parents=True)
+    (c_home / "settings.json").write_text(json.dumps({"enabledPlugins": {"skills-ii@skills-ii": False}}), encoding="utf-8")
+    assert install._has_claude_native_plugin(c_home) is False
+
+
+def test_plugin_hooks_handle_whitespace_roles_and_copy_rejects_escaping_symlinks(tmp_path: Path) -> None:
+    # 1. Both plugin hooks fail closed (exit 2) on chief\r, chief\v, chief\f.
+    for manifest_rel, root_env in (
+        (".claude-plugin/hooks.json", "CLAUDE_PLUGIN_ROOT"),
+        (".codex-plugin/hooks.json", "CODEX_PLUGIN_ROOT"),
+    ):
+        data = json.loads((REPO_ROOT / manifest_rel).read_text(encoding="utf-8"))
+        cmd = data["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        assert "unset IFS" not in cmd
+        assert '[ -L "$hook" ]' in cmd
+        for role_ws in ("chief\r", "chief\v", "chief\f", "\rchief", "\vchief", "\fchief", " \rchief", "chief\r\r", "chief\v\f", "chief\r \r"):
+            res = subprocess.run(
+                cmd,
+                shell=True,
+                input=json.dumps({"cwd": str(REPO_ROOT), "tool_name": "Edit", "tool_input": {"file_path": str(REPO_ROOT / "README.md")}}),
+                text=True,
+                capture_output=True,
+                env={**os.environ, "SKILLS_II_ROLE": role_ws, root_env: str(REPO_ROOT)},
+                check=False,
+            )
+            assert res.returncode == 2, f"{manifest_rel} bypassed for {role_ws!r}: rc={res.returncode}"
+
+    # 2. _matcher_covers_provider enforces full gated write+shell tool coverage.
+    install = _load_module("install_iter5_test", REPO_ROOT / "scripts" / "install.py")
+    assert install._matcher_covers_provider("Edit|Write|MultiEdit|NotebookEdit|Bash", "claude") is True
+    assert install._matcher_covers_provider("Edit|Write|Bash", "claude") is False
+    assert install._matcher_covers_provider("Edit|Bash", "claude") is False
+    assert install._matcher_covers_provider("Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|bash|Shell|shell|exec_command|shell_command|write_stdin|delete_file|remove_file|move_file|rename_file", "codex") is True
+    assert install._matcher_covers_provider("Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|bash|Shell|shell|exec_command|shell_command|write_stdin|delete_file", "codex") is False
+    assert install._matcher_covers_provider("exec_command|apply_patch", "codex") is False
+    assert install._matcher_covers_provider("Edit|Write|Bash", "codex") is False
+    assert install._matcher_covers_provider("write_to_file|write_file|edit_file|create_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|apply_patch|run_command|send_command_input", "antigravity") is True
+    assert install._matcher_covers_provider("write_file|run_command", "antigravity") is False
+
+    # 3. --force does not crash on a looping symlink at destination.
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    spec_loop = install.TargetSpec(provider="claude", dest=loop_a, source=REPO_ROOT / "skills" / "chief-of-staff")
+    install._validate_targets([spec_loop], REPO_ROOT, uninstall=False, force=True)
+
+    # 4. --mode copy rejects escaping symlinks on top-level file, nested dir, and skill dir symlink
+    #    without deleting a preexisting target.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_file = outside / "secret.txt"
+    outside_file.write_text("secret", encoding="utf-8")
+
+    fake_repo = tmp_path / "fake_repo"
+    (fake_repo / "skills" / "demo").mkdir(parents=True)
+    (fake_repo / "skills" / "demo" / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    (fake_repo / "plugin.json").write_text("{}", encoding="utf-8")
+    (fake_repo / "hooks.json").symlink_to(outside_file)
+    dest_dir = tmp_path / "existing_dest"
+    dest_dir.mkdir()
+    sentinel = dest_dir / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
+    spec_file = install.TargetSpec(provider="antigravity", dest=dest_dir, source=fake_repo, is_plugin=True)
+    with pytest.raises(RuntimeError, match="escaping repo root"):
+        install._install_target(spec_file, "copy", dry_run=False, repo_root=fake_repo)
+    assert sentinel.is_file()
+
+    (fake_repo / "hooks.json").unlink()
+    (fake_repo / "hooks.json").write_text("{}", encoding="utf-8")
+    (fake_repo / ".codex-plugin").symlink_to(outside)
+    with pytest.raises(RuntimeError, match="escaping repo root"):
+        install._install_target(spec_file, "copy", dry_run=False, repo_root=fake_repo)
+    assert sentinel.is_file()
+
+    (fake_repo / ".codex-plugin").unlink()
+    esc_skill = fake_repo / "skills" / "esc"
+    esc_skill.symlink_to(outside)
+    spec_skill = install.TargetSpec(provider="claude", dest=dest_dir, source=esc_skill, is_plugin=False)
+    with pytest.raises(RuntimeError, match="escaping repo root"):
+        install._install_target(spec_skill, "copy", dry_run=False, repo_root=fake_repo)
+    assert sentinel.is_file()
+
+    # 5. Iteration 6: reject in-repo dir symlink pointing into COPY_IGNORE_NAMES (tests/)
+    #    containing an escaping symlink, internal cyclic dir symlink, and mismatched prefix.
+    (fake_repo / "tests").mkdir()
+    (fake_repo / "tests" / "leak.txt").symlink_to(outside_file)
+    (fake_repo / "skills" / "demo" / "data").symlink_to(fake_repo / "tests")
+    spec_demo = install.TargetSpec(provider="claude", dest=dest_dir, source=fake_repo / "skills" / "demo", is_plugin=False)
+    with pytest.raises(RuntimeError, match="ignored directory"):
+        install._install_target(spec_demo, "copy", dry_run=False, repo_root=fake_repo)
+    assert sentinel.is_file()
+
+    (fake_repo / "skills" / "demo" / "data").unlink()
+    (fake_repo / "shared").mkdir()
+    (fake_repo / "shared" / "escape.txt").symlink_to(outside_file)
+    (fake_repo / "skills" / "demo" / "shared_link").symlink_to(fake_repo / "shared")
+    with pytest.raises(RuntimeError, match="escaping repo root"):
+        install._install_target(spec_demo, "copy", dry_run=False, repo_root=fake_repo)
+    assert sentinel.is_file()
+
+    (fake_repo / "skills" / "demo" / "shared_link").unlink()
+    (fake_repo / "skills" / "demo" / "a").mkdir()
+    (fake_repo / "skills" / "demo" / "a" / "b").symlink_to(fake_repo / "skills" / "demo" / "a")
+    with pytest.raises(RuntimeError, match="cyclic symlink"):
+        install._install_target(spec_demo, "copy", dry_run=False, repo_root=fake_repo)
+    assert sentinel.is_file()
+
+    (fake_repo / "skills" / "demo" / "a" / "b").unlink()
+    (fake_repo / "skills" / "demo" / "loop").symlink_to(fake_repo / "skills" / "demo")
+    with pytest.raises(RuntimeError, match="cyclic symlink"):
+        install._install_target(spec_demo, "copy", dry_run=False, repo_root=fake_repo)
+    assert sentinel.is_file()
+
+    (fake_repo / "skills" / "demo" / "loop").unlink()
+    (fake_repo / "skills" / "demo" / "mod.pyc").write_bytes(b"pyc")
+    (fake_repo / "skills" / "demo" / "bad_link").symlink_to(fake_repo / "skills" / "demo" / "mod.pyc")
+    with pytest.raises(RuntimeError, match="bytecode file"):
+        install._install_target(spec_demo, "copy", dry_run=False, repo_root=fake_repo)
+    assert sentinel.is_file()
+    (fake_repo / "skills" / "demo" / "bad_link").unlink()
+    (fake_repo / "skills" / "demo" / "mod.pyc").unlink()
+    prefix_link = tmp_path / "repo_alias"
+    prefix_link.symlink_to(fake_repo)
+    # Resolved src vs symlinked repo_root prefix still catches escaping symlink under skills/.
+    with pytest.raises(RuntimeError, match="escaping repo root"):
+        install._assert_no_escaping_symlinks(fake_repo.resolve() / "skills" / "esc", prefix_link)

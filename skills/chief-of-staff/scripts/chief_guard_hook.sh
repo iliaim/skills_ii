@@ -10,16 +10,18 @@ if [ "${1:-}" = "--agy" ]; then
     shift
 fi
 
-unset IFS
-set -f
-# shellcheck disable=SC2086
-set -- ${SKILLS_II_ROLE:-}
 is_chief=0
-if [ "$#" -eq 1 ]; then
-    case "$1" in
-        [cC][hH][iI][eE][fF]) is_chief=1 ;;
-    esac
-fi
+case "${SKILLS_II_ROLE:-}" in
+    *[cC][hH][iI][eE][fF]*)
+        role="$SKILLS_II_ROLE"
+        ws=$(printf ' \t\n\r\v\f')
+        role="${role#"${role%%[!"$ws"]*}"}"
+        role="${role%"${role##*[!"$ws"]}"}"
+        case "$role" in
+            [cC][hH][iI][eE][fF]) is_chief=1 ;;
+        esac
+        ;;
+esac
 
 if [ "$is_chief" -ne 1 ]; then
     if [ "$agy_mode" -eq 1 ]; then
@@ -60,10 +62,10 @@ script_dir_raw="${script_path%/*}"
 script_dir="$(CDPATH='' cd -P -- "$script_dir_raw" 2>/dev/null && pwd -P)" || fail_closed
 
 guard_py="$script_dir/chief_guard.py"
-[ -f "$guard_py" ] || fail_closed
+[ -f "$guard_py" ] && [ ! -L "$guard_py" ] || fail_closed
 command -v python3 >/dev/null 2>&1 || fail_closed
 
-python3 "$guard_py"
+python3 -I "$guard_py"
 rc=$?
 if [ "$agy_mode" -eq 1 ]; then
     if [ "$rc" -eq 0 ]; then

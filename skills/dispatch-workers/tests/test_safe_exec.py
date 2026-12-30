@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import stat
@@ -218,94 +219,137 @@ def test_fleet_validation_permissions_parent_symlink_and_bad_binary(tmp_path: Pa
 
 
 def test_dispatch_env_scrubbing_literal_metacharacters_and_lookup_isolation(tmp_path: Path) -> None:
-    fake_bin = _make_fake_provider(tmp_path / "fake-cli")
-    fleet = _write_fleet(
-        tmp_path / "cfg" / "fleet.json",
-        {
-            "hosts": {"local": {"transport": "local"}, "remote1": {"transport": "ssh", "sshTarget": "user@gpu-box"}},
-            "providers": {
-                "claude": {"binary": str(fake_bin)},
-                "codex": {"binary": str(fake_bin)},
-                "agy": {"binary": str(fake_bin)},
-                "grok": {"binary": str(fake_bin)},
+    resolved_tmp = tmp_path.resolve()
+    tmp_roots = [Path("/tmp"), Path("/private/tmp"), Path("/var/tmp"), Path("/private/var/tmp")]  # nosec B108
+    for key in ("TMPDIR", "TMP", "TEMP"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            tmp_roots.append(Path(val).expanduser().resolve())
+    if any(resolved_tmp == r or resolved_tmp.is_relative_to(r) for r in tmp_roots):
+        import tempfile
+        cache_dir = REPO_ROOT / ".pytest_cache"
+        cache_dir.mkdir(exist_ok=True)
+        td = tempfile.TemporaryDirectory(dir=cache_dir)
+        base_dir = Path(td.name)
+    else:
+        td = None
+        base_dir = tmp_path
+    try:
+        claude_bin = _make_fake_provider(base_dir / "claude")
+        codex_bin = _make_fake_provider(base_dir / "codex")
+        agy_bin = _make_fake_provider(base_dir / "agy")
+        grok_bin = _make_fake_provider(base_dir / "grok")
+        fleet = _write_fleet(
+            tmp_path / "cfg" / "fleet.json",
+            {
+                "hosts": {"local": {"transport": "local"}, "remote1": {"transport": "ssh", "sshTarget": "user@gpu-box"}},
+                "providers": {
+                    "claude": {"binary": str(claude_bin)},
+                    "codex": {"binary": str(codex_bin)},
+                    "agy": {"binary": str(agy_bin)},
+                    "grok": {"binary": str(grok_bin)},
+                },
             },
-        },
-        mode=0o600,
-    )
-    work = tmp_path / "work"
-    work.mkdir()
-    (work / "secret-repo-file.txt").write_text("top-secret", encoding="utf-8")
+            mode=0o600,
+        )
+        work = tmp_path / "work"
+        work.mkdir()
+        (work / "secret-repo-file.txt").write_text("top-secret", encoding="utf-8")
 
-    marker = tmp_path / "shell-ran"
-    nasty_brief = f"Check $(touch {marker}) and `touch {marker}` and $PATH and 'single' and \"double\"\nline2"
-    brief_file = tmp_path / "brief.txt"
-    brief_file.write_text(nasty_brief, encoding="utf-8")
+        marker = tmp_path / "shell-ran"
+        nasty_brief = f"Check $(touch {marker}) and `touch {marker}` and $PATH and 'single' and \"double\"\nline2"
+        brief_file = tmp_path / "brief.txt"
+        brief_file.write_text(nasty_brief, encoding="utf-8")
 
-    poison_env = {k: f"leaked-{k}" for k in ALL_SCRUBBED}
-    poison_env["SKILLS_II_ROLE"] = "worker"
+        poison_env = {k: f"leaked-{k}" for k in ALL_SCRUBBED}
+        poison_env["SKILLS_II_ROLE"] = "worker"
 
-    # 1. File-delivered brief: literal metacharacters, all 8 env vars scrubbed, DEVNULL stdin, exact R0 Claude flags.
-    res = _run_safe_exec(
-        ["dispatch", "--provider", "claude", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief_file), "--fleet-config", str(fleet)],
-        env=poison_env,
-    )
-    assert res.returncode == 0, res.stderr
-    assert not marker.exists()
-    out = json.loads(res.stdout)
-    assert out["env_present"] == {}
-    assert out["stdin"] == ""
-    assert out["argv"] == [
-        "-p", "--restricted", "--permission-mode", "plan",
-        "--disallowed-tools", "WebSearch,WebFetch",
-        "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-        "--", nasty_brief,
-    ]
+        # 1. File-delivered brief: literal metacharacters, all 8 env vars scrubbed, DEVNULL stdin, exact R0 Claude flags.
+        res = _run_safe_exec(
+            ["dispatch", "--provider", "claude", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief_file), "--fleet-config", str(fleet)],
+            env=poison_env,
+        )
+        assert res.returncode == 0, res.stderr
+        assert not marker.exists()
+        out = json.loads(res.stdout)
+        assert out["env_present"] == {}
+        assert out["stdin"] == ""
+        assert out["argv"] == [
+            "-p", "--restricted", "--permission-mode", "plan",
+            "--disallowed-tools", "WebSearch,WebFetch",
+            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+            "--", nasty_brief,
+        ]
 
-    # 2. Stdin-delivered brief with leading dash: safely separated by '--' and literal.
-    dash_brief = f"-p $(touch {marker}) `id`"
-    res_stdin = _run_safe_exec(
-        ["dispatch", "--provider", "codex", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-stdin", "--fleet-config", str(fleet)],
-        env=poison_env,
-        stdin_text=dash_brief,
-    )
-    assert res_stdin.returncode == 0, res_stdin.stderr
-    assert not marker.exists()
-    out_codex = json.loads(res_stdin.stdout)
-    assert out_codex["env_present"] == {}
-    assert out_codex["argv"][-2:] == ["--", dash_brief]
-    assert "-s" in out_codex["argv"] and "read-only" in out_codex["argv"]
-    assert "--ephemeral" in out_codex["argv"] and 'web_search="disabled"' in out_codex["argv"] and "mcp_servers={}" in out_codex["argv"]
+        # 2. Stdin-delivered brief with leading dash: safely separated by '--' and literal.
+        dash_brief = f"-p $(touch {marker}) `id`"
+        res_stdin = _run_safe_exec(
+            ["dispatch", "--provider", "codex", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-stdin", "--fleet-config", str(fleet)],
+            env=poison_env,
+            stdin_text=dash_brief,
+        )
+        assert res_stdin.returncode == 0, res_stdin.stderr
+        assert not marker.exists()
+        out_codex = json.loads(res_stdin.stdout)
+        assert out_codex["env_present"] == {}
+        assert out_codex["argv"][-2:] == ["--", dash_brief]
+        assert "-s" in out_codex["argv"] and "read-only" in out_codex["argv"]
+        assert "--ephemeral" in out_codex["argv"] and 'web_search="disabled"' in out_codex["argv"] and "mcp_servers={}" in out_codex["argv"]
 
-    # 3. --role lookup: isolated 0700 empty temp dir (zero repo files visible!), cleaned up on exit.
-    res_lookup_claude = _run_safe_exec(
-        ["dispatch", "--provider", "claude", "--role", "lookup", "--cwd", str(work), "--brief-stdin", "--fleet-config", str(fleet)],
-        env=poison_env,
-        stdin_text="What is RFC 9110 status 429?",
-    )
-    assert res_lookup_claude.returncode == 0, res_lookup_claude.stderr
-    lk = json.loads(res_lookup_claude.stdout)
-    assert lk["cwd"] != str(work)
-    assert lk["cwd_entries"] == []
-    assert lk["cwd_mode"] == "0o700"
-    assert not Path(lk["cwd"]).exists(), "Lookup temp dir should be cleaned up on exit"
-    assert "--tools" in lk["argv"] and "WebSearch,WebFetch" in lk["argv"] and "--restricted" in lk["argv"]
-    assert lk["argv"][-2:] == ["--", "What is RFC 9110 status 429?"]
+        # 3. --role lookup: isolated 0700 empty temp dir (zero repo files visible!), cleaned up on exit.
+        res_lookup_claude = _run_safe_exec(
+            ["dispatch", "--provider", "claude", "--role", "lookup", "--cwd", str(work), "--brief-stdin", "--fleet-config", str(fleet)],
+            env=poison_env,
+            stdin_text="What is RFC 9110 status 429?",
+        )
+        assert res_lookup_claude.returncode == 0, res_lookup_claude.stderr
+        lk = json.loads(res_lookup_claude.stdout)
+        assert lk["cwd"] != str(work)
+        assert lk["cwd_entries"] == []
+        assert lk["cwd_mode"] == "0o700"
+        assert not Path(lk["cwd"]).exists(), "Lookup temp dir should be cleaned up on exit"
+        assert "--tools" in lk["argv"] and "WebSearch,WebFetch" in lk["argv"] and "--restricted" in lk["argv"]
+        assert lk["argv"][-2:] == ["--", "What is RFC 9110 status 429?"]
 
-    res_lookup_codex = _run_safe_exec(
-        ["dispatch", "--provider", "codex", "--role", "lookup", "--brief-stdin", "--fleet-config", str(fleet)],
-        env=poison_env,
-        stdin_text="What is RFC 9110 status 429?",
-    )
-    assert res_lookup_codex.returncode == 0, res_lookup_codex.stderr
-    lkc = json.loads(res_lookup_codex.stdout)
-    assert lkc["cwd_entries"] == []
-    assert "--skip-git-repo-check" in lkc["argv"] and 'web_search="live"' in lkc["argv"] and "mcp_servers={}" in lkc["argv"]
+        res_lookup_codex = _run_safe_exec(
+            ["dispatch", "--provider", "codex", "--role", "lookup", "--brief-stdin", "--fleet-config", str(fleet)],
+            env=poison_env,
+            stdin_text="What is RFC 9110 status 429?",
+        )
+        assert res_lookup_codex.returncode == 0, res_lookup_codex.stderr
+        lkc = json.loads(res_lookup_codex.stdout)
+        assert lkc["cwd_entries"] == []
+        assert "--skip-git-repo-check" in lkc["argv"] and 'web_search="live"' in lkc["argv"] and "mcp_servers={}" in lkc["argv"]
 
-    # Lookup rejects agy/grok.
-    assert _run_safe_exec(["dispatch", "--provider", "agy", "--role", "lookup", "--brief-stdin", "--fleet-config", str(fleet)], stdin_text="q").returncode == 2
+        # Lookup accepts explicit R0+split and rejects R0/R0-runtime and agy/grok.
+        res_lookup_split = _run_safe_exec(
+            ["dispatch", "--provider", "claude", "--role", "lookup", "--profile", "R0+split", "--brief-stdin", "--fleet-config", str(fleet)],
+            env=poison_env,
+            stdin_text="What is RFC 9110 status 429?",
+        )
+        assert res_lookup_split.returncode == 0, res_lookup_split.stderr
+        for bad_lookup_profile in ("R0", "R0-runtime"):
+            bad = _run_safe_exec(["dispatch", "--provider", "claude", "--role", "lookup", "--profile", bad_lookup_profile, "--brief-stdin", "--fleet-config", str(fleet)], stdin_text="q")
+            assert bad.returncode == 2 and "lookup" in bad.stderr.lower()
+        for bad_lookup_provider in ("agy", "grok"):
+            bad = _run_safe_exec(["dispatch", "--provider", bad_lookup_provider, "--role", "lookup", "--brief-stdin", "--fleet-config", str(fleet)], stdin_text="q")
+            assert bad.returncode == 2 and "lookup" in bad.stderr.lower()
+
+        # worker and resume reject any --profile value fail-closed.
+        for bad_role, extra in (("worker", []), ("resume", ["--session-id", "sess-123"])):
+            for bad_prof in ("R0", "R0+split", "R0-runtime"):
+                bad = _run_safe_exec(["dispatch", "--provider", "claude", "--role", bad_role, "--profile", bad_prof, *extra, "--cwd", str(work), "--brief-stdin", "--fleet-config", str(fleet)], stdin_text="x")
+                assert bad.returncode == 2 and "--profile" in bad.stderr
+    finally:
+        if td is not None:
+            td.cleanup()
 
 
-def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(tmp_path: Path) -> None:
+def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     fleet = _write_fleet(
         tmp_path / "cfg" / "fleet.json",
         {
@@ -347,6 +391,15 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(tmp_path: Path) -> N
     assert remote_set.returncode == 0, remote_set.stderr
     assert "agy --settings /srv/cfg/ro.json --mode plan" in json.loads(remote_set.stdout)["argv"][-1]
     assert _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--host", "gpu1", "--cwd", "/srv/work", "--brief-file", str(brief), "--fleet-config", str(fleet), "--agy-settings", "cfg/ro.json", "--dry-run"]).returncode == 2
+    sym_cfg_dir = tmp_path / "sym-cfg-dir"
+    real_cfg_dir = tmp_path / "real-cfg-dir"
+    real_cfg_dir.mkdir()
+    (real_cfg_dir / "ro.json").write_text("{}", encoding="utf-8")
+    sym_cfg_dir.symlink_to(real_cfg_dir, target_is_directory=True)
+    for bad_local_set in (sym_cfg_dir / "ro.json", Path("~otheruser/s.json")):
+        assert _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--agy-settings", str(bad_local_set), "--dry-run"]).returncode == 2
+    for bad_rem_set in (r"/srv/..\evil.json", "//srv/cfg/ro.json"):
+        assert _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0", "--host", "gpu1", "--cwd", "/srv/work", "--brief-file", str(brief), "--fleet-config", str(fleet), "--agy-settings", bad_rem_set, "--dry-run"]).returncode == 2
 
     # Grok reviewer emits --permission-mode plan --disable-web-search --single=<brief>; worker emits --single=<brief>.
     grok_rev = _run_safe_exec(["dispatch", "--provider", "grok", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"])
@@ -356,13 +409,15 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(tmp_path: Path) -> N
     assert grok_w.returncode == 0
     assert json.loads(grok_w.stdout)["argv"] == ["grok", f"--single={brief.read_text(encoding='utf-8')}"]
 
-    # R0-runtime works on Claude (without --restricted, with unconditional '--'), refused on Codex.
+    # R0-runtime works on Claude (without --restricted, with unconditional '--'), refused on Codex, agy, and grok.
     rt_claude = _run_safe_exec(["dispatch", "--provider", "claude", "--role", "reviewer", "--profile", "R0-runtime", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"])
     assert rt_claude.returncode == 0
     rt_argv = json.loads(rt_claude.stdout)["argv"]
     assert "--restricted" not in rt_argv and "--disallowed-tools" in rt_argv and "WebSearch,WebFetch" in rt_argv
     assert rt_argv[-2:] == ["--", brief.read_text(encoding="utf-8")]
     assert _run_safe_exec(["dispatch", "--provider", "codex", "--role", "reviewer", "--profile", "R0-runtime", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"]).returncode == 2
+    assert _run_safe_exec(["dispatch", "--provider", "agy", "--role", "reviewer", "--profile", "R0-runtime", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"]).returncode == 2
+    assert _run_safe_exec(["dispatch", "--provider", "grok", "--role", "reviewer", "--profile", "R0-runtime", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"]).returncode == 2
 
     # Non-plan agy worker requires .agents/hooks.json and emits --output-format stream-json -p=<brief>.
     assert _run_safe_exec(["dispatch", "--provider", "agy", "--role", "worker", "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run"]).returncode == 2
@@ -423,7 +478,7 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(tmp_path: Path) -> N
     ])
     assert res_ssh_agy.returncode == 0, res_ssh_agy.stderr
     agy_remote = json.loads(res_ssh_agy.stdout)["argv"][6]
-    assert "cd -- /remote/repo && [ -f .agents/hooks.json ] && [ ! -L .agents/hooks.json ] && agy --output-format stream-json" in agy_remote
+    assert "cd -- /remote/repo && [ -d .agents ] && [ ! -L .agents ] && [ -f .agents/hooks.json ] && [ ! -L .agents/hooks.json ] && agy --output-format stream-json" in agy_remote
 
     # Leading '-' in --cwd MUST be rejected fail-closed with exit 2.
     assert _run_safe_exec([
@@ -431,8 +486,128 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(tmp_path: Path) -> N
         "--brief-file", str(brief), "--host", "gpu1", "--fleet-config", str(fleet), "--dry-run",
     ]).returncode == 2
 
-    # Unsafe --ssh-host rejected.
+    # Unsafe --ssh-host rejected (including user@-flag).
+    for bad_ssh in ("-oProxyCommand=id", "user@-oProxyCommand=id"):
+        assert _run_safe_exec([
+            "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", "/remote/repo",
+            "--brief-file", str(brief), "--ssh-host", bad_ssh, "--dry-run",
+        ]).returncode == 2
+
+    # Iteration 4 regressions: strict-r0 on grok, remote lookup refusal, --host + --ssh-host conflict,
+    # missing brief, unconditional Codex '--' on subcommand-like brief, binary basename/untrusted-root refusal.
     assert _run_safe_exec([
-        "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", "/remote/repo",
-        "--brief-file", str(brief), "--ssh-host", "-oProxyCommand=id", "--dry-run",
+        "dispatch", "--provider", "grok", "--role", "reviewer", "--profile", "R0", "--strict-r0",
+        "--cwd", str(work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run",
     ]).returncode == 2
+    assert _run_safe_exec([
+        "dispatch", "--provider", "claude", "--role", "lookup", "--ssh-host", "dev@example.com",
+        "--brief-stdin", "--fleet-config", str(fleet), "--dry-run",
+    ], stdin_text="q").returncode == 2
+    assert _run_safe_exec([
+        "dispatch", "--provider", "claude", "--role", "reviewer", "--host", "gpu1", "--ssh-host", "dev@example.com",
+        "--cwd", "/remote/repo", "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run",
+    ]).returncode == 2
+    assert _run_safe_exec([
+        "dispatch", "--provider", "claude", "--role", "worker", "--cwd", str(work), "--fleet-config", str(fleet), "--dry-run",
+    ]).returncode == 2
+    codex_sub = _run_safe_exec([
+        "dispatch", "--provider", "codex", "--role", "worker", "--cwd", str(work), "--brief-stdin", "--fleet-config", str(fleet), "--dry-run",
+    ], stdin_text="resume")
+    assert codex_sub.returncode == 0
+    assert json.loads(codex_sub.stdout)["argv"][-2:] == ["--", "resume"]
+
+    sym_hooks_work = tmp_path / "sym-hooks-work"
+    (sym_hooks_work / ".agents").mkdir(parents=True)
+    real_hooks = tmp_path / "real-hooks.json"
+    real_hooks.write_text("{}", encoding="utf-8")
+    (sym_hooks_work / ".agents" / "hooks.json").symlink_to(real_hooks)
+    assert _run_safe_exec([
+        "dispatch", "--provider", "agy", "--role", "worker", "--cwd", str(sym_hooks_work),
+        "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run",
+    ]).returncode == 2
+
+    sym_bin = tmp_path / "claude"
+    sym_bin.symlink_to("/bin/sh")
+    for bad_binary in ("/bin/sh", "/tmp/claude", str(sym_bin)):
+        bad_fleet = _write_fleet(tmp_path / "bad-prov" / "fleet.json", {"providers": {"claude": {"binary": bad_binary}}}, mode=0o600)
+        bad_res = _run_safe_exec([
+            "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", str(work),
+            "--brief-file", str(brief), "--fleet-config", str(bad_fleet), "--dry-run",
+        ])
+        assert bad_res.returncode == 2, f"Expected exit 2 for bad binary {bad_binary!r}"
+
+    # Iteration 5 regressions: binary inside --cwd, subdirectory repo-root, and SKILLS_II_ROLE="chief\v".
+    cwd_bin = _make_fake_provider(work / "claude")
+    cwd_fleet = _write_fleet(tmp_path / "cwd-prov" / "fleet.json", {"providers": {"claude": {"binary": str(cwd_bin)}}}, mode=0o600)
+    assert _run_safe_exec([
+        "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", str(work),
+        "--brief-file", str(brief), "--fleet-config", str(cwd_fleet), "--dry-run",
+    ]).returncode == 2
+
+    repo = tmp_path / "top_repo"
+    sub = repo / "sub"
+    sub.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    (repo / ".agents").mkdir()
+    (repo / ".agents" / "orchestration.json").write_text(json.dumps({"tracker": {"readyCommand": ["echo", "ok"]}}), encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    assert _run_safe_exec([
+        "repo-cmd", "--repo-root", str(sub), "--config-key", "tracker.readyCommand", "--dry-run",
+    ]).returncode == 2
+
+    assert _run_safe_exec([
+        "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", str(work),
+        "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run",
+    ], env={**os.environ, "SKILLS_II_ROLE": "chief\v"}).returncode == 2
+    assert _run_safe_exec([
+        "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", str(work),
+        "--brief-file", "~otheruser/brief.txt", "--fleet-config", str(fleet), "--dry-run",
+    ]).returncode == 2
+
+    spec = importlib.util.spec_from_file_location("safe_exec_iter8", SAFE_EXEC)
+    assert spec and spec.loader
+    se_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(se_mod)
+    untrusted_ws = se_mod._untrusted_binary_roots({"HOME": "   "})
+    assert all(not r.startswith(" ") for r in untrusted_ws)
+    assert str(Path.home() / ".config" / "skills-ii") in untrusted_ws
+
+    # Iteration 9/10: // leading-slash bypass, remote backslash traversal, and poisoned process HOME fallback.
+    dbl_fleet = _write_fleet(tmp_path / "dbl" / "fleet.json", {"providers": {"claude": {"binary": "//tmp/claude"}}}, mode=0o600)
+    dbl_res = _run_safe_exec([
+        "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", "/srv/app",
+        "--brief-file", str(brief), "--fleet-config", str(dbl_fleet), "--ssh-host", "dev@example.com", "--dry-run",
+    ])
+    assert dbl_res.returncode == 2 and "untrusted root" in dbl_res.stderr
+    rem_fleet = _write_fleet(tmp_path / "rem" / "fleet.json", {"providers": {"claude": {"binary": "/srv/app/claude"}}}, mode=0o600)
+    rem_res = _run_safe_exec([
+        "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", "//srv/app",
+        "--brief-file", str(brief), "--fleet-config", str(rem_fleet), "--ssh-host", "dev@example.com", "--dry-run",
+    ])
+    assert rem_res.returncode == 2 and "untrusted root" in rem_res.stderr
+    for bad_rem_cwd in (r"/srv/repo\..\app", r"..\evil"):
+        bad_rem = _run_safe_exec([
+            "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", bad_rem_cwd,
+            "--brief-file", str(brief), "--fleet-config", str(rem_fleet), "--ssh-host", "dev@example.com", "--dry-run",
+        ])
+        assert bad_rem.returncode == 2 and "Unsafe remote --cwd" in bad_rem.stderr, (
+            f"Expected exit 2 with Unsafe remote --cwd for {bad_rem_cwd!r}, got rc={bad_rem.returncode} stderr={bad_rem.stderr!r}"
+        )
+    monkeypatch.delenv("SKILLS_II_ROLE", raising=False)
+    with pytest.raises(se_mod.SafeExecError, match="NUL"):
+        se_mod._validate_argv_array(["a\x00b"], "x")
+    assert se_mod.main([
+        "repo-cmd", "--repo-root", str(repo), "--config-key", "tracker.readyCommand",
+        "--extra-arg", "a\x00b", "--dry-run",
+    ]) == 2
+    assert "Refusing NUL byte in --extra-arg" in capsys.readouterr().err
+    real_sys_home = se_mod._sys_home()
+    if real_sys_home and real_sys_home != "/":
+        assert f"{real_sys_home}/.config/skills-ii" in se_mod._untrusted_binary_roots({"HOME": "/var/empty"})
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("HOME", "relative/bad")
+        vhome = se_mod._validated_home()
+        assert vhome.startswith("/") and "relative/bad" not in vhome

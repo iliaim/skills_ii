@@ -224,3 +224,32 @@ def test_auto_compaction_above_512_kib_retains_required_records(tmp_path: Path) 
     assert len(waits) == 1 and waits[0]["data"]["issue"] == 11
     assert len(history) == 200
     assert history[-1]["kind"] == "relaunch" and history[-1]["data"]["issue"] == 999
+
+
+def test_journal_inactive_status_compaction_corrupt_lines_and_symlink_data_file(tmp_path: Path) -> None:
+    journal = _load_journal()
+    jpath = tmp_path / "j.jsonl"
+    journal.append_event("session_pointer", {"repo": "o/r", "host": "local", "provider": "claude", "session_id": "s1"}, journal_path=jpath)
+    journal.append_event("session_pointer", {"repo": "o/r", "host": "local", "provider": "claude", "session_id": "s1", "status": "resolved"}, journal_path=jpath)
+    journal.append_event("wait", {"repo": "o/r", "issue": 2, "who": "owner"}, journal_path=jpath)
+    journal.append_event("wait", {"repo": "o/r", "issue": 2, "who": "owner", "status": "cancelled"}, journal_path=jpath)
+    with jpath.open("a", encoding="utf-8") as fh:
+        fh.write("{corrupt json line\n")
+    res = journal.compact_journal(jpath)
+    assert res["after"] == 0
+    assert journal.read_events(jpath) == []
+
+    real_data = tmp_path / "data.json"
+    real_data.write_text('{"mode": "quiet"}', encoding="utf-8")
+    sym_data = tmp_path / "sym-data.json"
+    sym_data.symlink_to(real_data)
+    assert journal.main(["append", "--kind", "mode", "--data-file", str(sym_data), "--journal", str(jpath)]) == 2
+
+    # Tilde expansion parity and ~otheruser rejection.
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("HOME", str(fake_home))
+        assert journal._validate_journal_path(Path("~/j.jsonl")) == fake_home.resolve() / "j.jsonl"
+        with pytest.raises(ValueError, match="tilde"):
+            journal._validate_journal_path(Path("~nobody/j.jsonl"))

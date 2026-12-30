@@ -31,8 +31,10 @@ jobs:
         run: python scripts/sync_manifests.py --check
       - name: Lint chief guard hook wrapper
         run: shellcheck -s sh skills/chief-of-staff/scripts/chief_guard_hook.sh
-      - name: Verify behavioral eval scenario discovery
-        run: python skills/agent-communication/scripts/run_behavioral_evals.py --list
+      - name: Verify behavioral and paired eval scenario discovery
+        run: |
+          python skills/agent-communication/scripts/run_behavioral_evals.py --list
+          python skills/agent-communication/scripts/run_paired_evals.py --list
       - name: Verify installer dry-run
         run: python scripts/install.py --mode link --dry-run
       - name: Run NVIDIA SkillEvaluator Tier 1 gate

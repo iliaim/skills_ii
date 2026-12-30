@@ -2,17 +2,9 @@
 
 Read only for Codex/ChatGPT launch, cold-reviewer, setup, observation, or resume mechanics (verified against `codex-cli 0.177.4`). Shared authority, brief, checkout, and evidence requirements live in [task-contract.md](../task-contract.md). Feature-detect live tools and their backing-kind support; names below are conditional capabilities, not guaranteed APIs.
 
-## Contents
-
-- [Tier-1 native dispatch](#tier-1-native-dispatch)
-- [Automatic exact-handle setup resolution](#automatic-exact-handle-setup-resolution)
-- [Observation and surface reporting](#observation-and-surface-reporting)
-- [Tier-2 CLI and cross-host dispatch](#tier-2-cli-and-cross-host-dispatch)
-- [Guardrails](#guardrails)
-
 ## Tier-1 native dispatch
 
-For an ordinary subtask returning to the same active parent, use exposed native collaboration tools such as `spawn_agent`, `send_message`, `followup_task`, and `wait_agent`. Retain their exact native child identity and result delivery; no user-visible creation contract or setup procedure applies. [Current-task communication](../../../agent-communication/references/codex.md#current-task-subagents) distinguishes queued context from an idle-agent trigger. **Never** use a Tier-1 workspace subagent for `R0+split` web lookup (it inherits workspace visibility and risks exfiltration).
+For an ordinary subtask returning to the same active parent, use exposed native collaboration tools such as `spawn_agent`, `send_message`, `followup_task`, and `wait_agent`. Retain their exact native child identity and result delivery; no user-visible creation contract or setup procedure applies. [Current-task communication](../../../agent-communication/references/codex-subagents.md) distinguishes queued context from an idle-agent trigger. **Never** use a Tier-1 workspace subagent for `R0+split` web lookup (it inherits workspace visibility and risks exfiltration).
 
 For an authorized fresh user-visible task, call the exposed `create_thread` operation once and preserve its raw result. Use `fork_thread` only for an explicitly requested history fork (forking completed Codex history — unfinished turns may not be copied); it is never a fresh or cold reviewer launch. A setup-only result must pass the gate below before task operations. Do not silently substitute a user-visible task for an unavailable native subagent.
 
@@ -20,7 +12,7 @@ For an authorized fresh user-visible task, call the exposed `create_thread` oper
 
 Every setup-only `clientThreadId` result triggers this gate immediately, in every ownership mode. Repeat it when the exact pending-create entry is later resumed. The runtime owns the handle and its mapping to the eventual `threadId`; never invent a second caller token.
 
-Prefer a runtime resolver **only if the live surface actually exposes one**. Otherwise, when available, use the narrowly scoped local binding source in [provider-specific exact setup recovery](../../../agent-communication/references/codex.md#provider-specific-exact-setup-recovery). No user diagnosis request is needed. The proposed resolver API in non-normative upstream design research (`durable-orchestration-design.md`, "Preferred provider creation contract") is not proof that a callable resolver exists.
+Prefer a runtime resolver **only if the live surface actually exposes one**. Otherwise, when available, use the narrowly scoped local binding source in [provider-specific exact setup recovery](../../../agent-communication/references/codex.md#provider-specific-exact-setup-recovery). No user diagnosis request is needed. Any proposed upstream resolver API discussed in non-normative upstream design research is not proof that a callable resolver exists.
 
 For each bounded attempt:
 
@@ -31,7 +23,7 @@ For each bounded attempt:
 
 A missing, ambiguous, stale, cross-host, or conflicting correlation fact leaves the candidate unproven. A resolver result or local binding is a lead; neither bypasses native confirmation. Use at most three resolver/binding checks: one immediate and up to two supported delayed checks. Use the runtime's finite scheduling/wait facilities where available; never busy-poll, invent a scheduler, or wait indefinitely. Stop earlier when no supported recovery route exists.
 
-When the budget ends without proof, retain `queued/unmonitorable`, the original setup handle, raw result, and correlation gap. Use `indeterminate` when a side effect may exist without an exact reconciliation route. Never treat a bare candidate UUID as operable, use `clientThreadId` in task tools, or resolve by title, path, listing, or transcript search. Never retry creation or contact a title match. A failed confirmation keeps affected coordination suspended.
+When the budget ends without proof, retain `queued/unmonitorable`, the original setup handle, raw result, and correlation gap — do not describe the child as in flight. Any failed or exhausted bounded attempt remains fail-closed and never retries creation or creates a replacement. Use `indeterminate` when a side effect may exist without an exact reconciliation route. Never treat a bare candidate UUID as operable, use `clientThreadId` in task tools, or resolve by title, path, listing, or transcript search. Never retry creation or contact a title match. A failed confirmation keeps affected coordination suspended.
 
 Once confirmed, use only the real `threadId` and required host context for reads, waits, and messages. Resolution does not grant create-only work unsolicited observation.
 
@@ -47,7 +39,7 @@ Record the raw result and finish the setup gate before making execution claims. 
 
 ## Tier-2 CLI and cross-host dispatch
 
-Prefer [safe_exec.py](../../scripts/safe_exec.py) (strictly non-Chief; exits `2` if `SKILLS_II_ROLE=chief`), which reads `~/.config/skills-ii/fleet.json` safely, scrubs all 8 metered/role env vars (including `OPENAI_API_KEY` and `SKILLS_II_ROLE`), and delivers briefs with `shell=False` and zero shell expansion:
+Prefer [safe_exec.py](../../scripts/safe_exec.py) (`<skill-dir>` = directory containing `dispatch-workers/SKILL.md`; strictly non-Chief, exits `2` if `SKILLS_II_ROLE=chief`), which reads `~/.config/skills-ii/fleet.json` safely, scrubs metered/role env vars (including `OPENAI_API_KEY` and `SKILLS_II_ROLE`), and delivers briefs with `shell=False`:
 
 ```sh
 python3 <skill-dir>/scripts/safe_exec.py dispatch \
@@ -66,7 +58,7 @@ When running a manual shell fallback, always use a **POSIX subshell `unset`** (`
 <literal worker brief>
 SKILLS_II_BRIEF_EOF
 )
-  codex exec -C <worktree> --sandbox workspace-write "$brief" < /dev/null
+  codex exec -C <worktree> --sandbox workspace-write -- "$brief" < /dev/null
 )
 ```
 
@@ -80,7 +72,7 @@ SKILLS_II_BRIEF_EOF
 SKILLS_II_BRIEF_EOF
 )
   codex exec -C <worktree> -s read-only --ephemeral \
-    -c web_search="disabled" -c mcp_servers={} "$brief" < /dev/null
+    -c web_search="disabled" -c mcp_servers={} -- "$brief" < /dev/null
 )
 ```
 
@@ -99,7 +91,7 @@ python3 <skill-dir>/scripts/safe_exec.py dispatch \
 SKILLS_II_BRIEF_EOF
 )
   codex exec -C "$empty_dir" --skip-git-repo-check -s read-only --ephemeral \
-    -c web_search="live" -c mcp_servers={} "$question" < /dev/null
+    -c web_search="live" -c mcp_servers={} -- "$question" < /dev/null
 )
 ```
 
@@ -122,7 +114,7 @@ SKILLS_II_BRIEF_EOF
 <literal follow-up>
 SKILLS_II_BRIEF_EOF
 )
-  codex exec resume <session-id> "$followup" < /dev/null
+  codex exec resume <session-id> -- "$followup" < /dev/null
 )
 ```
 

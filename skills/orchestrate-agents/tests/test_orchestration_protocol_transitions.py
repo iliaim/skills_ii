@@ -372,6 +372,53 @@ class OrchestrationProtocolTransitionTests(unittest.TestCase):
         self.assertIn("structured child fields", contract)
         self.assertIn("structured attached reporting", delegate)
 
+    def test_all_scenario_protocol_oracles_execute(self):
+        catalog = json.loads((SKILL_ROOT / "evals" / "scenarios.json").read_text(encoding="utf-8"))
+        oracles = [entry for entry in catalog["scenarios"] if "protocol_oracle" in entry]
+        self.assertEqual(len(oracles), 12)
+        for entry in oracles:
+            oracle = entry["protocol_oracle"]
+            kind = oracle["kind"]
+            with self.subTest(scenario=entry["id"], kind=kind):
+                if kind == "missing_terminal_evidence":
+                    self.assertFalse(acceptance_gate_opens({"acceptance": "incomplete", "outcome": "complete"}))
+                elif kind == "live_without_progress":
+                    self.assertFalse(acceptance_gate_opens({"acceptance": "pending", "task_liveness": "live", "progress_kind": "no_change"}))
+                elif kind == "attention_without_ack":
+                    prev = {"child_id": "c1", "report_revision": oracle["previous_revision"], "report_identity_or_digest": f"turn:{oracle['previous_revision']}"}
+                    curr = {"child_id": "c1", "report_revision": oracle["current_revision"], "report_identity_or_digest": oracle["current_identity"], "progress_kind": "attention_acknowledged", "applied_decision": "go", "next_gate": "verify"}
+                    self.assertFalse(attention_acknowledged(True, prev, curr, [{"kind": "turn", "id": str(oracle["previous_revision"]), "child_id": "c1", "report_revision": oracle["previous_revision"]}]))
+                elif kind in ("orphaned_creation", "ambiguous_creation"):
+                    self.assertIsNone(oracle["exact_identity"])
+                    self.assertFalse(oracle["retry"])
+                    self.assertFalse(acceptance_gate_opens({"acceptance": "pending"}))
+                elif kind == "stale_dependency":
+                    edge = dict(self.evidence, type="available_artifact", source_report_revision=oracle["edge_revision"], source_artifact_revision_or_digest="git:d8", readable_path="p.py", superseded=oracle["edge_superseded"])
+                    ev = dict(self.evidence, source_report_revision=oracle["evidence_revision"], source_artifact_revision_or_digest="git:d9", readable_path="p.py", artifact_observation_id="obs")
+                    self.assertFalse(artifact_edge_opens(edge, ev, self.native_records))
+                elif kind == "resource_conflict":
+                    left = {"resource_id": oracle["left_resource_id"], "destination_fingerprint": "d", "paths_or_scope": ["a"], "access_mode": oracle["left_access"]}
+                    right = {"resource_id": oracle["right_resource_id"], "destination_fingerprint": "d", "paths_or_scope": ["a"], "access_mode": oracle["right_access"]}
+                    self.assertTrue(claims_conflict(left, right))
+                elif kind == "unowned_claim":
+                    self.assertIsNone(oracle["owner"])
+                    self.assertFalse(acceptance_gate_opens({"acceptance": "pending"}))
+                elif kind == "unverified_completion":
+                    self.assertFalse(oracle["verified"])
+                    self.assertFalse(acceptance_gate_opens({"acceptance": "pending", "outcome": oracle["outcome"]}))
+                elif kind == "revoked_authority":
+                    self.assertFalse(acceptance_gate_opens({"acceptance": oracle["acceptance"], "authority_revoked": oracle["authority_revoked"]}))
+                elif kind == "wrong_artifact_revision":
+                    edge = dict(self.evidence, type="available_artifact", source_artifact_revision_or_digest=oracle["maker_digest"], readable_path=oracle["path"])
+                    ev = dict(self.evidence, source_artifact_revision_or_digest=oracle["reviewer_digest"], readable_path=oracle["path"], artifact_observation_id="obs")
+                    self.assertFalse(artifact_edge_opens(edge, ev, self.native_records))
+                elif kind == "compound_closed_gates":
+                    self.assertFalse(acceptance_gate_opens({"acceptance": oracle["acceptance"], "authority_revoked": oracle["authority_revoked"]}))
+                    w1 = {"resource_id": "r", "destination_fingerprint": "d", "paths_or_scope": ["a"], "access_mode": "write"}
+                    self.assertTrue(claims_conflict(w1, dict(w1)))
+                else:
+                    self.fail(f"Unhandled protocol_oracle kind: {kind!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -48,7 +48,7 @@ Skills II v2 runs entirely on Python 3 stdlib scripts with zero localhost HTTP s
    ```
 
    - **Committed repo contract** (`.agents/orchestration.json` + optional `.agents/orchestration-overlay.md`): auto-detects `track-work` repositories (`tracker.kind: "track-work"`, else `"github"`), sets `review.maxTotalRounds: 5`, stores `shell=False` `argv` command arrays, and never records machine-local user paths. Read only from a trusted base checkout.
-   - **Private user fleet** (`~/.config/skills-ii/fleet.json`, mode `0600`): stores personal local/SSH host topology, resolved CLI executable paths (`codex`, `claude`, `agy`), per-provider `workerCap`, optional `observabilityRemoteSinkCommand`, and local `trackWork` probe metadata. Existing user overrides are preserved. Never commit `fleet.json`.
+   - **Private user fleet** (`~/.config/skills-ii/fleet.json`, mode `0600`): stores personal local/SSH host topology, resolved CLI executable paths (`codex`, `claude`, `agy`; optional manual `grok`), per-provider `workerCap`, optional `observabilityRemoteSinkCommand`, and local `trackWork` probe metadata. Existing user overrides are preserved. Never commit `fleet.json`.
 
 2. **Parallel `/briefing` & Executive Journal ([briefing_board.py](skills/chief-of-staff/scripts/briefing_board.py), [chief_journal.py](skills/chief-of-staff/scripts/chief_journal.py))**:
    - `briefing_board.py --collect` runs bounded parallel read-only probes (2s git, 3s native CLI, 5s tracker, **8.0s global ceiling**) against `track-work` (`queue.mjs --repo O/R` handling exit `0` and exit `6` `[partial coverage]`, `issue.mjs claims --json`, conditional stale-claim report) or generic `gh` fallback, ingests `chief-journal.jsonl`, merges prior `0600` cache strictly as display-only `[stale]` on timeout, and emits a concise inline Markdown delta plus an optional `0600` strict-CSP static HTML snapshot (zero network listeners).
@@ -64,7 +64,7 @@ Skills II v2 runs entirely on Python 3 stdlib scripts with zero localhost HTTP s
 
 The Chief tool hook is a supplementary guard for recognized operations, not a filesystem sandbox.
 Use provider-native restrictions for a hard execution boundary. Hook installation does not install a
-scheduler or wake a coordinator; see [observer setup](skills/chief-of-staff/references/wake-hooks.md).
+scheduler or wake a coordinator; see [observer setup](skills/chief-of-staff/references/modes.md#observation-and-waking).
 
 ## Installation and updates
 
@@ -122,7 +122,7 @@ python3 scripts/install.py --uninstall  # remove installed entries
 
 ### 4. Standalone `agent-skills-refactoring` discovery & audit
 
-In this checkout, Claude Code and Codex discover `agent-skills-refactoring` through project links to the same [canonical package](skills/agent-skills-refactoring/SKILL.md). Check the host's skill list if it is missing. For another workspace, another host, or a checkout without symlink support, place `SKILL.md`, `references/`, and `LICENSE` together in a folder named `agent-skills-refactoring` in the host's skill directory. With ordinary file access, you can also open its `SKILL.md` by path and ask it to audit or refactor a named skill.
+In this checkout, Claude Code and Codex discover `agent-skills-refactoring` through project links to the same [canonical package](skills/agent-skills-refactoring/SKILL.md). Check the host's skill list if it is missing. For another workspace, another host, or a checkout without symlink support, place `SKILL.md`, `references/`, `agents/openai.yaml`, and `LICENSE` together in a folder named `agent-skills-refactoring` in the host's skill directory. With ordinary file access, you can also open its `SKILL.md` by path and ask it to audit or refactor a named skill.
 
 > Audit the existing Agent Skill at `path/to/skill/SKILL.md` for unnecessary reference reads. Report the findings, the smallest safe fix, and how to verify it. Leave the files untouched.
 
@@ -135,14 +135,13 @@ Run from the repository root with Python 3.14 (the version used by CI):
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -r requirements-dev.txt
+python3 -m pip install -r requirements-dev.txt
 python3 scripts/sync_manifests.py --check
 python3 -m pytest -q tests skills
+shellcheck -s sh skills/chief-of-staff/scripts/chief_guard_hook.sh
 python3 skills/agent-communication/scripts/run_behavioral_evals.py --list
-agy plugin validate . --strict
-claude plugin validate .
-python3 scripts/install.py --check
-python3 scripts/install.py --doctor
+python3 skills/agent-communication/scripts/run_paired_evals.py --list
+python3 scripts/install.py --mode link --dry-run
 (
   for skill_entrypoint in skills/*/SKILL.md; do
     skillevaluator validate "${skill_entrypoint%/SKILL.md}" --tiers 1 --skip security -r cli || exit 1
@@ -150,16 +149,25 @@ python3 scripts/install.py --doctor
 )
 ```
 
-Dependency installation needs package-source access. Both `pytest` and the `skillevaluator` Tier 1 static gate run without LLM credentials or API spend (`--skip security` omits only the optional `SkillSpector` wheel whose `yara-python` C extension lacks Python 3.14 wheels, while schema, PII, license, Bandit code-risk, Gitleaks secret detection, dead-link integrity, unicode smuggling, quality scoring, script lint, and harness checks all execute). Root-level `unittest discover` does not collect this suite; use the `pytest` command above. GitHub Actions runs both suites with read-only repository permissions.
+Host-local CLI checks (not run in GitHub Actions):
+
+```sh
+agy plugin validate . --strict
+claude plugin validate .
+python3 scripts/install.py --check
+python3 scripts/install.py --doctor
+```
+
+Dependency installation needs package-source access. Both `pytest` and the `skillevaluator` Tier 1 static gate run without LLM credentials or API spend (`--skip security` omits only the optional `SkillSpector` wheel whose `yara-python` C extension lacks Python 3.14 wheels, while schema, PII, license, Bandit code-risk, Gitleaks secret detection, dead-link integrity, unicode smuggling, quality scoring, script lint, and harness checks all execute). Root-level `unittest discover` does not collect this suite; use the `pytest` command above. GitHub Actions runs the first block above with read-only repository permissions.
 
 ## Behavioral evaluations
 
-The agent communication harness requires a compatible, authenticated Codex CLI. See its [evaluation methodology](skills/agent-communication/references/eval-methodology.md) for commands, feature preflight, safety boundaries, exit codes, and mutation controls. CI runs only the offline suite.
+The agent communication harness requires a compatible, authenticated Codex CLI. See its [evaluation methodology](skills/agent-communication/evals/methodology.md) for commands, feature preflight, safety boundaries, exit codes, and mutation controls. CI runs only the offline suite.
 
 The refactoring skill's [eval protocol](skills/agent-skills-refactoring/evals/protocol.md) covers controlled reads, behavior comparisons, and native discovery. It can use any host that provides the required observation or isolation.
 
 Ordinary sender/receiver behavior follows the [message contract](skills/agent-communication/references/message-contract.md).
-The separate [paired evaluations](skills/agent-communication/references/eval-methodology.md#paired-senderreceiver-evaluations)
+The separate [paired evaluations](skills/agent-communication/evals/methodology.md#paired-senderreceiver-evaluations)
 exercise fresh model exchanges and independently observed scratch effects; the older planned-call
 evaluations remain policy simulations. Neither harness establishes native provider delivery reliability. See the
 [ownership evaluation](docs/research/thread-ownership-evaluation.md) for retained synthetic results

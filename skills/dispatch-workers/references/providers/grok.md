@@ -26,7 +26,7 @@ When a task requires privileges or consoles unavailable on local worker hosts (e
 
 When `~/.config/skills-ii/fleet.json` or `.agents/orchestration.json` enables direct `grok` CLI execution:
 
-- **Prefer [safe_exec.py](../../scripts/safe_exec.py)** (strictly non-Chief; exits `2` if `SKILLS_II_ROLE=chief`), which validates `fleet.json`, scrubs all 8 metered/role env vars (including `XAI_API_KEY` and `SKILLS_II_ROLE`), and delivers briefs with `shell=False` and zero shell expansion:
+- **Prefer [safe_exec.py](../../scripts/safe_exec.py)** (`<skill-dir>` = directory containing `dispatch-workers/SKILL.md`; strictly non-Chief, exits `2` if `SKILLS_II_ROLE=chief`), which validates `fleet.json`, scrubs metered/role env vars (including `XAI_API_KEY` and `SKILLS_II_ROLE`), and delivers briefs with `shell=False`:
 
 ```sh
 python3 <skill-dir>/scripts/safe_exec.py dispatch \

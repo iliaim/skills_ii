@@ -1,81 +1,71 @@
 # Mode: `repo-queue`
 
-Repo-queue mechanics for `.agents/orchestration.json` (`"mode": "repo-queue"` or `"auto"` with an issue/PR queue, including native `track-work` integration with generic `gh` fallback). Shared tick, decision-rights, maker-checker, delivery, and recovery invariants live in [SKILL.md](../../SKILL.md); validate trusted base-checkout configuration via [scripts/gate_check.py](../../scripts/gate_check.py).
+Repo-queue mechanics for `.agents/orchestration.json` (`"mode": "repo-queue"` or `"auto"` with an issue/PR queue, native `track-work` or generic `gh` fallback). Core invariants live in [SKILL.md](../../SKILL.md). `<skill-dir>` is the directory containing `orchestrate-agents/SKILL.md`.
 
 ## 1. Queue admission, trusted config, and `track-work` custody
 
-1. **Blob-safe trusted config**: Run `python3 <skill-dir>/scripts/gate_check.py config --repo-root <repo> --base-ref main` to read `.agents/orchestration.json` from the base-ref git blob (asserting mode `100644`/`100755`, rejecting `120000` git symlinks and uncommitted command arrays). Never execute commands read from an unmerged PR head.
+1. **Blob-safe trusted config**: Run `python3 <skill-dir>/scripts/gate_check.py config --repo-root <repo> --base-ref main` to read `.agents/orchestration.json` from the base-ref git blob (rejecting `120000` symlinks and uncommitted command arrays). Never execute commands from an unmerged PR head.
 2. **Discover & rank**:
-   - In `track-work` repos (`tracker.kind == "track-work"`): run `node <skillDir>/scripts/queue.mjs --repo <O/R>` (exact 2 args; **fail closed on exit `6`** partial/unknown coverage for admission or closeout, and surface `[partial coverage]` visibly on read) and `issue.mjs claims --json --repo <O/R>`.
-   - In generic `github` repos: run `tracker.readyCommand` (`argv`, `shell=False`) or `gh issue list` within declared scope.
-   - Rank ready issues by priority and parent-chain alignment with `direction.anchorIssue`.
-3. **Base premise check**: Inspect `git log` and base files to skip or close issues already resolved or duplicated by an open PR.
-4. **Single-writer claim & `track-work` exit codes**:
-   - Run `tracker.claimCommand` / `issue.mjs claim <N>` before spawning a worker (supporting `--owner-file` custody verification and `--release-only` when acquiring a protected claim requiring `--owner-file` for release; release custody without closing via `issue.mjs log <N> handoff "<text>" --claim-token <T> --state ready`); serialize overlapping writers per code area or shared resource.
-   - Respect `track-work` exit codes strictly:
-     - **`4`** (claim lost / already held) -> hold/skip immediately; never launch a duplicate writer.
-     - **`6`** (incomplete proof or partial coverage) -> fail closed on admission or close; surface visibly on read.
-     - **`7`** (claim ownership unconfirmed) -> do **NOT** retry blindly; reconcile read-only first.
-     - **`8`** (mutation outcome ambiguous or partial) -> reconcile read-only before any retry.
-5. **Stateless 2-pool headroom placement & start-not-forward**: Check per-provider `workerCap` in `~/.config/skills-ii/fleet.json` and recent `429` backoffs in `chief-journal.jsonl`. Reserve **1 fast-lane slot** for cold reviews and repair passes whenever reviewable PRs or repairs are queued, allocate remaining slots to new makers, and throttle concurrency to `1` during active `429` backoff or degraded host headroom. Act directly within authority or launch one eligible worker via `dispatch-workers` and keep the exact run receipt; a routing label is not an executor.
+   - `track-work`: `node <skillDir>/scripts/queue.mjs --repo <O/R>` (exact 2 args; fail closed on exit `6` for admission/close, surface `[partial coverage]` on read) and `issue.mjs claims --json --repo <O/R>`.
+   - Generic `github`: `tracker.readyCommand` (`argv`, `shell=False`) or `gh issue list` in scope.
+   - Rank by priority and parent-chain alignment with `direction.anchorIssue`.
+3. **Base premise check**: Inspect `git log` and base files to skip/close already-resolved or duplicated issues.
+4. **Single-writer claim & exit codes**: Claim before worktree creation via `tracker.claimCommand` / `issue.mjs claim <N>` (supports `--owner-file` and `--release-only`; release without closing via `issue.mjs log <N> handoff "<text>" --claim-token <T> --state ready`). Serialize overlapping writers:
+   - **`4`** (already held / claim lost) -> hold/skip; never launch a duplicate writer.
+   - **`6`** (incomplete proof / partial coverage) -> fail closed on admission or close; surface visibly on read.
+   - **`7`** (ownership unconfirmed) -> reconcile read-only before retrying.
+   - **`8`** (ambiguous/partial mutation) -> reconcile read-only before retrying.
+5. **2-pool headroom**: Read `workerCap` from `~/.config/skills-ii/fleet.json` and `429` backoffs from `chief-journal.jsonl`; reserve 1 fast-lane slot for reviews/repairs when queued and throttle to `1` during `429` backoff or degraded headroom. Act directly or launch via `dispatch-workers` and retain the receipt (routing labels are not executors).
 
-## 2. Active waits, verified external observation, and `Waiting:` format
+## 2. Waits, observation, and `Waiting:` format
 
-- Keep the parent active with supported bounded waits while it owns the results; never run `sleep` loops or tight `gh pr view` polling inside a turn. Before ending with pending work, verify a named authorized scheduler/controller owns the exact issue/PR/task scope, next trigger/check, and terminal stop, or explicitly transfer ownership/report observation suspended.
-- In `repo-queue` issue bodies and comments, write `Waiting:` and `Review by: <UTC>` on **separate lines** (or a structured `<!-- track-work:wait ... -->` block) so `track-work`'s `eligibility-core.mjs` parses `reviewBy` and computes `reviewDue` accurately (note: a `Waiting:` note does not schedule a check):
+Keep the parent active with bounded waits (no `sleep` loops or tight `gh pr view` polling). End with pending work only with a verified named observer or explicit ownership transfer. Write `Waiting:` and `Review by: <UTC>` on **separate lines** (or `<!-- track-work:wait ... -->`) for `track-work` parsing (note: not a scheduler):
 
 ```markdown
 Waiting: <who> | ends when <condition>
 Review by: <YYYY-MM-DD or ISO-8601 UTC>
 ```
 
-- When an existing observer supports conditional requests, pass HTTP `ETag` / `If-None-Match` headers (or event payloads) to reduce redundant retrieval; do not assume a quota or wake-up guarantee.
-- **Signal-first stall detection**: Check live processes (`ps`), active `git push` / CI workflow runs, transcript `turn_state` (`inspect_jsonl.py --tail-bytes`), and repeated identical tool-error loops before treating a quiet worker as stalled or hung (`15m` / `60m` windows act only as backstops after live signals confirm zero active progress).
+Pass HTTP `ETag` / `If-None-Match` when supported. Check live signals (`ps`, `git push`/CI, `inspect_jsonl.py --tail-bytes`, repeated tool-error loops) before treating silence as a stall (`15m`/`60m` are backstops only).
 
-## 3. PR linking, canonical verdict, `git range-diff`, and monotonic convergence
+## 3. PR linking, canonical verdict, `git range-diff`, and convergence
 
-1. **PR issue links (`Refs #N`, NEVER `Closes #N`)**: Every PR description MUST link its issue with `Refs #N` — **never** `Closes #N`, `Fixes #N`, or `Resolves #N` — so GitHub does not auto-close the issue before post-merge verification completes.
-2. **Canonical cold-reviewer verdict via `gh pr comment` (`#issuecomment-`)**: When cold review is required by [the proportionate review rule](../../SKILL.md#3a-maker-and-checker), launch cold reviewers via `dispatch-workers` under profile `R0` (default), `R0+split` (Tier-2 empty-dir lookup), or `R0-runtime` (**`R1-curated` is FORBIDDEN in unattended `repo-queue` loops**). Post the verdict on the PR as an issue comment (`gh pr comment <pr>`) producing an `#issuecomment-<id>` URL with exact format:
+1. **PR issue links**: Always `Refs #N` — **never** `Closes #N`, `Fixes #N`, or `Resolves #N` — so issues close only after post-merge verification.
+2. **Canonical cold-reviewer verdict (`gh pr comment` -> `#issuecomment-`)**: Launch via `dispatch-workers` under [cold-review.md](../../../dispatch-workers/references/cold-review.md) (`R1-curated` forbidden unattended). Post:
    ```text
    Checker verdict (<session>, head <sha>, profile <R0|R0+split|R0-runtime|R1-curated>): APPROVE|CHANGES REQUIRED
    ```
-3. **Repair delta audit**: On `CHANGES REQUIRED`, send only unmet findings to the maker on the same branch; on re-review, pass:
-   `git range-diff <base>..<prior-head> <base>..<head>`
-   so the checker verifies the repaired exact revision, relevant criteria, and scope drift. The delta focuses the review; it does not waive regressions or cumulative acceptance.
-4. **Policy trigger**: Run `review.policyCommand` (if configured) on the PR diff; any match requires an extra fresh cold review (`APPROVE`) at the exact `<approved-sha>`.
-5. **Monotonic convergence & hard backstop**: Evaluate repair rounds mechanically via [scripts/gate_check.py](../../scripts/gate_check.py) (`gate_check.py convergence`). Continue only when blocking findings strictly decrease (`B_k < B_{k-1}`), `regressedCount == 0`, `newOutOfScopeBlockingCount == 0`, failing tests do not increase, and round `< review.maxTotalRounds` (default `5`; `review.maxRepairRounds` remains supported for legacy configs). On non-convergence or ceiling, stop looping: run at most one advisory challenge using a pre-authorized adjudicator or a current-response read-only subagent—never create an unauthorized adjudicator task—or escalate via `Decide:`.
+3. **Repair delta**: On `CHANGES REQUIRED`, send unmet findings to the same maker branch and re-review with `git range-diff <base>..<prior-head> <base>..<head>` (focuses review without waiving regressions or cumulative criteria).
+4. **Policy trigger**: Run `review.policyCommand` if configured; any match requires an extra fresh cold `APPROVE` at `<approved-sha>`.
+5. **Monotonic convergence**: Run `gate_check.py convergence` with JSON `{"maxTotalRounds":5,"rounds":[{"round":1,"blockingCount":0,"regressedCount":0,"newOutOfScopeBlockingCount":0,"failingTestsCount":0}]}` (strict sequential `round: 1..k`; `k == maxTotalRounds` approves only when all counts are `0` and no prior round violated convergence). Continue only while `B_k < B_{k-1}` (or `blockingCount == 0` with strictly decreasing `failingTestsCount`), `regressedCount == 0`, `newOutOfScopeBlockingCount == 0`, failing tests do not increase, and round `< review.maxTotalRounds` (default `5`; legacy `maxRepairRounds` used as fallback when `maxTotalRounds` is omitted). On non-convergence or ceiling, run at most one advisory challenge (pre-authorized adjudicator or current-response read-only subagent; never create an unauthorized adjudicator task) or escalate via `Decide:`.
 
 ## 4. Exact-SHA merge and 5-point unattended gate
 
-Run `gate_check.py config --repo-root <repo> --base-ref main --pr-base main --pr-head <pr-head> --expected-head-sha <approved-sha>` to confirm exact HEAD SHA parity and verify zero protected owner-reserved paths were touched (`.claude-plugin/`, `.codex-plugin/`, `.agents/plugins/`, `.github/workflows/`, `.agents/orchestration*`, `.agents/hooks.json`, `hooks.json`, `plugin.json`, `skills/chief-of-staff/scripts/chief_guard*`).
+Run `gate_check.py config --repo-root <repo> --base-ref main --pr-base main --pr-head <pr-head> --expected-head-sha <approved-sha>`. Merge only with integration authority when required verdicts match `<approved-sha>`, CI is green with zero conflicts, `headShaMatches: true`, `ownerReservedTouched: false`, and no `Decide:` / `needs:owner` gate is open.
 
-Merge only with integration authority when parent verification and required reviews (`Checker verdict (<session>, head <sha>, profile <R0|R0+split|R0-runtime>): APPROVE` and any `review.policyCommand` extra review) match the current PR head `<approved-sha>`, required CI checks are green with zero conflicts, `gate_check.py config` reports `headShaMatches: true` and `ownerReservedTouched: false`, and no `Decide:` / `needs:owner` gate is open. A changed head invalidates affected verification/review evidence.
-
-For unattended auto-merge (no interactive human turn confirmation), **all 5 safety gates** must also hold:
-1. `merge.autoMergeEnvFlag` is configured and explicitly truthy in the trusted runtime environment;
+Unattended auto-merge additionally requires **all 5 gates**:
+1. `merge.autoMergeEnvFlag` configured and truthy in the trusted runtime environment;
 2. `merge.matchHeadCommit` is `true` and `--match-head-commit <approved-sha>` is passed;
-3. `merge.strategy` (default `--merge`) is honored without silent squash/rebase overrides;
-4. the diff touches zero owner-reserved categories (`gate_check.py config` confirms `ownerReservedTouched: false` and `autoMergeAllowed: true`, failing closed on any git error); and
-5. `merge.publishCommand` / post-deploy smoke verification is ready to observe.
-
-Execute the merge using the configured `<merge.strategy>` (default `--merge`) with exact-SHA protection:
+3. `merge.strategy` (default `--merge`) honored without silent overrides;
+4. zero owner-reserved paths touched (`ownerReservedTouched: false` and `autoMergeAllowed: true`, failing closed on git errors; `gate_check.py` covers built-in harness/plugin/workflow/guard/script protected paths, while repo-specific protected paths in `.agents/orchestration-overlay.md` require `review.policyCommand` or diff inspection);
+5. `merge.publishCommand` / post-deploy smoke verification ready to observe.
 
 ```bash
-gh pr merge <pr-number> <merge.strategy> --match-head-commit <approved-sha>   # default strategy: --merge
+gh pr merge <pr-number> <merge.strategy> --match-head-commit <approved-sha>
 ```
 
-If base advanced or conflict resolution changes the candidate, return the repair to the maker and verify the new combined revision; refresh any required cold review on its exact `<approved-sha>` before merging.
+If base advances or conflicts change the candidate, return to the maker and refresh verification/review on the new `<approved-sha>` (starting a fresh `round: 1` convergence record for the new candidate SHA).
 
 ## 5. Issue escalation, relaunch budgets, and post-merge verified closeout
 
-- **4-way `Decide:` escalation**: Frame options, trade-offs, and one recommended default via `ask-smart-questions`. In `track-work` repos, open the decision issue with `issue.mjs new decide "<title>" --body-file F`, block the affected issue via `issue.mjs link <N> --blocked-by <D>`, post separate `Waiting:` and `Review by: <UTC>` lines, and record verified owner decisions with `issue.mjs answer <D> --read-as "<decision>" (--said "<quote>" --from "<where>" | --source <url>)`. In generic `github` repos, post `Decide:` options (apply `needs:owner`) with separate `Waiting:` and `Review by: <UTC>` lines and accept `ANSWER:` comments only after API verification of a trusted human owner and a match to the exact stream decision/scope/revision per [SKILL.md#2-decision-rights](../../SKILL.md#2-decision-rights); retain and reuse that provenance without granting new Chief-owned decisions.
-- **Error-class-aware relaunch guard**: Interruption, claim transfer, and clean-branch relaunch apply only when explicitly authorized by trusted base-checkout `.agents/orchestration.json` policy and **after proving the prior worker is stopped/terminated** (zero concurrent-writer risk):
+- **4-way `Decide:` escalation**: Frame options, trade-offs, and one recommended default via `ask-smart-questions`. In `track-work`, run `issue.mjs new decide "<title>" --body-file F`, `issue.mjs link <N> --blocked-by <D>`, post separate `Waiting:` / `Review by:` lines, and persist verified answers via `issue.mjs answer <D> --read-as "<decision>" (--said "<quote>" --from "<where>" | --source <url>)`. In generic `github` repos, post `Decide:` (`needs:owner`) and accept `ANSWER:` comments only after API-verifying a trusted human owner matching the exact decision/scope/revision per [SKILL.md §2](../../SKILL.md#2-decision-rights).
+- **Error-class relaunch guard** (only under trusted base `.agents/orchestration.json` policy and **after proving the prior worker is stopped/terminated**):
   - `transient` (`429`, network blip, host reboot): up to `3` attempts with bounded exponential backoff + provider failover (logged to `chief-journal.jsonl`).
-  - `design_drift` / repeated identical failure signature: stop after `1` failed repair or `2` identical signatures -> require `agent-session-investigation` forensics before relaunch.
-  - `permission` / `spec_ambiguous`: `0` blind retries -> immediately park and escalate via `Decide:`.
-  - Hard safety rail: max `4` total relaunches per issue per 7 days without a materially new fact or verified owner answer.
+  - `design_drift` / repeated identical failure signature: stop after `1` failed repair or `2` identical signatures -> `agent-session-investigation` forensics first.
+  - `permission` / `spec_ambiguous`: `0` blind retries -> park and escalate via `Decide:`.
+  - Hard rail: max `4` total relaunches per issue per 7 days without a materially new fact or verified owner answer.
 - **Post-merge verified closeout**:
-  1. Confirm the merge commit on base (and observe `merge.publishCommand` / post-deploy smoke check if configured).
-  2. In `track-work` repos: run `issue.mjs log <N> verified "<summary linking merged PR URL + #issuecomment- verdict URL>"` followed by `issue.mjs close <N> --done "<text>"` (or `--deferred-to <M>` when follow-up verification is explicitly deferred).
-  3. In generic `github` repos: run `tracker.closeCommand` or close the issue with the merge SHA and verification proof.
-  4. Retire the maker session and remove its temporary worktree/branch only under separately granted lifecycle authority and the owning cleanup procedure (using `issue.mjs log <N> handoff "<text>" --claim-token <T> --state ready` if releasing custody without closing).
+  1. Confirm merge commit on base (and observe `merge.publishCommand` / smoke check if configured).
+  2. `track-work`: `issue.mjs log <N> verified "<PR URL + #issuecomment- verdict URL>"`, then `issue.mjs close <N> --done "<text>"` (or `--deferred-to <M>`).
+  3. Generic `github`: run `tracker.closeCommand` or close with merge SHA and verification proof.
+  4. Retire session/worktree only under separate lifecycle authority (use `issue.mjs log <N> handoff "<text>" --claim-token <T> --state ready` to release without closing).

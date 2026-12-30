@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import posixpath
 import re
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX
+    pwd = None  # type: ignore[assignment]
 import secrets
 import stat
 import sys
@@ -72,9 +77,9 @@ RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
         r"\1: [REDACTED]",
     ),
     (
-        ("bearer",),
-        re.compile(r"(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,}"),
-        "Bearer [REDACTED]",
+        ("bearer", "basic"),
+        re.compile(r"(?i)\b(bearer|basic)[ \t]+[A-Za-z0-9._~+/=-]{8,}"),
+        r"\1 [REDACTED]",
     ),
     (
         ("://",),
@@ -92,6 +97,17 @@ PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
 _DARWIN_SYSTEM_SYMLINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})  # nosec B108
 
 
+def _sys_home() -> str:
+    if pwd is not None:
+        try:
+            pw = pwd.getpwuid(os.getuid()).pw_dir
+            if isinstance(pw, str) and pw and "\x00" not in pw and ".." not in pw.replace("\\", "/").split("/") and pw.startswith("/"):
+                return _norm_path(pw).rstrip("/") or "/"
+        except (KeyError, OSError):
+            pass
+    return ""
+
+
 def _protected_root_dirs() -> frozenset[Path]:
     roots = {
         Path("/"),
@@ -105,12 +121,15 @@ def _protected_root_dirs() -> frozenset[Path]:
         Path("/Users"),
         Path("/home"),
     }
-    home = Path.home()
-    roots.add(Path(os.path.abspath(os.fspath(home))))
-    try:
-        roots.add(home.resolve())
-    except OSError:
-        pass
+    for home_str in (_validated_home(), _sys_home()):
+        if not home_str:
+            continue
+        home = Path(home_str)
+        roots.add(Path(os.path.abspath(os.fspath(home))))
+        try:
+            roots.add(home.resolve())
+        except OSError:
+            pass
     return frozenset(roots)
 
 
@@ -118,7 +137,7 @@ _PEM_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----")
 _PEM_BODY_CHARS_RE = re.compile(r"[A-Za-z0-9+/=\r\n \t:,-]*")
 _PEM_FOOTER_RE = re.compile(r"-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----")
 _PEM_MAX_BODY_CHARS = 16384
-_INLINE_JSON_KEY_RE = re.compile(rf'(?i)("(?:{_INLINE_JSON_KEYS_ALT})"\s*:\s*)"')
+_INLINE_JSON_KEY_RE = re.compile(rf'(?i)(\\?"(?:{_INLINE_JSON_KEYS_ALT})\\?"\s*:\s*)(\\?")')
 _INLINE_JSON_MAX_CHARS = 16384
 
 
@@ -148,8 +167,11 @@ def _scrub_pem_blocks(text: str) -> str:
             body_match = _PEM_BODY_CHARS_RE.match(text, body_end, stop)
             if body_match is not None:
                 body_end = body_match.end()
-            if body_end + 1 < stop and text[body_end] == "\\" and text[body_end + 1] in ("r", "n"):
-                body_end += 2
+            k = body_end
+            while k < stop and text[k] == "\\":
+                k += 1
+            if k > body_end and k < stop and text[k] in ("r", "n"):
+                body_end = k + 1
             else:
                 break
         footer_match = _PEM_FOOTER_RE.match(text, body_end)
@@ -172,6 +194,8 @@ def _scrub_inline_json(text: str) -> str:
             parts.append(text[pos:])
             break
         parts.append(text[pos:match.end()])
+        opener = match.group(2)
+        is_escaped = opener == '\\"'
         scan = match.end()
         limit = min(length, scan + _INLINE_JSON_MAX_CHARS)
         close_idx = -1
@@ -184,12 +208,12 @@ def _scrub_inline_json(text: str) -> str:
             while check >= match.end() and text[check] == "\\":
                 backslashes += 1
                 check -= 1
-            if backslashes % 2 == 0:
+            if (is_escaped and backslashes % 4 == 1) or (not is_escaped and backslashes % 2 == 0):
                 close_idx = quote_idx
                 break
             scan = quote_idx + 1
         if close_idx != -1:
-            parts.append('[REDACTED]"')
+            parts.append(f"[REDACTED]{opener}")
             pos = close_idx + 1
         else:
             pos = match.end()
@@ -230,10 +254,30 @@ def scrub_data(value: Any) -> Any:
     return value
 
 
+def _norm_path(path_text: str) -> str:
+    norm = posixpath.normpath(path_text.replace("\\", "/"))
+    return "/" + norm.lstrip("/") if norm.startswith("//") else norm
+
+
+def _validated_home() -> str:
+    raw = os.environ.get("HOME", "").strip()
+    if raw and "\x00" not in raw and ".." not in raw.replace("\\", "/").split("/") and raw.startswith("/"):
+        return _norm_path(raw).rstrip("/") or "/"
+    return _sys_home() or "/"
+
+
 def _absolute_lexical_path(path: Path) -> Path:
-    if ".." in path.parts:
-        raise ValueError(f"Refusing parent traversal '..' in path: {path}")
-    return Path(os.path.abspath(os.fspath(path)))
+    raw = os.fspath(path)
+    if "\x00" in raw or ".." in raw.replace("\\", "/").split("/"):
+        raise ValueError(f"Refusing parent traversal/NUL in path: {path}")
+    if raw.startswith("~") and not (raw == "~" or raw.startswith("~/")):
+        raise ValueError(f"Refusing unsupported tilde user expansion in path: {path}")
+    if raw == "~" or raw.startswith("~/"):
+        home = _validated_home()
+        expanded = home if raw == "~" else f"{home.rstrip('/')}/{raw[2:]}"
+    else:
+        expanded = raw
+    return Path(os.path.abspath(expanded))
 
 
 def ensure_directory_no_symlinks(directory: Path, *, mode: int = 0o700, chmod_existing: bool = True) -> Path:

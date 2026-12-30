@@ -126,11 +126,11 @@ catalog, scenario, or mutation JSON is also a path-specific harness error.
    message in the synthetic fixture and require exact equality on every native or CLI contact route so contradictory padding cannot pass.
 6. Add a failing unit contract before extending the runner DSL.
 7. For a regression guard, add a declarative mutation and observe the named red failure before the current skill's green result.
-8. Run Skill Creator's package validator and obtain a cold read-only review for changes to safety or lifecycle boundaries.
+8. Run the CI-enforced `skillevaluator validate` Tier 1 gate and `python3 -m pytest -q tests skills`, and obtain a cold read-only review for changes to safety or lifecycle boundaries.
 
 ## Paired sender/receiver evaluations
 
-The separate `scripts/run_paired_evals.py` runner exercises the [ordinary-message contract](message-contract.md). Fresh ephemeral model invocations process
+The separate `scripts/run_paired_evals.py` runner exercises the [ordinary-message contract](../references/message-contract.md). Fresh ephemeral model invocations process
 sender and receiver contexts. They use the existing runner's feature preflight, disabled tool surfaces, read-only sandbox, ignored config/rules, strict schema
 and JSON event audit. The older planned-call runner and its isolation boundary are unchanged.
 
@@ -235,7 +235,7 @@ unrelated task or infer creation authority from a missing test result. Follow th
 
 Use one harmless scratch action with a unique action ID, revision and nonce, a designated scratch output, and an agreed observation deadline. Capture the
 receiver's action-bound disposition and independently read back the resulting bytes or other required evidence. Apply the [message contract's bounded
-observation](message-contract.md#bound-the-observation-before-sending): queue acceptance proves delivery to the transport only. Confirm receiver receipt and
+observation](../references/message-contract.md#bound-the-observation-before-sending): queue acceptance proves delivery to the transport only. Confirm receiver receipt and
 disposition from the exact native record. An absent response at the deadline stays pending. Do not resend or resume to make the check pass. Record the tested
 provider/route and observed result; one successful live-subagent check does not establish persisted-queue behavior or general delivery reliability. Missing
 test-target authority or observation capability is an explicit verification limit, not a failed delivery.

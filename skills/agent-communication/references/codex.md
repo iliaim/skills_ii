@@ -2,22 +2,7 @@
 
 Read this reference when the recipient is a Codex or ChatGPT task: to find, read, message or continue it. Routes are keyed by the recipient; the sender can be
 any runtime that fits the route it uses. For local rollout paths and filesystem/database freshness diagnostics, also read
-[codex-local-transcripts.md](codex-local-transcripts.md). Route every request for a new user-visible task to `dispatch-workers`.
-
-Observations marked "observed 2026-11-11" were measured once on one macOS host with Claude Code 2.1.322 and codex-cli 0.167.1. They are dated test results, not
-guarantees; re-check them on the installed version.
-
-## Contents
-
-- [One app surface, multiple backing kinds](#one-app-surface-multiple-backing-kinds)
-- [Find and read an existing task](#find-and-read-an-existing-task)
-- [Message the task](#message-the-task)
-- [Continue an idle persisted session](#continue-an-idle-persisted-session)
-- [Provider-specific exact setup recovery](#provider-specific-exact-setup-recovery)
-- [Current-task subagents](#current-task-subagents)
-- [Route new-task requests](#route-new-task-requests)
-- [App-server and controller routes](#app-server-and-controller-routes)
-- [Lifecycle and cost](#lifecycle-and-cost)
+[codex-local-transcripts.md](codex-local-transcripts.md). For live current-task subagents, read [codex-subagents.md](codex-subagents.md). Route every request for a new user-visible task to `dispatch-workers`. Version-specific CLI observations are not guarantees; re-check installed `--help`.
 
 ## One app surface, multiple backing kinds
 
@@ -56,33 +41,9 @@ When coordinating tool responses, parse `read_thread` in the host function and r
 fields. `includeOutputs: false` and `maxOutputCharsPerItem` do not cap an entire turn array, which can still contain large command, tool, or reasoning metadata;
 never dump the raw provider record. Prefer bounded `wait_threads` when it answers the observation need.
 
-For authorization checks, start with one turn when the supplied human message is in the current turn. Keep the parsed response in the host runtime before
-emitting a projection. Reformatting output or correcting a field lookup uses that retained response, not another provider read. Inspect other relevant user
-items already returned there before fetching history; paginate only for evidence that is actually absent. Tool discovery should select exact needed tool names,
-not print every tool whose description mentions tasks or messages.
+For authorization checks, start with one turn when the human message is in the current turn. Retain the parsed response in host runtime memory before emitting a projection; reformat or fix lookups against that retained copy rather than issuing a second read, and paginate only for absent or truncated evidence. Select exact needed tool names during discovery rather than printing broad tool catalogs.
 
-For example, in `functions.exec` with the current native result shape (replace the uppercase values with observed IDs; inspect live tool descriptions for
-version changes):
-
-```js
-const raw = await tools.mcp__codex_app__read_thread({
-  threadId: THREAD_ID, hostId: HOST_ID, turnLimit: 1, includeOutputs: false
-});
-if (raw.isError) throw new Error("Native authority read failed");
-const doc = raw.structuredContent ?? JSON.parse(raw.content.find(b => b.type === "text").text);
-store("authority-observation", doc); // retain in this task's host runtime for reparsing
-const turn = doc.turns.find(t => t.id === HUMAN_TURN_ID);
-const item = turn?.items.find(i => i.type === "userMessage" && i.id === HUMAN_ITEM_ID);
-text({
-  thread: {id: doc.thread.id, hostId: doc.thread.hostId, kind: doc.thread.kind},
-  turn_id: turn?.id, item_id: item?.id,
-  human_text: item?.content.filter(b => b.type === "text").map(b => b.text).join("\n"),
-  found: Boolean(item), page: item ? undefined : doc.page
-});
-```
-
-If a lookup was wrong, use `load("authority-observation")` to correct it locally. This retained observation is not a permanent authorization cache: the
-ordinary-message contract governs permission reuse, changed scope, conflicting evidence and revocation.
+This retained observation is not a permanent authorization cache: the ordinary-message contract governs permission reuse, changed scope, conflicting evidence, and revocation.
 
 If neither a direct exact-ID read nor bounded discovery resolves an exact task, report `contact-unavailable` with the native failure evidence. Do not create,
 fork, resume, or hand off a replacement.
@@ -105,8 +66,7 @@ with a shell uses `codex queue`. Open the message with the [label line](message-
    unchanged state. When a governing `orchestrate-agents` run supplies the real exact identity, return supported observation or continuation evidence to it;
    that coordinator—not this operation—owns graph transitions, acceptance, and integration.
 
-The answer comes back through `wait_threads` or `read_thread`, else the place the request named. For a live current-task subagent, see [Current-task
-subagents](#current-task-subagents).
+The answer comes back through `wait_threads` or `read_thread`, else the place the request named. For a live current-task subagent, see [codex-subagents.md](codex-subagents.md).
 
 ### From any other sender with a shell: `codex queue`
 
@@ -164,25 +124,13 @@ Some CLI versions offer `codex queue --resume`. It adds a new message and then t
 command still exits successfully. Keep ordinary sends on the send-only route above and reconcile pending entries read-only. Any intentional continuation
 requires the separate authority and idle-writer evidence under [Continue an idle persisted session](#continue-an-idle-persisted-session).
 
-Queue acceptance does not establish that an unloaded receiver will start. In a bounded local check, the CLI accepted a request while the exact native receiver
-remained `notLoaded`; `wait_threads` returned `inactiveStatus` and an older completed turn. Keep the new action pending until its own incoming record,
-disposition and result are observed. Do not count that older completion or the waiter's early return as the new action's outcome. If unchanged inactive results
-return immediately, back off within the observation bound instead of looping. When re-establishing observation, pass the saved target and its cursor. In this
-test, cursor reuse is parent-recorded because the resumed call arguments were not retained. This is read-only reconciliation, not another send, a receiver
-resume or proof of restart recovery. In the same check, a separate authorized app-native request coincided with activation and a turn that first processed the
-older queued action; the captures do not establish activation causality. Correlate each incoming record and result to its own action; activity after a new send
-need not belong to that send. This is local observed behavior, not a universal wake-up guarantee or permission to send a nudge for an outstanding request.
+Queue acceptance does not prove an unloaded receiver will start (`wait_threads` may return `inactiveStatus` and an older completed turn while `notLoaded`). Keep the new action pending until its own incoming record, disposition, and result appear; back off within the observation bound rather than looping, and reuse the saved target and cursor when re-establishing read-only observation. Later thread activity may belong to a different request, so correlate each incoming record and result to its own action.
 
 For a pending `codex queue` message, reconcile read-only. Do not use `send_message_to_thread` for a status nudge, a cue to
 process the queued action, or a reworded request; each would be another delivery. The live-task subagent trigger procedure
 does not apply to this route.
 
-Observed 2026-11-11 (same host): `codex queue --thread <exact-id> --message "<text>"` with `CODEX_HOME` set to the state root that owns the rollout printed
-`Queued message <id> for thread <id>.` To an idle, loaded interactive Codex TUI thread on the same host, the thread started a new turn on it within seconds. To
-a finished `codex exec` session the message was accepted but not processed until that session was next resumed; 9 s later the resume turn consumed it first.
-
-These desktop observations record transport behavior only: they grant no message, resume, or
-lifecycle authority.
+Note: `codex queue` wakes an idle loaded interactive TUI thread, whereas on a finished `codex exec` session the queued message waits until that session is next resumed. These transport behaviors grant no message, resume, or lifecycle authority.
 
 The answer comes back through the place the request named, else the rollout ([transcripts](codex-local-transcripts.md#read-the-answer-to-a-message-you-sent)).
 
@@ -195,85 +143,19 @@ rollout.
 
 Forking copies completed history into a new task; it is neither fresh task creation nor owner contact. Use it only when the user explicitly asks to fork.
 
-Observed 2026-11-11: `codex exec resume --skip-git-repo-check <exact-id> "<text>"` started a new turn in an idle persisted session and printed the reply on
-stdout (observed reply `ACK xs-B2`). The resumed turn kept the session's original sandbox mode. This is intentional continuation, not messaging, so the idle,
-persisted and not-an-active-writer rules above apply.
+`codex exec resume --skip-git-repo-check <exact-id> "<text>"` runs an intentional continuation turn preserving the session's original sandbox mode; the idle, persisted, non-active-writer rules above still apply.
 
 ## Provider-specific exact setup recovery
 
 A `clientThreadId` is never an operable task ID. Do not pass it to task tools, title-match a task, retry creation, or treat a bounded task listing as proof that
 no task exists.
 
-The handle itself is the runtime's setup correlation. Do not create a second caller token. The resolution and native-confirmation rules live in [the Codex dispatch reference](../../dispatch-workers/references/providers/codex.md#automatic-exact-handle-setup-resolution); this section only identifies the local
-provider-specific binding source used when the runtime resolver is unavailable.
+The handle itself is the runtime's setup correlation (never create a second caller token). The 4-step correlation checks and native-confirmation rules live in [the Codex dispatch reference](../../dispatch-workers/references/providers/codex.md#automatic-exact-handle-setup-resolution). When no runtime resolver is exposed, local Codex desktop state may record an internal lead under `<CODEX_HOME>/.codex-global-state.json` (`client-thread-bindings-v1`, mapping `clientThreadId` -> `local:<uuid>` -> `threadId`). Treat it as undocumented read-only implementation state: read only the exact handle's entry, never dump or edit the file, preserve both `clientThreadId` and `threadId`, and require all 4 checks (including native `read_thread` with `threadId` and `hostId`) before calling `send_message_to_thread`, `wait_threads`, or other exact-ID operations.
 
-For every setup-only result, an internal local desktop-state/cache record may be inspected automatically as a narrowly scoped correlation lead when the local
-Codex surface is available. It is undocumented implementation state, can be stale or version-specific, and is not a message route or provider authority. Read
-only the exact setup handle's field; never dump, copy, or alter the cache.
+If the binding is absent, duplicated, stale, or cannot be corroborated after the bounded automatic attempt, return `queued/unmonitorable` with the evidence. Use `indeterminate` only when a side effect may exist with no exact reconciliation route, and `contact-unavailable` only after an exact task identity exists but its native contact route is unavailable. Never retry creation, fall back to title/path/list/transcript search, or replace the task. A later resume of the exact pending entry repeats this bounded lookup automatically without requiring a user diagnosis request.
 
-Treat a candidate UUID as usable only when all of these hold:
-
-1. the exact setup ID maps to exactly one candidate UUID for the same host and independently observable live provider/app identity; if account or app-instance
-   identity cannot be checked, stop;
-2. its record timestamp is within the original creation window;
-3. native `read_thread` on that UUID succeeds; and
-4. the native record corroborates the original creation request's kind, host, destination/project, and creation time; a worktree-bound request also requires its
-   exact assigned worktree.
-
-Use only that resolved UUID for later task calls. Any missing, ambiguous, stale, cross-host, or metadata-conflicting signal leaves the setup result
-`queued/unmonitorable`. Use `indeterminate` only when the provider may have created a side effect but no exact reconciliation route exists. Record the native
-read and the correlation limitation; do not create a replacement or contact a title/directory match.
-
-On the current local Codex desktop runtime, the narrowly scoped binding may be recorded in the configured Codex state root under `.codex-global-state.json`, in
-a `client-thread-bindings-v1` entry. The binding can first map the exact setup handle to a local client key such as `local:<uuid>`, and then to the provider
-`threadId`. This is an implementation detail, not a public API: read only the exact handle's entry, do not dump the state file or database, and do not edit or
-repair the binding. Preserve both the original `clientThreadId` and resolved `threadId` in the evidence record, verify the candidate with all four checks above
-(including native `read_thread` with `threadId` and `hostId`), and only after that corroborated read succeeds may `send_message_to_thread`, `wait_threads`, or
-other exact-ID operations be used.
-
-If the binding is absent, duplicated, stale, or cannot be corroborated after the bounded automatic attempt, return `queued/unmonitorable` with the evidence. Use
-`contact-unavailable` only after an exact task identity exists but its native contact route is unavailable. Never fall back to title search, bounded-list
-absence, broad transcript search, or a replacement task. A later resume of the exact pending entry repeats this same bounded lookup automatically; a user
-diagnosis request is not required.
-
-
-## Current-task subagents
-
-Feature-detect the live collaboration tools; they are separate from persisted app tasks. Keep the exact agent ID/canonical task name returned by the original
-dispatch. Never invent one from a label. When the current surface exposes the following documented behavior:
-
-- `send_message` queues context for an existing agent but **does not trigger a turn**. Use it for an agent that is running and needs the in-scope update;
-  observe its later action-bound response.
-- `followup_task` sends a follow-up to an existing agent and **triggers a turn if it is idle**. Use it for authorized unfinished work or a new bounded in-scope
-  follow-up to that same live-task agent. It also delivers to a running agent; do not blindly duplicate a request through both tools.
-- `list_agents` can resolve the agent's current state; `wait_agent` waits for a mailbox/status update. A wake-up/status change is not itself the action result:
-  inspect the resulting message and evidence.
-
-Use the exact returned native agent identity and its parent/runtime context; no persisted-task lookup, label line, digest, or formal report is needed for an ordinary in-turn message. If state is unknown, inspect the exact agent before choosing. A queue/trigger result is not completion; its action-bound native response supplies evidence without a separate ACK exchange. See the [message contract](message-contract.md#receipt-and-acknack) when durable/replay correlation is actually needed. If an earlier `send_message` already queued this action to an idle agent, inspect the retained send and
-latest receiver evidence. With authority to continue that agent, make one `followup_task` a continuation cue to process the already queued action/revision and
-reuse any existing disposition or effects; do not retransmit the work payload as a new assignment. Observe its resulting record. Uncertain execution still
-requires reconciliation before effects are repeated. Without continuation authority or a supported trigger, leave the action pending and report the gap. If
-these tools are unavailable or behave differently, retain that capability gap rather than invent a wake-up operation. A current-task subagent is not a
-user-visible task: this procedure grants no permission to create a thread, resume a persisted session, interrupt a writer or take over its work.
-
-## Route new-task requests
-
-New Codex/ChatGPT task creation is owned by `dispatch-workers`. When a request asks for a new or separate task, leave this existing-task workflow and invoke
-that skill. Do not select a destination, construct the first message, call `create_thread`, classify its result, or coordinate the new task from this reference.
-
-The exception is not creation: after `dispatch-workers` has returned a real task ID in coordinator creation handoff, use this existing-task workflow for the
-exact-ID operation requested by the governing orchestrator. A `clientThreadId` or other setup correlation is still non-operable.
-
-Recurring work remains an automation request, not a reason to create one task per run.
-
-## App-server and controller routes
-
-When an authorized scheduler/controller already owns a live app-server connection, `turn/steer` requires the exact expected turn ID. For an authorized idle
-persisted task, the controller may use `thread/resume` followed by `turn/start`. These are provider-native control operations, not lifecycle handoff. If neither
-a steerable active turn nor an authorized resumable task exists, use the controller's durable mailbox or report `contact-unavailable`.
-
+For live in-turn subagents, see [codex-subagents.md](codex-subagents.md). New Codex/ChatGPT task creation belongs in `dispatch-workers` (never here; recurring work is an automation). Authorized live app-server/controller routes (`turn/steer`, `thread/resume` + `turn/start`) live in [automation-contact.md](automation-contact.md#provider-native-controller-routes).
 
 ## Lifecycle and cost
 
-Observed 2026-11-11: a `codex exec` session ends by itself when its turn ends and leaves no process; its rollout stays on disk and can be resumed. An
-interactive session persists until closed. Each hop is a full model turn (about 22,000 to 25,000 tokens per Codex reply observed), so avoid chatty loops.
+A `codex exec` session exits when its turn ends while its rollout stays resumable; an interactive session persists until closed. Each hop consumes a full model turn, so avoid chatty loops.

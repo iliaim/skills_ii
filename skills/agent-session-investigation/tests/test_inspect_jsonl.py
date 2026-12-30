@@ -637,3 +637,91 @@ def test_slice_lines_redaction_byte_cap_and_mutual_exclusion(tmp_path: Path, mon
         assert bad.returncode == 2, f"Expected exit 2 for {bad_args}"
         assert json.loads(bad.stderr) == {"error": "invalid or unsafe input"}
         assert str(source) not in bad.stderr
+
+
+def test_slice_fallback_redos_escaped_json_truncation_and_caps(tmp_path: Path, monkeypatch):
+    import time
+
+    # 1. ReDoS time bound on 100 KB unclosed JSON quote in standalone fallback.
+    t0 = time.monotonic()
+    big = '"token": "' + ("x" * 100_000)
+    assert inspector._fallback_scrub_secrets(big) == big
+    assert time.monotonic() - t0 < 0.5
+
+    # 2. JSON-escaped secret, Basic auth, and truncated unclosed line redaction.
+    escaped = r'{\"api_key\": \"esc-val-999\", \"note\": \"ok\"}'
+    scrubbed_esc = inspector._fallback_scrub_secrets(escaped)
+    assert "esc-val-999" not in scrubbed_esc and "ok" in scrubbed_esc
+    assert "dXNlcjpwYXNz" not in inspector._fallback_scrub_secrets("Authorization: Basic dXNlcjpwYXNz")
+    assert "Basic [REDACTED]" in inspector._fallback_scrub_secrets("Basic dXNlcjpwYXNz")
+    assert "prefix-secret" not in inspector._fallback_scrub_secrets('"api_key": "prefix-secret', redact_unclosed=True)
+
+    # 3. Silent mid-line truncation via max_total_bytes sets provenance.truncated = True.
+    source = tmp_path / "midline.jsonl"
+    source.write_text('{"a": 1}\n{"msg": "' + ("m" * 200) + '"}\n{"tail": 3}\n', encoding="utf-8")
+    cut = inspector.inspect_slice(source, 1, 2, max_total_bytes=40)
+    assert cut["provenance"]["truncated"] is True
+
+    # 4. JSON framing overhead is counted against max_output_bytes on empty lines.
+    empties = tmp_path / "empties.jsonl"
+    empties.write_text("\n" * 500, encoding="utf-8")
+    capped = inspector.inspect_slice(empties, 1, 500, max_output_bytes=120)
+    assert capped["provenance"]["truncated"] is True
+    assert len(capped["lines"]) <= 5
+
+    # 5. Upper scan limits fail closed.
+    with pytest.raises(ValueError, match="maximum allowed caps"):
+        inspector.inspect(source, max_records=inspector.MAX_ALLOWED_RECORDS + 1)
+    with pytest.raises(ValueError, match="maximum allowed caps"):
+        inspector.inspect_slice(source, 1, 2, max_total_bytes=inspector.MAX_ALLOWED_TOTAL_BYTES + 1)
+
+    # 6. inspect_slice rejects symlink and '..' traversal.
+    sym = tmp_path / "sym.jsonl"
+    sym.symlink_to(source)
+    with pytest.raises(inspector.UnsafeInput):
+        inspector.inspect_slice(sym, 1, 1)
+    with pytest.raises(inspector.UnsafeInput):
+        inspector.inspect_slice(tmp_path / "sub" / ".." / "midline.jsonl", 1, 1)
+
+
+def test_iter5_double_escaped_pem_long_unclosed_and_non_ascii_budget(tmp_path: Path):
+    pem_double = (
+        "-----BEGIN " + "PRIVATE KEY-----\\\\n"
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\\\\n"
+        "-----END " + "PRIVATE KEY-----"
+    )
+    scrubbed_pem = inspector._fallback_scrub_secrets(pem_double)
+    assert "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj" not in scrubbed_pem
+    assert scrubbed_pem == "[REDACTED_PRIVATE_KEY]"
+
+    long_unclosed = '"api_key": "' + ("s" * 20_000)
+    scrubbed_long = inspector._fallback_scrub_secrets(long_unclosed, redact_unclosed=True)
+    assert scrubbed_long == '"api_key": "[REDACTED]'
+
+    non_ascii = tmp_path / "unicode.jsonl"
+    non_ascii.write_text('{"text": "' + ("é" * 80) + '"}\n' + '{"text": "' + ("é" * 80) + '"}\n', encoding="utf-8")
+    max_out = 100
+    sliced = inspector.inspect_slice(non_ascii, 1, 2, max_output_bytes=max_out)
+    assert len(sliced["lines"]) == 1
+    assert sliced["provenance"]["truncated"] is True
+    emitted_bytes = len(json.dumps(sliced["lines"], sort_keys=True).encode("utf-8")) - 2
+    assert emitted_bytes <= max_out
+
+    # Multi-line non-ASCII slice respects 2-byte ", " separator.
+    small_uni = tmp_path / "uni_multi.jsonl"
+    small_uni.write_text("é\né\né\né\n", encoding="utf-8")
+    multi_max = 120
+    multi = inspector.inspect_slice(small_uni, 1, 4, max_output_bytes=multi_max)
+    assert len(multi["lines"]) >= 2
+    assert len(json.dumps(multi["lines"], sort_keys=True).encode("utf-8")) - 2 <= multi_max
+
+    # Large non-ASCII line truncates via binary search in well under 0.2s.
+    import time
+    big_uni = tmp_path / "big_uni.jsonl"
+    big_uni.write_text('{"text": "' + ("é" * 20_000) + '"}\n', encoding="utf-8")
+    t0 = time.monotonic()
+    big_sliced = inspector.inspect_slice(big_uni, 1, 1, max_output_bytes=4096)
+    assert time.monotonic() - t0 < 0.2
+    assert len(big_sliced["lines"]) == 1
+    assert big_sliced["provenance"]["truncated"] is True
+    assert len(json.dumps(big_sliced["lines"], sort_keys=True).encode("utf-8")) - 2 <= 4096

@@ -143,7 +143,7 @@ def test_invariants_registry_schema_unique_ids_and_existing_owners() -> None:
         assert owner_path.is_file(), f"{inv_id}: owner file does not exist on disk: {owner}"
         assert owner_path.resolve().is_relative_to(repo_resolved), f"{inv_id}: owner escapes repo: {owner}"
 
-        # Symbolic enforcement metadata (path existence across Slices 2-4 is gated in Wave 2B).
+        # Symbolic enforcement metadata; verify every path exists and stays inside repo.
         enforced_by = entry["enforced_by"]
         assert isinstance(enforced_by, list) and len(enforced_by) >= 1, (
             f"{inv_id}: enforced_by must be a non-empty list of symbolic repo paths"
@@ -152,6 +152,10 @@ def test_invariants_registry_schema_unique_ids_and_existing_owners() -> None:
             assert isinstance(target, str) and target.strip(), f"{inv_id}: empty enforced_by entry"
             assert not target.startswith("/") and ".." not in Path(target).parts, (
                 f"{inv_id}: enforced_by must be a clean repo-relative path: {target!r}"
+            )
+            target_path = REPO_ROOT / target
+            assert target_path.is_file() and target_path.resolve().is_relative_to(repo_resolved), (
+                f"{inv_id}: enforced_by target missing on disk or escapes repo: {target}"
             )
 
 
@@ -297,9 +301,9 @@ def test_runtime_markdown_links_exclude_non_runtime_dirs(tmp_path: Path) -> None
         "demo-skill/references/providers/codex.md: non-runtime link target '../../../../tests/test_example.py'",
     ]
 
-    # Verify all 5 core workflow skills keep runtime markdown links self-contained.
+    # Verify all discovered skills (including agent-skills-refactoring) keep runtime markdown links self-contained.
     skills_dir = REPO_ROOT / "skills"
     violations: list[str] = []
-    for skill_name in CORE_WORKFLOW_SKILLS:
-        violations.extend(find_non_runtime_markdown_links(skills_dir / skill_name, repo_root=REPO_ROOT))
+    for skill_dir in sorted(entry for entry in skills_dir.iterdir() if entry.is_dir()):
+        violations.extend(find_non_runtime_markdown_links(skill_dir, repo_root=REPO_ROOT))
     assert not violations, "Non-runtime markdown link violations:\n" + "\n".join(violations)

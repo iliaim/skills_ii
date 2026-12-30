@@ -1,5 +1,7 @@
 # Standards review and implemented improvements
 
+> Historical snapshot (2026-09-30, pre-v2): references to "all three skills" and `delegate-to-thread`/`orchestrate-threads` reflect the pre-v2 baseline prior to renaming and expanding to six skills.
+
 Reviewed 2026-09-30 against baseline `e4e478b19c470431d53fde73b85a39b4eebcbd9a`.
 Scope: all three skills, their provider/ownership contracts, Python evaluators, synthetic fixtures,
 package structure, research references, and repository validation/delivery setup. This is a

@@ -820,3 +820,154 @@ def test_setup_init_track_work_symlink_policy(
     assert custom_claude / "skills" / "track-work" in roots
     assert custom_codex / "skills" / "track-work" in roots
     assert custom_gemini_home / "config" / "plugins" / "track-work" in roots
+
+
+def test_setup_init_cli_returns_exit_2_without_traceback(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    setup_init = _load_module("chief_of_staff_setup_init_err_test", "setup_init.py")
+    sym_repo = tmp_path / "sym-repo"
+    sym_repo.symlink_to(tmp_path / "missing")
+    rc = setup_init.main(["--repo-root", str(sym_repo), "--fleet-config", str(tmp_path / "fleet.json")])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "Error:" in err and "Traceback" not in err
+
+
+def test_redact_escaped_json_and_basic_auth() -> None:
+    redact = _load_module("chief_of_staff_redact_iter4_test", "redact.py")
+    payload = r'{\"api_key\": \"esc-secret-123\", \"Authorization\": \"Basic dXNlcjpwYXNz\", \"keep\": \"ok\"}'
+    out = redact.scrub_secrets(payload)
+    assert "esc-secret-123" not in out
+    assert "dXNlcjpwYXNz" not in out
+    assert "ok" in out
+    assert "Authorization: [REDACTED]" not in out
+    assert r'\"Authorization\": \"[REDACTED]\"' in out
+    assert redact.scrub_secrets("Basic dXNlcjpwYXNz") == "Basic [REDACTED]"
+
+
+def test_redact_double_escaped_pem_and_setup_nul_binary(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    redact = _load_module("chief_of_staff_redact_iter5_test", "redact.py")
+    pem_double = (
+        "-----BEGIN " + "PRIVATE KEY-----\\\\n"
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\\\\n"
+        "-----END " + "PRIVATE KEY-----"
+    )
+    scrubbed = redact.scrub_secrets(pem_double)
+    assert "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj" not in scrubbed
+    assert scrubbed == "[REDACTED_PRIVATE_KEY]"
+
+    setup_init = _load_module("chief_of_staff_setup_init_nul_test", "setup_init.py")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    fleet_path = tmp_path / "fleet.json"
+    fleet_path.write_text(
+        json.dumps({"providers": {"claude": {"binary": "claude\x00bad"}}}),
+        encoding="utf-8",
+    )
+    rc = setup_init.main(["--repo-root", str(repo), "--fleet-config", str(fleet_path)])
+    assert rc == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed["providers"]["claude"]["configured_binary_found"] is False
+
+    # Tilde expansion parity and ~otheruser rejection.
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("HOME", str(fake_home))
+        assert redact._absolute_lexical_path(Path("~/out.html")) == fake_home.resolve() / "out.html"
+        with pytest.raises(ValueError, match="tilde"):
+            redact._absolute_lexical_path(Path("~nobody/out.html"))
+        with pytest.raises(ValueError, match="tilde"):
+            setup_init._expand_path_checked(Path("~nobody/repo"), "repo_root")
+        for bad_xdg in ("   ", "rel/cfg", "~nobody/cfg", "/a/../b"):
+            mp.setenv("XDG_CONFIG_HOME", bad_xdg)
+            assert setup_init.default_fleet_config_path() == fake_home / ".config" / "skills-ii" / "fleet.json"
+        mp.setenv("XDG_CONFIG_HOME", "~/my-cfg")
+        assert setup_init.default_fleet_config_path() == fake_home / "my-cfg" / "skills-ii" / "fleet.json"
+
+        # Iteration 10: redact._protected_root_dirs ignores poisoned HOME and setup_init rejects ancestor symlinks.
+        import pwd
+        real_pw_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        mp.setenv("HOME", "   ")
+        assert real_pw_home in redact._protected_root_dirs()
+        mp.setenv("HOME", str(fake_home))
+        assert real_pw_home in redact._protected_root_dirs()
+        mp.setattr(redact.os, "environ", {"HOME": "/tmp/\x00bad"})
+        assert real_pw_home in redact._protected_root_dirs()
+
+    with pytest.raises(ValueError, match="NUL"):
+        setup_init._validate_command_fields({"tracker": {"readyCommand": ["echo", "a\x00b"]}})
+
+    real_dir = tmp_path / "real_parent"
+    real_repo = real_dir / "repo"
+    real_repo.mkdir(parents=True)
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_dir, target_is_directory=True)
+    sym_ancestor_repo = sym_parent / "repo"
+    with pytest.raises(ValueError, match="symlink"):
+        setup_init.initialize_setup(sym_ancestor_repo, fleet_config_path=tmp_path / "clean_fleet.json")
+
+
+def test_setup_init_detect_track_work_ancestor_symlink(
+    non_tmp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    setup_init = _load_module("chief_of_staff_setup_init_ancestor_sym_test", "setup_init.py")
+
+    fake_home = non_tmp_dir / "home"
+    fake_tmp = non_tmp_dir / "sys_tmp"
+    fake_home.mkdir()
+    fake_tmp.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("TMPDIR", str(fake_tmp))
+
+    fake_bin = non_tmp_dir / "bin"
+    fake_bin.mkdir()
+    node_bin = fake_bin / "node"
+    node_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    node_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_bin))
+
+    real_dir = non_tmp_dir / "real_parent"
+    real_repo = real_dir / "repo"
+    tw_scripts = real_repo / ".agents" / "skills" / "track-work" / "scripts"
+    tw_scripts.mkdir(parents=True)
+    (tw_scripts / "issue.mjs").write_text("// i\n", encoding="utf-8")
+    (tw_scripts / "queue.mjs").write_text("// q\n", encoding="utf-8")
+    (real_repo / ".agents" / "orchestration.json").write_text("{}", encoding="utf-8")
+
+    sym_parent = non_tmp_dir / "sym_parent"
+    sym_parent.symlink_to(real_dir, target_is_directory=True)
+    sym_ancestor_repo = sym_parent / "repo"
+
+    pos = setup_init.detect_track_work(
+        repo_root=real_repo,
+        skill_roots=[real_repo / ".agents" / "skills" / "track-work"],
+        extra_bin_dirs=[],
+    )
+    assert pos["installed"] is True and pos["skillDir"] == str(real_repo / ".agents" / "skills" / "track-work")
+
+    neg = setup_init.detect_track_work(
+        repo_root=sym_ancestor_repo,
+        skill_roots=[sym_ancestor_repo / ".agents" / "skills" / "track-work"],
+        extra_bin_dirs=[],
+    )
+    assert neg["installed"] is False and neg["skillDir"] is None and neg["nodeBinary"] == "node"
+
+    # Leading // on API-passed repo_root/skill_roots still rejects ancestor symlinks; bad ~user repo_root doesn't crash.
+    dbl_sym_repo = Path("/" + str(sym_ancestor_repo))
+    assert setup_init.detect_track_work(
+        repo_root=dbl_sym_repo,
+        skill_roots=[dbl_sym_repo / ".agents" / "skills" / "track-work"],
+        extra_bin_dirs=[],
+    )["installed"] is False
+    assert setup_init.detect_track_work(
+        repo_root=Path("~nobody/repo"),
+        skill_roots=[],
+        extra_bin_dirs=[],
+    )["installed"] is False
+
+    with pytest.raises(ValueError, match="ancestor directory"):
+        setup_init._read_existing_json_object(sym_ancestor_repo / ".agents" / "orchestration.json", "orch")

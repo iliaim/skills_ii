@@ -5,7 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import posixpath
 import re
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX
+    pwd = None  # type: ignore[assignment]
 import stat
 import subprocess
 import sys
@@ -17,6 +22,11 @@ PROTECTED_DIR_PREFIXES: tuple[str, ...] = (
     ".codex-plugin/",
     ".agents/plugins/",
     ".github/workflows/",
+    ".claude/",
+    ".codex/",
+    "skills/chief-of-staff/scripts/",
+    ".agents/skills/chief-of-staff/scripts/",
+    ".agents/skills/track-work/",
 )
 PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
     ".agents/orchestration",
@@ -27,8 +37,22 @@ PROTECTED_EXACT_PATHS: frozenset[str] = frozenset(
         ".agents/hooks.json",
         "hooks.json",
         "plugin.json",
+        ".mcp.json",
+        ".gitattributes",
+        ".gitmodules",
+        "skills/agent-session-investigation/scripts/inspect_jsonl.py",
+        ".agents/skills/agent-session-investigation/scripts/inspect_jsonl.py",
+        "skills/chief-of-staff/assets/briefing-template.html",
+        ".agents/skills/chief-of-staff/assets/briefing-template.html",
+        "skills/dispatch-workers/scripts/safe_exec.py",
+        ".agents/skills/dispatch-workers/scripts/safe_exec.py",
+        "skills/orchestrate-agents/scripts/gate_check.py",
+        ".agents/skills/orchestrate-agents/scripts/gate_check.py",
+        "scripts/install.py",
+        "scripts/sync_manifests.py",
     }
 )
+_DARWIN_SYS_LINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})  # nosec B108
 _PROTECTED_DIR_LOWER: tuple[str, ...] = tuple(p.lower() for p in PROTECTED_DIR_PREFIXES)
 _PROTECTED_PATH_LOWER: tuple[str, ...] = tuple(p.lower() for p in PROTECTED_PATH_PREFIXES)
 _PROTECTED_EXACT_LOWER: frozenset[str] = frozenset(p.lower() for p in PROTECTED_EXACT_PATHS)
@@ -68,14 +92,60 @@ def _validate_sha(sha: str, label: str) -> str:
     return cleaned.lower()
 
 
+def _has_unsafe_symlink(path: Path) -> bool:
+    abs_path = Path(os.path.abspath(os.fspath(path)))
+    for cur in list(reversed(abs_path.parents)) + [abs_path]:
+        try:
+            if cur.is_symlink():
+                if cur != abs_path and sys.platform == "darwin" and cur in _DARWIN_SYS_LINKS and os.lstat(cur).st_uid == 0:
+                    continue
+                return True
+            if cur != abs_path and cur.exists() and not cur.is_dir():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _norm_path(path_text: str) -> str:
+    norm = posixpath.normpath(path_text.replace("\\", "/"))
+    return "/" + norm.lstrip("/") if norm.startswith("//") else norm
+
+
+def _validated_home() -> str:
+    raw = os.environ.get("HOME", "").strip()
+    if raw and "\x00" not in raw and ".." not in raw.replace("\\", "/").split("/") and raw.startswith("/"):
+        return _norm_path(raw).rstrip("/") or "/"
+    if pwd is not None:
+        try:
+            pw = pwd.getpwuid(os.getuid()).pw_dir
+            if isinstance(pw, str) and pw and "\x00" not in pw and ".." not in pw.replace("\\", "/").split("/") and pw.startswith("/"):
+                return _norm_path(pw).rstrip("/") or "/"
+        except (KeyError, OSError):
+            pass
+    return "/"
+
+
+def _expand_path_checked(path: Path, label: str) -> Path:
+    raw = os.fspath(path)
+    if "\x00" in raw or ".." in raw.replace("\\", "/").split("/"):
+        raise GateCheckError(f"Refusing parent traversal/NUL in {label}: {path}")
+    if raw.startswith("~") and not (raw == "~" or raw.startswith("~/")):
+        raise GateCheckError(f"Refusing unsupported tilde user expansion in {label}: {path}")
+    if raw == "~" or raw.startswith("~/"):
+        home = _validated_home()
+        expanded = home if raw == "~" else f"{home.rstrip('/')}/{raw[2:]}"
+    else:
+        expanded = raw
+    return Path(os.path.abspath(expanded))
+
+
 def _validate_repo_root(repo_root: Path) -> Path:
-    if ".." in repo_root.parts:
-        raise GateCheckError(f"Refusing parent traversal '..' in --repo-root: {repo_root}")
-    if repo_root.is_symlink():
+    abs_root = _expand_path_checked(repo_root, "--repo-root")
+    if repo_root.is_symlink() or abs_root.is_symlink():
         raise GateCheckError(f"Refusing symlink for --repo-root: {repo_root}")
-    abs_root = Path(os.path.abspath(os.fspath(repo_root)))
-    if abs_root.is_symlink():
-        raise GateCheckError(f"Refusing symlink for --repo-root: {abs_root}")
+    if _has_unsafe_symlink(abs_root):
+        raise GateCheckError(f"Refusing symlink in --repo-root or parent directory: {abs_root}")
     try:
         st = os.lstat(abs_root)
     except OSError as exc:
@@ -88,7 +158,7 @@ def _validate_repo_root(repo_root: Path) -> Path:
 def _run_git(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]:
     try:
         return subprocess.run(
-            ["git", "-C", str(repo_root), *args],
+            ["git", "-C", str(repo_root), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args],
             capture_output=True,
             stdin=subprocess.DEVNULL,
             shell=False,
@@ -126,9 +196,9 @@ def _validate_command_fields(obj: Any, path_prefix: str = "", *, require_declara
                         raise GateCheckError(
                             f"Field {full_key!r} must be null or a non-empty list[str] argv array"
                         )
-                    if not all(isinstance(item, str) and item != "" for item in value):
+                    if not all(isinstance(item, str) and item != "" and "\x00" not in item for item in value):
                         raise GateCheckError(
-                            f"Field {full_key!r} argv elements must all be non-empty strings"
+                            f"Field {full_key!r} argv elements must all be non-empty strings without NUL bytes"
                         )
                 if require_declarative:
                     if is_prefix and value not in (None, []):
@@ -167,11 +237,9 @@ def _parse_ls_tree_single(raw: bytes, expected_path: str) -> tuple[str, str, str
 def _read_uncommitted_declarative_config(repo_root: Path) -> dict[str, Any] | None:
     agents_dir = repo_root / ".agents"
     cfg_path = agents_dir / "orchestration.json"
-    if agents_dir.is_symlink():
-        raise GateCheckError("Refusing symlinked .agents directory")
-    if cfg_path.is_symlink():
-        raise GateCheckError("Refusing symlinked uncommitted .agents/orchestration.json")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if agents_dir.is_symlink() or _has_unsafe_symlink(cfg_path):
+        raise GateCheckError("Refusing symlinked .agents directory or uncommitted .agents/orchestration.json")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(cfg_path, flags)
     except FileNotFoundError:
@@ -202,15 +270,20 @@ def _read_uncommitted_declarative_config(repo_root: Path) -> dict[str, Any] | No
 
 def is_protected_path(rel_path: str) -> bool:
     """Return True if a repo-relative path touches any owner-reserved config/plugin/guard surface."""
-    norm = rel_path.replace("\\", "/").lstrip("/")
-    while norm.startswith("./"):
-        norm = norm[2:]
+    cleaned = rel_path.replace("\\", "/").lstrip("/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned:
+        return False
+    norm = posixpath.normpath(cleaned)
+    if norm in ("", "."):
+        return False
     norm_lower = norm.lower()
-    if norm_lower in _PROTECTED_EXACT_LOWER:
+    if any(norm_lower == p.rstrip("/") or norm_lower.startswith(p) or p.startswith(norm_lower + "/") for p in _PROTECTED_DIR_LOWER):
         return True
-    if any(norm_lower.startswith(prefix) for prefix in _PROTECTED_DIR_LOWER):
+    if any(norm_lower.startswith(p) or p.rstrip("/").startswith(norm_lower + "/") for p in _PROTECTED_PATH_LOWER):
         return True
-    if any(norm_lower.startswith(prefix) for prefix in _PROTECTED_PATH_LOWER):
+    if any(norm_lower == p or p.startswith(norm_lower + "/") for p in _PROTECTED_EXACT_LOWER):
         return True
     return False
 
@@ -225,6 +298,13 @@ def check_config(
 ) -> dict[str, Any]:
     """Run 4-step blob-safe trusted config resolution and optional exact-SHA/owner-reserved PR check."""
     repo_path = _validate_repo_root(repo_root)
+    top_proc = _run_git(repo_path, ["rev-parse", "--show-toplevel"])
+    if top_proc.returncode != 0:
+        err = top_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise GateCheckError(f"Failed to verify git top-level for --repo-root: {err}")
+    toplevel = Path(top_proc.stdout.decode("utf-8", errors="replace").strip()).resolve()
+    if toplevel != repo_path.resolve():
+        raise GateCheckError(f"--repo-root must be the git repository root ({toplevel}), got {repo_path}")
 
     # Step 1: verify base-ref commit
     base_sha = _rev_parse_commit(repo_path, base_ref, "--base-ref")
@@ -336,9 +416,22 @@ def evaluate_convergence(payload: Any) -> dict[str, Any]:
     if not isinstance(rounds, list) or len(rounds) == 0:
         raise GateCheckError("'rounds' must be a non-empty list")
 
-    max_total_rounds = payload.get("maxTotalRounds", 5)
-    if not _is_strict_int(max_total_rounds) or max_total_rounds < 1:
-        raise GateCheckError("'maxTotalRounds' must be an integer >= 1")
+    has_total = "maxTotalRounds" in payload
+    has_repair = "maxRepairRounds" in payload
+    if has_total:
+        max_total = payload["maxTotalRounds"]
+        if not _is_strict_int(max_total) or max_total < 1:
+            raise GateCheckError("'maxTotalRounds' must be an integer >= 1")
+    if has_repair:
+        max_repair = payload["maxRepairRounds"]
+        if not _is_strict_int(max_repair) or max_repair < 1:
+            raise GateCheckError("'maxRepairRounds' must be an integer >= 1")
+    if has_total:
+        max_total_rounds = max_total
+    elif has_repair:
+        max_total_rounds = max_repair
+    else:
+        max_total_rounds = 5
 
     validated_rounds: list[dict[str, int]] = []
     for idx, entry in enumerate(rounds):
@@ -374,39 +467,48 @@ def evaluate_convergence(payload: Any) -> dict[str, Any]:
             "reasons": ["max_total_rounds_reached"],
         }
 
-    if b_k == 0 and f_k == 0 and r_k == 0 and o_k == 0:
-        return {
-            "decision": "approve",
-            "round": k,
-            "maxTotalRounds": max_total_rounds,
-            "reasons": [],
-        }
-
     reasons: list[str] = []
-    if k == 1:
-        if r_k > 0:
+    for idx, rec in enumerate(validated_rounds):
+        rk = rec["round"]
+        b_i = rec["blockingCount"]
+        r_i = rec["regressedCount"]
+        o_i = rec["newOutOfScopeBlockingCount"]
+        f_i = rec["failingTestsCount"]
+        if r_i > 0 and "regression_detected" not in reasons:
             reasons.append("regression_detected")
-        if o_k > 0:
+        if o_i > 0 and "out_of_scope_blocking" not in reasons:
             reasons.append("out_of_scope_blocking")
-        if k >= max_total_rounds:
-            reasons.append("max_total_rounds_reached")
-    else:
-        prev = validated_rounds[-2]
-        test_fix_progress = (
-            b_k == 0
-            and prev["blockingCount"] == 0
-            and f_k < prev["failingTestsCount"]
-        )
-        if not (b_k < prev["blockingCount"] or test_fix_progress):
-            reasons.append("non_decreasing_blocking")
-        if r_k > 0:
-            reasons.append("regression_detected")
-        if o_k > 0:
-            reasons.append("out_of_scope_blocking")
-        if f_k > prev["failingTestsCount"]:
-            reasons.append("test_failures_increased")
-        if k >= max_total_rounds:
-            reasons.append("max_total_rounds_reached")
+        if idx > 0:
+            prev = validated_rounds[idx - 1]
+            prev_clean = (
+                prev["blockingCount"] == 0
+                and prev["failingTestsCount"] == 0
+                and prev["regressedCount"] == 0
+                and prev["newOutOfScopeBlockingCount"] == 0
+            )
+            test_fix_progress = (
+                b_i == 0
+                and prev["blockingCount"] == 0
+                and f_i < prev["failingTestsCount"]
+            )
+            if prev_clean and (b_i > 0 or f_i > 0):
+                if "regression_detected" not in reasons:
+                    reasons.append("regression_detected")
+            elif not prev_clean and not (b_i < prev["blockingCount"] or test_fix_progress):
+                if "non_decreasing_blocking" not in reasons:
+                    reasons.append("non_decreasing_blocking")
+            if f_i > prev["failingTestsCount"] and "test_failures_increased" not in reasons:
+                reasons.append("test_failures_increased")
+        if rk == k and b_i == 0 and f_i == 0 and r_i == 0 and o_i == 0 and not reasons:
+            return {
+                "decision": "approve",
+                "round": k,
+                "maxTotalRounds": max_total_rounds,
+                "reasons": [],
+            }
+
+    if k >= max_total_rounds and "max_total_rounds_reached" not in reasons:
+        reasons.append("max_total_rounds_reached")
 
     decision = "continue" if not reasons else "stop_and_escalate"
     return {
@@ -421,12 +523,10 @@ def _read_json_input(path: Path | None) -> Any:
     if path is None:
         raw = sys.stdin.read()
     else:
-        if ".." in path.parts:
-            raise GateCheckError(f"Refusing parent traversal '..' in --input: {path}")
-        abs_path = Path(os.path.abspath(os.fspath(path)))
-        if abs_path.is_symlink():
-            raise GateCheckError(f"Refusing symlink for --input: {abs_path}")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        abs_path = _expand_path_checked(path, "--input")
+        if _has_unsafe_symlink(abs_path):
+            raise GateCheckError(f"Refusing symlink for --input or parent directory: {abs_path}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(abs_path, flags)
         except OSError as exc:
@@ -460,7 +560,10 @@ def main(argv: list[str] | None = None) -> int:
     p_cfg.add_argument("--pr-head", type=str, default=None, help="PR head git ref for diff check.")
     p_cfg.add_argument("--expected-head-sha", type=str, default=None, help="Expected exact PR head commit SHA.")
 
-    p_conv = subparsers.add_parser("convergence", help="Evaluate maker-checker monotonic convergence.")
+    p_conv = subparsers.add_parser(
+        "convergence",
+        help='Evaluate maker-checker convergence. Input JSON: {"maxTotalRounds":5,"rounds":[{"round":1,"blockingCount":0,"regressedCount":0,"newOutOfScopeBlockingCount":0,"failingTestsCount":0}]}',
+    )
     p_conv.add_argument("--input", type=Path, default=None, help="JSON input file (defaults to stdin).")
 
     args = parser.parse_args(argv)
