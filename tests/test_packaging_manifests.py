@@ -1593,3 +1593,44 @@ def test_v105_claude_guard_parity_versioned_cache_and_symlinked_hook_file(tmp_pa
     no_exec = _make_plugin(tmp_path / "no_exec_plug", "claude")
     (no_exec / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh").chmod(0o644)
     assert install._plugin_dir_has_guard(no_exec, provider="claude") is False
+
+
+def test_wake_hooks_manual_matchers_sync_with_plugin_hooks(tmp_path: Path) -> None:
+    install = _load_module("install_wake_hooks_doc_parity", REPO_ROOT / "scripts" / "install.py")
+    wake_doc = (REPO_ROOT / "skills" / "chief-of-staff" / "references" / "wake-hooks.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```json\n(.*?)\n```", wake_doc, flags=re.DOTALL)
+    assert len(blocks) == 3, f"Expected 3 JSON hook examples in wake-hooks.md, found {len(blocks)}"
+    claude_doc, codex_doc, agy_doc = (json.loads(block) for block in blocks)
+
+    claude_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "hooks.json").read_text(encoding="utf-8"))
+    codex_plugin = json.loads((REPO_ROOT / ".codex-plugin" / "hooks.json").read_text(encoding="utf-8"))
+    agy_plugin = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
+
+    assert claude_doc["hooks"]["PreToolUse"][0]["matcher"] == claude_plugin["hooks"]["PreToolUse"][0]["matcher"]
+    assert codex_doc["hooks"]["PreToolUse"][0]["matcher"] == codex_plugin["hooks"]["PreToolUse"][0]["matcher"]
+    assert (
+        agy_doc["chief-of-staff-guard"]["PreToolUse"][0]["matcher"]
+        == agy_plugin["chief-of-staff-guard"]["PreToolUse"][0]["matcher"]
+    )
+
+    claude_settings = tmp_path / "claude_settings.json"
+    codex_hooks = tmp_path / "codex_hooks.json"
+    claude_settings.write_text(json.dumps(claude_doc), encoding="utf-8")
+    codex_hooks.write_text(json.dumps(codex_doc), encoding="utf-8")
+    assert install._has_pre_tool_use_guard(claude_settings, provider="claude") is True
+    assert install._has_pre_tool_use_guard(codex_hooks, provider="codex") is True
+
+
+def test_dispatch_workers_docs_match_safe_exec_contract() -> None:
+    dw_skill = (REPO_ROOT / "skills" / "dispatch-workers" / "SKILL.md").read_text(encoding="utf-8")
+    agy_doc = (REPO_ROOT / "skills" / "dispatch-workers" / "references" / "providers" / "agy.md").read_text(encoding="utf-8")
+    claude_doc = (REPO_ROOT / "skills" / "dispatch-workers" / "references" / "providers" / "claude.md").read_text(encoding="utf-8")
+    codex_doc = (REPO_ROOT / "skills" / "dispatch-workers" / "references" / "providers" / "codex.md").read_text(encoding="utf-8")
+
+    assert "8 metered" not in dw_skill
+    assert "SCRUB_ENV_VARS" in dw_skill
+    assert "ForwardAgent=no" in dw_skill and "ClearAllForwardings=yes" in dw_skill
+    assert "ForwardAgent=no" in codex_doc and "ClearAllForwardings=yes" in codex_doc
+    assert "--role worker" in agy_doc and "--role resume" in agy_doc
+    assert "GOOGLE_APPLICATION_CREDENTIALS" in agy_doc
+    assert "ANTHROPIC_AUTH_TOKEN" in claude_doc and "CLAUDE_API_KEY" in claude_doc

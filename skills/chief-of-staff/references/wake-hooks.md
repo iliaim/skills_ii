@@ -11,7 +11,7 @@ Wire [chief_guard_hook.sh](../scripts/chief_guard_hook.sh) (the ~1ms pure-shell 
 - **Chief (`SKILLS_II_ROLE=chief`)**:
   - Plugin hooks validate that the plugin root env var (`CLAUDE_PLUGIN_ROOT` for Claude Code; `CODEX_PLUGIN_ROOT` / `CLAUDE_PLUGIN_ROOT` / `PLUGIN_ROOT` for Codex) is set to an absolute path containing `chief_guard_hook.sh` and fail closed (`exit 2`, stderr diagnostic) if unset, non-absolute, or missing — never falling back to `.`.
   - `chief_guard_hook.sh` resolves [chief_guard.py](../scripts/chief_guard.py) relative to its own directory (never falling back to `.`) and fails closed if `python3` or `chief_guard.py` is unavailable or exits unexpectedly (`{"decision":"deny",...}` + exit `0` under `--agy`; stderr + exit `2` otherwise).
-  - Denies project source edits, destructive file tools, mutating shell/git/`track-work` commands, `safe_exec.py`, stdin injection, inline env hijacks (outside locale/color vars), multi-line shell commands, unquoted `<`/`{`/`}` redirection or brace expansion, `..` traversal, symlinks, malformed stdin JSON (`exit 2`), and unknown tools fail-closed.
+  - Denies project source edits, destructive file tools, mutating shell/git/`track-work` commands, `safe_exec.py`, stdin injection, inline env hijacks (outside locale/color vars), multi-line shell commands, unquoted globs (`*`, `?`, `[...]`), `#` comments, unquoted `<`/`{`/`}` redirection or brace expansion, `..` traversal, symlinks, malformed stdin JSON (`exit 2`), and unknown tools fail-closed.
   - Allows writes only to trusted base `.agents/orchestration{.json,-overlay.md}`, config/state roots (`${XDG_CONFIG_HOME:-~/.config}/{skills-ii,chief-of-staff}/...`, `${XDG_STATE_HOME:-~/.local/state}/{skills-ii,chief-of-staff}/...`), and `<gemini-root>/{antigravity,antigravity-cli,antigravity-ide}/brain/...` (honoring `AGY_GEMINI_ROOT`, `GEMINI_ROOT`, `GEMINI_HOME`, `GEMINI_CLI_HOME`), plus read-only inspection and the six trusted scripts. See [scripts/chief_guard.py](../scripts/chief_guard.py) as the authoritative allow/deny source.
 
 ## Claude Code (`.claude/settings.json` or `.claude-plugin/hooks.json`)
@@ -25,7 +25,7 @@ For manual wiring in `.claude/settings.json`:
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__.*",
         "hooks": [
           {
             "type": "command",
@@ -48,7 +48,7 @@ Plugin installs wire `.codex-plugin/hooks.json` with a pure-shell non-chief fast
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|bash|Shell|shell|exec_command|shell_command|write_stdin|delete_file|remove_file|move_file|rename_file",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|apply_patch|write_file|edit_file|create_file|Bash|bash|Shell|shell|exec_command|shell_command|run_command|send_command_input|local_shell|write_stdin|delete_file|remove_file|move_file|rename_file|mcp__.*",
         "hooks": [
           {
             "type": "command",
@@ -71,7 +71,7 @@ Antigravity uses top-level named hook objects with grouped `{matcher, hooks}` en
   "chief-of-staff-guard": {
     "PreToolUse": [
       {
-        "matcher": "write_to_file|write_file|edit_file|create_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|apply_patch|run_command|send_command_input",
+        "matcher": "write_to_file|write_file|edit_file|create_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|apply_patch|run_command|send_command_input|write_stdin|exec_command|shell_command|call_mcp_tool|mcp_.*",
         "hooks": [
           {
             "type": "command",

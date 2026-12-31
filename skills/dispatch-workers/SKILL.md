@@ -46,7 +46,7 @@ Apply `AGENTS.md` and read `.agents/orchestration.json` / `.agents/orchestration
 
 Prefer native same-runtime delegation when capable. For CLI/SSH dispatch, verify enabled provider, binary, worker cap, live processes, and disk/worktree headroom. Inherit configured model/effort unless overridden; never invent model IDs.
 
-For Tier-2 CLI/tmux/SSH dispatch, prefer `<skill-dir>/scripts/safe_exec.py` (`repo-cmd`, `dispatch`; strictly non-Chief — exits `2` on `SKILLS_II_ROLE=chief`). It validates `fleet.json`, scrubs all 8 metered/role env vars, passes briefs via `--brief-file`/`--brief-stdin` with `shell=False`, and quotes SSH via `ssh -n -o BatchMode=yes` + remote `unset`. Manual fallbacks use POSIX `unset` + `<<'SKILLS_II_BRIEF_EOF'`. Load only the chosen provider reference:
+For Tier-2 CLI/tmux/SSH dispatch, prefer `<skill-dir>/scripts/safe_exec.py` (`repo-cmd`, `dispatch`; strictly non-Chief — exits `2` on `SKILLS_II_ROLE=chief`). It validates `fleet.json`, scrubs credential, runtime/preload, shell, git-injection, and role env vars (`SCRUB_ENV_VARS`), passes briefs via `--brief-file`/`--brief-stdin` with `shell=False`, and quotes SSH via `ssh -n -o BatchMode=yes -o ForwardAgent=no -o ClearAllForwardings=yes` + remote `unset`. Manual fallbacks use POSIX `unset` + `<<'SKILLS_II_BRIEF_EOF'`. Load only the chosen provider reference:
 
 - [Codex / ChatGPT](references/providers/codex.md)
 - [Claude Code](references/providers/claude.md)
