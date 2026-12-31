@@ -1416,9 +1416,9 @@ def test_v104_doctor_codex_hooks_native_universal_dup_and_inventory(tmp_path: Pa
     ])
     rep_no_hooks = json.loads(res_no_hooks.stdout)
     assert res_no_hooks.returncode == 0
-    assert [f["code"] for f in rep_no_hooks["findings"]] == ["inactive_chief_guard_hook"], rep_no_hooks
+    assert sorted(f["code"] for f in rep_no_hooks["findings"]) == ["duplicate_plugin_and_skills", "inactive_chief_guard_hook"], rep_no_hooks
 
-    # config.toml enabled = true WITHOUT hooks.json must STILL warn inactive_chief_guard_hook.
+    # config.toml enabled = true WITHOUT hooks.json must STILL warn inactive_chief_guard_hook (AND duplicate_plugin_and_skills).
     (x1 / "config.toml").write_text('[plugins."skills-ii@skills-ii"]\nenabled = true\n', encoding="utf-8")
     res_cfg_no_hooks = _run_install([
         "--providers", "codex",
@@ -1427,10 +1427,10 @@ def test_v104_doctor_codex_hooks_native_universal_dup_and_inventory(tmp_path: Pa
         "--doctor", "--json",
     ])
     assert res_cfg_no_hooks.returncode == 0
-    assert [f["code"] for f in json.loads(res_cfg_no_hooks.stdout)["findings"]] == ["inactive_chief_guard_hook"]
+    assert sorted(f["code"] for f in json.loads(res_cfg_no_hooks.stdout)["findings"]) == ["duplicate_plugin_and_skills", "inactive_chief_guard_hook"]
     (x1 / "config.toml").unlink()
 
-    # Adding .codex-plugin/hooks.json enables native-plugin detection (now warns duplicate_plugin_and_skills).
+    # Adding .codex-plugin/hooks.json enables native-plugin guard verification (drops inactive_chief_guard_hook).
     (cache_plug / ".codex-plugin").mkdir()
     (cache_plug / ".codex-plugin" / "hooks.json").write_text(
         (REPO_ROOT / ".codex-plugin" / "hooks.json").read_text(encoding="utf-8"),
@@ -1445,7 +1445,7 @@ def test_v104_doctor_codex_hooks_native_universal_dup_and_inventory(tmp_path: Pa
     rep_with_hooks = json.loads(res_with_hooks.stdout)
     assert res_with_hooks.returncode == 0
     assert [f["code"] for f in rep_with_hooks["findings"]] == ["duplicate_plugin_and_skills"], rep_with_hooks
-    assert rep_with_hooks["inventory"]["codex"].startswith("native-plugin+skills ("), rep_with_hooks
+    assert rep_with_hooks["inventory"]["codex"] == "native-plugin+skills (6/6)", rep_with_hooks
 
     # 2. Native Claude plugin + universal ~/.agents/skills emits duplicate_skill_root error.
     (c1 / "plugins").mkdir(parents=True)

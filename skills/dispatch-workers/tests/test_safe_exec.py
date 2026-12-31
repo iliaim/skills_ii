@@ -271,7 +271,7 @@ def test_dispatch_env_scrubbing_literal_metacharacters_and_lookup_isolation(tmp_
         poison_env = {k: f"leaked-{k}" for k in ALL_SCRUBBED if k != "DYLD_INSERT_LIBRARIES"}
         poison_env["SKILLS_II_ROLE"] = "worker"
 
-        # 1. File-delivered brief: literal metacharacters, all 8 env vars scrubbed, DEVNULL stdin, exact R0 Claude flags.
+        # 1. File-delivered brief: literal metacharacters, env vars scrubbed, DEVNULL stdin, exact R0 Claude flags.
         res = _run_safe_exec(
             ["dispatch", "--provider", "claude", "--role", "reviewer", "--profile", "R0", "--cwd", str(work), "--brief-file", str(brief_file), "--fleet-config", str(fleet)],
             env=poison_env,

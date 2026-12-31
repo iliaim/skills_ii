@@ -1054,17 +1054,47 @@ def test_v104_briefing_error_surfacing_github_items_and_html_cards(
         assert "[draft]" in md_ok
         assert any("failing CI, changes requested" in str(item.get("title", "")) for item in state_ok.get("blocked", []))
 
-        # claimsError surfaces in attention detail for partialCoverage track-work results.
+        # claimsError + claimsTimedOut + concurrent issuesError/prsError all surface together in attention detail.
         att: list[dict] = []
         board._collect_repo_briefing_items(
             {
                 "name": "demo",
                 "git": {"status": "ok"},
-                "tracker": {"mode": "track-work", "status": "partial", "partialCoverage": True, "claimsError": "claims boom"},
+                "tracker": {
+                    "mode": "track-work",
+                    "status": "partial",
+                    "partialCoverage": True,
+                    "queueError": "queue boom",
+                    "claimsError": "claims boom",
+                    "claimsTimedOut": True,
+                },
             },
             att, [], [], [],
         )
-        assert any("claims boom" in str(item.get("detail", "")) for item in att)
+        assert any(
+            "queue boom" in str(item.get("detail", ""))
+            and "claims boom" in str(item.get("detail", ""))
+            and "claims probe timed out" in str(item.get("detail", ""))
+            for item in att
+        )
+
+        # GitHub non-list issues JSON sets partialCoverage=True and issuesError alongside prsError.
+        def mock_issues_bad_and_pr_fail(argv, *, timeout, cwd=None):
+            cmd = list(argv)
+            if cmd[0] == "gh" and cmd[1] == "issue":
+                return _fake_completed(cmd, stdout="{}")
+            if cmd[0] == "gh" and cmd[1] == "pr":
+                return _fake_completed(cmd, returncode=1, stderr="pr down")
+            return _fake_completed(cmd, stdout="")
+
+        monkeypatch.setattr(board, "_run_readonly_cmd", mock_issues_bad_and_pr_fail)
+        gh_both = board._probe_github_tracker("acme/demo", time.monotonic() + 5.0, None)
+        assert gh_both["partialCoverage"] is True
+        assert "JSON array" in gh_both.get("issuesError", "")
+        assert gh_both.get("prsError") == "pr down"
+        att_gh: list[dict] = []
+        board._collect_repo_briefing_items({"name": "demo", "git": {"status": "ok"}, "tracker": gh_both}, att_gh, [], [], [])
+        assert any("JSON array" in str(item.get("detail", "")) and "pr down" in str(item.get("detail", "")) for item in att_gh)
 
         # HTML template renders Blocked / Red & In Flight cards with zero 'unsafe-inline' in CSP.
         html_out = board.render_html(state_ok)

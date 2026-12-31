@@ -69,8 +69,8 @@ def _filter_safe_path(raw_path: str, forbidden: Sequence[str] | None = None) -> 
             continue
         try:
             real_entry = str(Path(entry).resolve())
-        except OSError:
-            real_entry = entry
+        except (OSError, RuntimeError):
+            continue
         if not _has_forbidden_root(real_entry, blocked):
             safe_dirs.append(entry)
     return os.pathsep.join(safe_dirs)
@@ -596,7 +596,8 @@ def main(argv: list[str] | None = None) -> int:
             "overlayExists": overlay_path.is_file(),
             "providers": {},
         }
-        safe_env_path = _filter_safe_path(os.environ.get("PATH", ""))
+        forbidden = _forbidden_track_work_roots()
+        safe_env_path = _filter_safe_path(os.environ.get("PATH", ""), forbidden)
         providers = summary["fleet"].get("providers")
         for name, info in summary["providers"].items():
             configured = providers.get(name) if isinstance(providers, dict) else None
@@ -606,6 +607,15 @@ def main(argv: list[str] | None = None) -> int:
                     found = shutil.which(binary) if os.path.isabs(binary) else None
                 else:
                     found = shutil.which(binary, path=safe_env_path) if safe_env_path else None
+                if found is not None:
+                    abs_found = os.path.abspath(found)
+                    try:
+                        real_found = str(Path(abs_found).resolve())
+                    except (OSError, RuntimeError):
+                        found = None
+                    else:
+                        if _has_forbidden_root(abs_found, forbidden) or _has_forbidden_root(real_found, forbidden):
+                            found = None
                 found_ok = found is not None
             else:
                 found_ok = False

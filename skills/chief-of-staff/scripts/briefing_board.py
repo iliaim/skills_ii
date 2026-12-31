@@ -1400,13 +1400,14 @@ def _collect_repo_briefing_items(
 
     if tracker.get("partialCoverage") is True:
         cov_label = tracker.get("coverage", "partial")
-        p_detail = (
-            tracker.get("prsError")
-            or tracker.get("issuesError")
-            or tracker.get("queueError")
-            or tracker.get("claimsError")
-            or "Incomplete tracker coverage; verify before admission/close."
-        )
+        detail_parts = [
+            str(tracker[k])
+            for k in ("issuesError", "prsError", "queueError", "claimsError")
+            if tracker.get(k)
+        ]
+        if tracker.get("claimsTimedOut") is True:
+            detail_parts.append("claims probe timed out")
+        p_detail = "; ".join(detail_parts) or "Incomplete tracker coverage; verify before admission/close."
         attention.append(
             {
                 "title": f"[{label}] Tracker queue [partial coverage] ({cov_label})",

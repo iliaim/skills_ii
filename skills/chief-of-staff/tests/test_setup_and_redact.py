@@ -1019,3 +1019,14 @@ def test_v104_redact_patterns_and_setup_path_filtering(tmp_path: Path, monkeypat
     monkeypatch.setenv("PATH", f".:{tmp_bin}")
     det = setup_init.detect_providers(extra_bin_dirs=[])
     assert det["codex"]["installed"] is False
+
+    # main() also rejects absolute binary paths inside forbidden roots for configured_binary_found.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    fleet_path = tmp_path / "fleet.json"
+    fleet_path.write_text(json.dumps({"providers": {"codex": {"enabled": True, "binary": str(fake_codex)}}}), encoding="utf-8")
+    import io, contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        assert setup_init.main(["--repo-root", str(repo), "--fleet-config", str(fleet_path)]) == 0
+    assert json.loads(buf.getvalue())["providers"]["codex"]["configured_binary_found"] is False

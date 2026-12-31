@@ -640,7 +640,51 @@ def _has_codex_hooks_json(codex_home: Path) -> bool:
     return _has_pre_tool_use_guard(codex_home / "hooks.json", provider="codex")
 
 
+def _has_codex_native_plugin_installed(codex_home: Path) -> bool:
+    """Return True if a Codex skills-ii plugin installation exists (regardless of hook health)."""
+    config = _load_toml_safe(codex_home / "config.toml")
+    if isinstance(config, dict):
+        plugins_cfg = config.get("plugins")
+        if isinstance(plugins_cfg, dict):
+            saw_match = config_enabled = config_disabled = False
+            for key, value in plugins_cfg.items():
+                if not _is_skills_ii_plugin_id(key):
+                    continue
+                saw_match = True
+                if value is True or (isinstance(value, dict) and value.get("enabled") is True):
+                    config_enabled = True
+                elif value is False or (isinstance(value, dict) and value.get("enabled") is False):
+                    config_disabled = True
+            if saw_match and config_enabled:
+                return True
+            if saw_match and config_disabled:
+                return False
+
+    plugins_dir = codex_home / "plugins"
+    if (plugins_dir / PLUGIN_NAME).is_dir():
+        return True
+    cache_dir = plugins_dir / "cache"
+    if (cache_dir / PLUGIN_NAME).is_dir():
+        return True
+    if cache_dir.is_dir():
+        try:
+            for marketplace_dir in sorted(cache_dir.iterdir()):
+                if marketplace_dir.is_dir() and (marketplace_dir / PLUGIN_NAME).is_dir():
+                    return True
+        except OSError:
+            pass
+    if plugins_dir.is_dir():
+        try:
+            for manifest in sorted(plugins_dir.glob("*.json")):
+                if _extract_skills_ii_plugin_ids(_load_json_safe(manifest)):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
 def _has_codex_native_plugin(codex_home: Path) -> bool:
+    """Return True only if a Codex skills-ii native plugin is enabled AND has verified PreToolUse hook wiring."""
     config = _load_toml_safe(codex_home / "config.toml")
     config_enabled = False
     config_disabled = False
@@ -849,7 +893,7 @@ def _doctor_check_duplicates_and_legacy(
     if univ_skills:
         for prov, has_plugin in (
             ("claude", "claude" in providers and _has_claude_native_plugin(dirs["claude"].parent)),
-            ("codex", "codex" in providers and _has_codex_native_plugin(dirs["codex"].parent)),
+            ("codex", "codex" in providers and _has_codex_native_plugin_installed(dirs["codex"].parent)),
         ):
             if has_plugin and not installed_by_root.get(prov):
                 findings.append(
@@ -1013,8 +1057,9 @@ def _doctor_check_guard_hooks(
         codex_home = dirs["codex"].parent
         codex_skills_present = installed_by_root.get("codex", {})
         codex_native_plugin = _has_codex_native_plugin(codex_home)
+        codex_native_installed = _has_codex_native_plugin_installed(codex_home)
         codex_hooks_json = _has_codex_hooks_json(codex_home)
-        if codex_native_plugin and codex_skills_present:
+        if codex_native_installed and codex_skills_present:
             findings.append(
                 DoctorFinding(
                     severity="warning",
@@ -1083,12 +1128,12 @@ def run_doctor(
                     f"native-plugin+skills ({len(installed_by_root.get(p, {}))}/{len(canonical_names)})"
                     if (
                         (p == "claude" and _has_claude_native_plugin(dirs[p].parent) and installed_by_root.get(p))
-                        or (p == "codex" and _has_codex_native_plugin(dirs[p].parent) and installed_by_root.get(p))
+                        or (p == "codex" and _has_codex_native_plugin_installed(dirs[p].parent) and installed_by_root.get(p))
                     )
                     else (
                         "native-plugin" if (
                             (p == "claude" and _has_claude_native_plugin(dirs[p].parent))
-                            or (p == "codex" and _has_codex_native_plugin(dirs[p].parent))
+                            or (p == "codex" and _has_codex_native_plugin_installed(dirs[p].parent))
                         )
                         else (
                             f"skills ({len(installed_by_root.get(p, {}))}/{len(canonical_names)})"
