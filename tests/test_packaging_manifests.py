@@ -1593,3 +1593,62 @@ def test_v105_claude_guard_parity_versioned_cache_and_symlinked_hook_file(tmp_pa
     no_exec = _make_plugin(tmp_path / "no_exec_plug", "claude")
     (no_exec / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh").chmod(0o644)
     assert install._plugin_dir_has_guard(no_exec, provider="claude") is False
+
+
+def test_wake_hooks_manual_matchers_sync_with_plugin_hooks(tmp_path: Path) -> None:
+    install = _load_module("install_wake_hooks_doc_parity", REPO_ROOT / "scripts" / "install.py")
+    wake_doc = (REPO_ROOT / "skills" / "chief-of-staff" / "references" / "wake-hooks.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```json\n(.*?)\n```", wake_doc, flags=re.DOTALL)
+    assert len(blocks) == 3, f"Expected 3 JSON hook examples in wake-hooks.md, found {len(blocks)}"
+    claude_doc, codex_doc, agy_doc = (json.loads(block) for block in blocks)
+
+    claude_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "hooks.json").read_text(encoding="utf-8"))
+    codex_plugin = json.loads((REPO_ROOT / ".codex-plugin" / "hooks.json").read_text(encoding="utf-8"))
+    agy_plugin = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
+
+    assert claude_doc["hooks"]["PreToolUse"][0]["matcher"] == claude_plugin["hooks"]["PreToolUse"][0]["matcher"]
+    assert codex_doc["hooks"]["PreToolUse"][0]["matcher"] == codex_plugin["hooks"]["PreToolUse"][0]["matcher"]
+    assert (
+        agy_doc["chief-of-staff-guard"]["PreToolUse"][0]["matcher"]
+        == agy_plugin["chief-of-staff-guard"]["PreToolUse"][0]["matcher"]
+    )
+
+    claude_settings = tmp_path / "claude_settings.json"
+    codex_hooks = tmp_path / "codex_hooks.json"
+    agy_hooks = tmp_path / "agy_hooks.json"
+    claude_settings.write_text(json.dumps(claude_doc), encoding="utf-8")
+    codex_hooks.write_text(json.dumps(codex_doc), encoding="utf-8")
+    agy_hooks.write_text(json.dumps(agy_doc), encoding="utf-8")
+    assert install._has_pre_tool_use_guard(claude_settings, provider="claude") is True
+    assert install._has_pre_tool_use_guard(codex_hooks, provider="codex") is True
+    assert install._has_pre_tool_use_guard(agy_hooks, provider="antigravity") is True
+
+
+def test_dispatch_workers_docs_match_safe_exec_contract() -> None:
+    safe_exec = _load_module("safe_exec_doc_parity", REPO_ROOT / "skills" / "dispatch-workers" / "scripts" / "safe_exec.py")
+    dw_skill = (REPO_ROOT / "skills" / "dispatch-workers" / "SKILL.md").read_text(encoding="utf-8")
+    agy_doc = (REPO_ROOT / "skills" / "dispatch-workers" / "references" / "providers" / "agy.md").read_text(encoding="utf-8")
+    claude_doc = (REPO_ROOT / "skills" / "dispatch-workers" / "references" / "providers" / "claude.md").read_text(encoding="utf-8")
+    codex_doc = (REPO_ROOT / "skills" / "dispatch-workers" / "references" / "providers" / "codex.md").read_text(encoding="utf-8")
+    ac_agy_doc = (REPO_ROOT / "skills" / "agent-communication" / "references" / "antigravity.md").read_text(encoding="utf-8")
+
+    assert "8 metered" not in dw_skill
+    assert "SCRUB_ENV_VARS" in dw_skill
+    ssh_argv = safe_exec._build_remote_ssh_argv("dev@example.com", "/srv/app", ["claude"], needs_hooks_guard=False, settings_path=None)
+    for flag in ("ForwardAgent=no", "ClearAllForwardings=yes"):
+        assert flag in ssh_argv
+        assert flag in dw_skill and flag in codex_doc
+
+    guard_section = agy_doc.split("### Mandatory pre-launch guard check", 1)[1].split("\n\n```", 1)[0]
+    assert "--role worker" in guard_section and "--role resume" in guard_section
+
+    agy_vars = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "AGY_ADC_AUTH", "GOOGLE_APPLICATION_CREDENTIALS", "SKILLS_II_ROLE")
+    claude_vars = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY", "SKILLS_II_ROLE")
+    assert set(agy_vars) <= set(safe_exec.SCRUB_ENV_VARS)
+    assert set(claude_vars) <= set(safe_exec.SCRUB_ENV_VARS)
+    for var in agy_vars:
+        assert var in ac_agy_doc
+    agy_unsets = [line for line in agy_doc.splitlines() if line.strip().startswith("unset ")]
+    claude_unsets = [line for line in claude_doc.splitlines() if line.strip().startswith("unset ")]
+    assert len(agy_unsets) == 5 and all(all(v in ln.split() for v in agy_vars) for ln in agy_unsets)
+    assert len(claude_unsets) == 6 and all(all(v in ln.split() for v in claude_vars) for ln in claude_unsets)

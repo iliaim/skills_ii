@@ -122,4 +122,4 @@ SKILLS_II_BRIEF_EOF
 
 - Check `codex --version` / `--help` on the target host before first dispatch; desktop-bundled and shell `codex` binaries may differ.
 - Never run `codex exec` against the coordinator or main checkout for writable work unless `direct-local` was explicitly authorized.
-- For SSH hosts, prefer `safe_exec.py dispatch --host <host>` (which uses `ssh -n -o BatchMode=yes`, remote `unset`, and `shlex.quote`); capture the exact thread/session ID from structured output before tracking.
+- For SSH hosts, prefer `safe_exec.py dispatch --host <host>` (which uses `ssh -n -o BatchMode=yes -o ForwardAgent=no -o ClearAllForwardings=yes`, remote `unset`, and `shlex.quote`); capture the exact thread/session ID from structured output before tracking.

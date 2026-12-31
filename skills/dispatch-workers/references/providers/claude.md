@@ -10,7 +10,7 @@ Load only when dispatching a worker or cold reviewer to Claude Code or Claude De
 
 ## Tier-2 CLI and cross-host dispatch
 
-Prefer [safe_exec.py](../../scripts/safe_exec.py) (`<skill-dir>` = directory containing `dispatch-workers/SKILL.md`; strictly non-Chief, exits `2` if `SKILLS_II_ROLE=chief`), which validates `fleet.json`, scrubs metered/role env vars (including `ANTHROPIC_API_KEY` and `SKILLS_II_ROLE`), and delivers briefs with `shell=False`:
+Prefer [safe_exec.py](../../scripts/safe_exec.py) (`<skill-dir>` = directory containing `dispatch-workers/SKILL.md`; strictly non-Chief, exits `2` if `SKILLS_II_ROLE=chief`), which validates `fleet.json`, scrubs metered/role env vars (including `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_API_KEY`, and `SKILLS_II_ROLE`), and delivers briefs with `shell=False`:
 
 ```sh
 python3 <skill-dir>/scripts/safe_exec.py dispatch \
@@ -18,13 +18,13 @@ python3 <skill-dir>/scripts/safe_exec.py dispatch \
   --cwd <repo-or-worktree> --brief-file <review-brief.txt>
 ```
 
-When running a manual shell fallback, always use a **POSIX subshell `unset`** (`ANTHROPIC_API_KEY` and `SKILLS_II_ROLE`) plus a **single-quoted heredoc `<<'SKILLS_II_BRIEF_EOF'`** so arbitrary brief text never undergoes shell expansion and `< /dev/null` prevents stdin hangs:
+When running a manual shell fallback, always use a **POSIX subshell `unset`** (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_API_KEY`, and `SKILLS_II_ROLE`) plus a **single-quoted heredoc `<<'SKILLS_II_BRIEF_EOF'`** so arbitrary brief text never undergoes shell expansion and `< /dev/null` prevents stdin hangs:
 
 - **Worker launch** (pre-verified isolated worktree, `--permission-mode acceptEdits`, strict MCP):
 
 ```sh
 (
-  unset ANTHROPIC_API_KEY SKILLS_II_ROLE
+  unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_API_KEY SKILLS_II_ROLE
   brief=$(cat <<'SKILLS_II_BRIEF_EOF'
 <literal worker brief>
 SKILLS_II_BRIEF_EOF
@@ -39,7 +39,7 @@ SKILLS_II_BRIEF_EOF
 
 ```sh
 (
-  unset ANTHROPIC_API_KEY SKILLS_II_ROLE
+  unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_API_KEY SKILLS_II_ROLE
   brief=$(cat <<'SKILLS_II_BRIEF_EOF'
 <literal cold review brief + prefetched diff/contract/CI bundle pointers>
 SKILLS_II_BRIEF_EOF
@@ -60,7 +60,7 @@ python3 <skill-dir>/scripts/safe_exec.py dispatch \
 
 # Manual POSIX fallback inside a fresh 0700 empty temp dir (cd "$empty_dir"):
 (
-  unset ANTHROPIC_API_KEY SKILLS_II_ROLE
+  unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_API_KEY SKILLS_II_ROLE
   question=$(cat <<'SKILLS_II_BRIEF_EOF'
 <sanitized technical question only — zero repo code, paths, or secrets>
 SKILLS_II_BRIEF_EOF
@@ -76,7 +76,7 @@ SKILLS_II_BRIEF_EOF
 
 ```sh
 (
-  unset ANTHROPIC_API_KEY SKILLS_II_ROLE
+  unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_API_KEY SKILLS_II_ROLE
   brief=$(cat <<'SKILLS_II_BRIEF_EOF'
 <literal runtime verification brief>
 SKILLS_II_BRIEF_EOF
@@ -95,12 +95,12 @@ SKILLS_II_BRIEF_EOF
 
 ```sh
 (
-  unset ANTHROPIC_API_KEY SKILLS_II_ROLE
+  unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_API_KEY SKILLS_II_ROLE
   claude --resume <session-id>
 )
 # or non-interactive single turn:
 (
-  unset ANTHROPIC_API_KEY SKILLS_II_ROLE
+  unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_API_KEY SKILLS_II_ROLE
   followup=$(cat <<'SKILLS_II_BRIEF_EOF'
 <literal follow-up>
 SKILLS_II_BRIEF_EOF

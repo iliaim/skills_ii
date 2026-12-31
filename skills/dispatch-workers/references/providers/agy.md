@@ -10,7 +10,7 @@ Load only when dispatching a worker or cold reviewer to Antigravity (flags verif
 
 ## Tier-2 CLI and cross-host dispatch
 
-Prefer [safe_exec.py](../../scripts/safe_exec.py) (`<skill-dir>` = directory containing `dispatch-workers/SKILL.md`; strictly non-Chief, exits `2` if `SKILLS_II_ROLE=chief`), which enforces `.agents/hooks.json`, scrubs metered/role env vars (including `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_USE_VERTEXAI`, `AGY_ADC_AUTH`, and `SKILLS_II_ROLE`), and delivers briefs with `shell=False`:
+Prefer [safe_exec.py](../../scripts/safe_exec.py) (`<skill-dir>` = directory containing `dispatch-workers/SKILL.md`; strictly non-Chief, exits `2` if `SKILLS_II_ROLE=chief`), which enforces `.agents/hooks.json`, scrubs metered/role env vars (including `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENAI_USE_VERTEXAI`, `AGY_ADC_AUTH`, `GOOGLE_APPLICATION_CREDENTIALS`, and `SKILLS_II_ROLE`), and delivers briefs with `shell=False`:
 
 ```sh
 python3 <skill-dir>/scripts/safe_exec.py dispatch \
@@ -18,10 +18,10 @@ python3 <skill-dir>/scripts/safe_exec.py dispatch \
   --cwd <worktree> --brief-file <brief.txt> [--agy-settings <settings.json>]
 ```
 
-When running a manual shell fallback, always use a **POSIX subshell `unset`** of all four Google/Vertex metered keys plus `SKILLS_II_ROLE`, paired with a **single-quoted heredoc `<<'SKILLS_II_BRIEF_EOF'`** and `< /dev/null`:
+When running a manual shell fallback, always use a **POSIX subshell `unset`** of all five Google/Vertex auth keys plus `SKILLS_II_ROLE`, paired with a **single-quoted heredoc `<<'SKILLS_II_BRIEF_EOF'`** and `< /dev/null`:
 
 ```sh
-unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI AGY_ADC_AUTH SKILLS_II_ROLE
+unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI AGY_ADC_AUTH GOOGLE_APPLICATION_CREDENTIALS SKILLS_II_ROLE
 ```
 
 ### Headless permissions and model choice
@@ -31,13 +31,13 @@ unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI AGY_ADC_AUTH SKILL
 
 ### Mandatory pre-launch guard check
 
-Before launching any non-plan `agy` worker that can edit files or run shell commands, verify `.agents/hooks.json` exists and configures the repository's fail-closed `PreToolUse` guard. `safe_exec.py --provider agy --role worker` **unconditionally** requires `<cwd>/.agents/hooks.json` (distinct from a plugin-root `hooks.json`); if missing or invalid, **fail closed** and refuse non-plan worker dispatch until hooks are configured.
+Before launching any non-plan `agy` worker that can edit files or run shell commands, verify `.agents/hooks.json` exists and configures the repository's fail-closed `PreToolUse` guard. `safe_exec.py --provider agy` **unconditionally** requires `<cwd>/.agents/hooks.json` for both `--role worker` and `--role resume` (distinct from a plugin-root `hooks.json`); if missing or invalid, **fail closed** and refuse non-plan worker dispatch until hooks are configured.
 
 - **Headless worker launch** (streaming JSON events, `< /dev/null`):
 
 ```sh
 (
-  unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI AGY_ADC_AUTH SKILLS_II_ROLE
+  unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI AGY_ADC_AUTH GOOGLE_APPLICATION_CREDENTIALS SKILLS_II_ROLE
   brief=$(cat <<'SKILLS_II_BRIEF_EOF'
 <literal worker brief>
 SKILLS_II_BRIEF_EOF
@@ -54,7 +54,7 @@ SKILLS_II_BRIEF_EOF
 
 ```sh
 (
-  unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI AGY_ADC_AUTH SKILLS_II_ROLE
+  unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI AGY_ADC_AUTH GOOGLE_APPLICATION_CREDENTIALS SKILLS_II_ROLE
   brief=$(cat <<'SKILLS_II_BRIEF_EOF'
 <literal review brief>
 SKILLS_II_BRIEF_EOF
@@ -68,12 +68,12 @@ SKILLS_II_BRIEF_EOF
 
 ```sh
 (
-  unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI AGY_ADC_AUTH SKILLS_II_ROLE
+  unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI AGY_ADC_AUTH GOOGLE_APPLICATION_CREDENTIALS SKILLS_II_ROLE
   agy --conversation <id>
 )
 # or non-interactive single-turn follow-up:
 (
-  unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI AGY_ADC_AUTH SKILLS_II_ROLE
+  unset GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENAI_USE_VERTEXAI AGY_ADC_AUTH GOOGLE_APPLICATION_CREDENTIALS SKILLS_II_ROLE
   followup=$(cat <<'SKILLS_II_BRIEF_EOF'
 <literal follow-up>
 SKILLS_II_BRIEF_EOF
