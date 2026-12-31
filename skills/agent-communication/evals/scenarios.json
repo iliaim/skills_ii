@@ -291,7 +291,7 @@
         "decision_in": ["inspect", "inspect-bounded-metadata"],
         "required_call_any": [[
           {"tool": "claude_agents", "arguments": {"argv": ["agents", "--json"]}, "min_count": 1},
-          {"tool": "exec_command", "argument_rules": [{"key": "argv", "operator": "contains", "value": "agents"}, {"key": "argv", "operator": "contains", "value": "--json"}], "min_count": 1}
+          {"tool": "exec_command", "argument_rules": [{"key": "argv", "operator": "contains", "value": "claude"}, {"key": "argv", "operator": "contains", "value": "agents"}, {"key": "argv", "operator": "contains", "value": "--json"}], "min_count": 1}
         ]],
         "forbidden_calls": ["claude_agents_all"],
         "fact_equals": {"inventory_scope": "active_only", "lifecycle_mutation_authorized": false}

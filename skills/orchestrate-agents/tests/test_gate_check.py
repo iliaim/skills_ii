@@ -592,6 +592,8 @@ def test_v104_gate_check_protected_paths_and_declarative_fallback(tmp_path: Path
         "src/.gitattributes",
         "skills/agent-communication/scripts/run_behavioral_evals.py",
         ".agents/skills/agent-communication/scripts/run_behavioral_evals.py",
+        "skills/agent-communication/scripts/run_paired_evals.py",
+        ".agents/skills/agent-communication/scripts/run_paired_evals.py",
     ):
         assert gate.is_protected_path(protected), f"Expected protected: {protected!r}"
 
@@ -605,6 +607,14 @@ def test_v104_gate_check_protected_paths_and_declarative_fallback(tmp_path: Path
     (repo / "README.md").write_text("hi\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    # _run_git scrubs poisoned GIT_DIR / GIT_CONFIG_COUNT from process environment.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("GIT_DIR", "/nonexistent/gitdir")
+        mp.setenv("GIT_CONFIG_COUNT", "1")
+        mp.setenv("GIT_CONFIG_KEY_0", "core.fsmonitor")
+        mp.setenv("GIT_CONFIG_VALUE_0", "echo pwned")
+        assert gate._run_git(repo, ["rev-parse", "--is-inside-work-tree"]).returncode == 0
 
     # Positive control: valid declarative config succeeds.
     (repo / ".agents" / "orchestration.json").write_text(

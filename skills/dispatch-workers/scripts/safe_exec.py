@@ -31,9 +31,16 @@ SCRUB_ENV_VARS: tuple[str, ...] = (
     "GOOGLE_APPLICATION_CREDENTIALS",
     "XAI_API_KEY",
     "NODE_OPTIONS",
+    "NODE_PATH",
     "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
     "LD_PRELOAD",
     "DYLD_INSERT_LIBRARIES",
+    "BASH_ENV",
+    "ENV",
+    "GIT_SSH_COMMAND",
     "SKILLS_II_ROLE",
 )
 _REMOTE_TRUSTED_BIN_DIRS = frozenset({
@@ -143,12 +150,24 @@ def _read_regular_nofollow(path: Path, label: str, *, require_0600: bool = False
             os.close(fd)
 
 
+_GIT_SCRUB_ENV_VARS: tuple[str, ...] = (
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_EXTERNAL_DIFF",
+    "GIT_EXEC_PATH", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE",
+)
+
+
 def _run_git_safe(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    env = _scrubbed_env()
+    for key in _GIT_SCRUB_ENV_VARS:
+        env.pop(key, None)
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     try:
         return subprocess.run(
             argv,
             shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            env=_scrubbed_env(), timeout=_GIT_TIMEOUT_SECONDS, check=False,
+            env=env, timeout=_GIT_TIMEOUT_SECONDS, check=False,
         )
     except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
         raise SafeExecError(f"git command failed: {exc}") from exc
@@ -274,7 +293,7 @@ def _validate_binary(
     if "/" in binary:
         norm_bin = _norm_path(binary)
         bin_path = Path(norm_bin)
-        if _has_unsafe_symlink(bin_path):
+        if not remote and _has_unsafe_symlink(bin_path):
             raise SafeExecError(f"Refusing symlinked binary or parent dir: {binary!r}")
         untrusted = _untrusted_binary_roots()
         for raw_extra in extra_untrusted_roots:
@@ -289,11 +308,12 @@ def _validate_binary(
             except OSError:
                 pass
         candidates = [_norm_path(os.path.abspath(norm_bin))]
-        try:
-            if bin_path.exists():
-                candidates.append(_norm_path(str(bin_path.resolve())))
-        except OSError:
-            pass
+        if not remote:
+            try:
+                if bin_path.exists():
+                    candidates.append(_norm_path(str(bin_path.resolve())))
+            except OSError:
+                pass
         for cand in candidates:
             for bad in untrusted:
                 b = bad.rstrip("/")
@@ -518,7 +538,7 @@ def _run_dispatch(args: argparse.Namespace) -> int:
         raise SafeExecError("Refusing NUL byte in brief payload.")
 
     def _exec_with_cwd(run_cwd: str) -> int:
-        if ssh_target is None and args.provider == "agy" and args.role == "worker":
+        if ssh_target is None and args.provider == "agy" and args.role in ("worker", "resume"):
             hooks_raw = _read_regular_nofollow(Path(run_cwd) / ".agents" / "hooks.json", ".agents/hooks.json")
             try:
                 if not isinstance(json.loads(hooks_raw), dict):
@@ -536,7 +556,7 @@ def _run_dispatch(args: argparse.Namespace) -> int:
             quoted = " ".join(shlex.quote(tok) for tok in inner)
             hooks_guard = (
                 "[ -d .agents ] && [ ! -L .agents ] && [ -f .agents/hooks.json ] && [ ! -L .agents/hooks.json ] && "
-                if (args.provider == "agy" and args.role == "worker")
+                if (args.provider == "agy" and args.role in ("worker", "resume"))
                 else ""
             )
             settings_guard = (

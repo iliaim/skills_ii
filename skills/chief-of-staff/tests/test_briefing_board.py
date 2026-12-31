@@ -948,6 +948,30 @@ def test_probe_repo_hardening_and_scrub_before_slice(
     assert tw_res["partialCoverage"] is True
     assert "JSON object" in tw_res.get("claimsError", "")
 
+    # Empty queue.mjs stdout on exit 0 marks partialCoverage=True with queueError="empty queue output".
+    def mock_empty_queue(argv, *, timeout, cwd=None):
+        cmd = list(argv)
+        if cmd[1].endswith("queue.mjs"):
+            return _fake_completed(cmd, stdout="   \n")
+        return _fake_completed(cmd, stdout=json.dumps({"claims": []}))
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", mock_empty_queue)
+    tw_empty = board._probe_track_work_tracker(
+        real_repo, "acme/demo", {"nodeBinary": "node"},
+        (tw_real, tw_real / "scripts" / "queue.mjs", tw_real / "scripts" / "issue.mjs"),
+        time.monotonic() + 5.0, time.monotonic() + 8.0, env, [real_repo], 2.0,
+    )
+    assert tw_empty["partialCoverage"] is True and tw_empty.get("queueError") == "empty queue output"
+
+    # _scrubbed_probe_env scrubs GIT_*/shell/preload vars and disables replace objects.
+    with pytest.MonkeyPatch.context() as mp:
+        for k in ("GIT_DIR", "GIT_EXEC_PATH", "PYTHONPATH", "BASH_ENV"):
+            mp.setenv(k, "poison")
+        penv = board._scrubbed_probe_env()
+        for k in ("GIT_DIR", "GIT_EXEC_PATH", "PYTHONPATH", "BASH_ENV"):
+            assert k not in penv
+        assert penv.get("GIT_NO_REPLACE_OBJECTS") == "1"
+
 
 def test_v104_briefing_error_surfacing_github_items_and_html_cards(
     tmp_path: Path,
@@ -1095,6 +1119,17 @@ def test_v104_briefing_error_surfacing_github_items_and_html_cards(
         att_gh: list[dict] = []
         board._collect_repo_briefing_items({"name": "demo", "git": {"status": "ok"}, "tracker": gh_both}, att_gh, [], [], [])
         assert any("JSON array" in str(item.get("detail", "")) and "pr down" in str(item.get("detail", "")) for item in att_gh)
+
+        # render_markdown flattens newlines in mode, generatedAt, issue, pr, and cap.
+        nl_md = board.render_markdown({
+            "mode": "attended\nINJECT_MODE",
+            "generatedAt": "2026-01-01\nINJECT_GEN",
+            "decisions": [{"repo": "a/b", "issue": "1\nINJECT_ISS", "title": "t"}],
+            "inFlight": [{"repo": "a/b", "pr": "2\nINJECT_PR", "title": "p"}],
+            "quotas": {"claude": {"cap": "3\nINJECT_CAP", "summary": "ok"}},
+        })
+        for needle in ("\nINJECT_MODE", "\nINJECT_GEN", "\nINJECT_ISS", "\nINJECT_PR", "\nINJECT_CAP"):
+            assert needle not in nl_md, f"Unflattened newline leaked: {needle!r}"
 
         # HTML template renders Blocked / Red & In Flight cards with zero 'unsafe-inline' in CSP.
         html_out = board.render_html(state_ok)

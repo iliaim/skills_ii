@@ -509,9 +509,30 @@ _SCRUBBED_PROBE_ENV_VARS: tuple[str, ...] = (
     "GOOGLE_APPLICATION_CREDENTIALS",
     "XAI_API_KEY",
     "NODE_OPTIONS",
+    "NODE_PATH",
     "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
     "LD_PRELOAD",
     "DYLD_INSERT_LIBRARIES",
+    "BASH_ENV",
+    "ENV",
+    "GIT_SSH_COMMAND",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_EXEC_PATH",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_GRAFT_FILE",
 )
 
 
@@ -519,6 +540,7 @@ def _scrubbed_probe_env() -> dict[str, str]:
     env = dict(os.environ)
     for key in _SCRUBBED_PROBE_ENV_VARS:
         env.pop(key, None)
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return env
 
 
@@ -750,17 +772,23 @@ def _probe_track_work_tracker(
                 "error": _proc_error_text(q_proc),
             }
 
-        raw_queue = json.loads(q_proc.stdout) if q_proc.stdout.strip() else {}
         queue_error: str | None = None
-        if not isinstance(raw_queue, dict):
+        if not q_proc.stdout.strip():
             queue_data: dict[str, Any] = {}
-            queue_error = "queue output must be a JSON object"
+            queue_error = "empty queue output"
             partial_coverage = True
             coverage = None
         else:
-            queue_data = raw_queue
-            coverage = queue_data.get("coverage")
-            partial_coverage = (q_proc.returncode == 6) or (coverage not in (None, "complete"))
+            raw_queue = json.loads(q_proc.stdout)
+            if not isinstance(raw_queue, dict):
+                queue_data = {}
+                queue_error = "queue output must be a JSON object"
+                partial_coverage = True
+                coverage = None
+            else:
+                queue_data = raw_queue
+                coverage = queue_data.get("coverage")
+                partial_coverage = (q_proc.returncode == 6) or (coverage not in (None, "complete"))
 
         claims_data, claims_error, claims_timed_out, claims_partial = _probe_track_work_claims(
             node_bin, issue_script, repo_slug, repo_path, tracker_deadline
@@ -1680,8 +1708,8 @@ def render_markdown(state: dict[str, Any]) -> str:
     banner_suffix = (" " + " ".join(banners)) if banners else ""
 
     lines: list[str] = [
-        f"# Executive Briefing ({scrubbed.get('mode', 'attended')}){banner_suffix}",
-        f"_Generated: {scrubbed.get('generatedAt', '')}_",
+        f"# Executive Briefing ({_flat_text(scrubbed.get('mode', 'attended'))}){banner_suffix}",
+        f"_Generated: {_flat_text(scrubbed.get('generatedAt', ''))}_",
         "",
         "## Needs Your Decision",
     ]
@@ -1689,7 +1717,7 @@ def render_markdown(state: dict[str, Any]) -> str:
     if decisions:
         for item in decisions:
             tag = " [stale]" if item.get("stale") else ""
-            ref = f"#{item['issue']} " if item.get("issue") is not None else ""
+            ref = f"#{_flat_text(item['issue'])} " if item.get("issue") is not None else ""
             repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
             lines.append(f"- {repo_pfx}{ref}{_flat_text(item.get('title', ''))}{tag}")
     else:
@@ -1705,7 +1733,7 @@ def render_markdown(state: dict[str, Any]) -> str:
                 tags += " [stale]"
             if item.get("partialCoverage") and "[partial coverage]" not in title:
                 tags += " [partial coverage]"
-            ref = f"#{item['issue']} " if item.get("issue") is not None else ""
+            ref = f"#{_flat_text(item['issue'])} " if item.get("issue") is not None else ""
             repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
             lines.append(f"- {repo_pfx}{ref}{title}{tags}")
     else:
@@ -1715,7 +1743,7 @@ def render_markdown(state: dict[str, Any]) -> str:
     shipped = scrubbed.get("shipped") or []
     if shipped:
         for item in shipped:
-            ref = f"#{item['issue']} " if item.get("issue") is not None else ""
+            ref = f"#{_flat_text(item['issue'])} " if item.get("issue") is not None else ""
             repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
             lines.append(f"- {repo_pfx}{ref}{_flat_text(item.get('title', ''))}")
     else:
@@ -1729,9 +1757,9 @@ def render_markdown(state: dict[str, Any]) -> str:
             tag = " [stale]" if item.get("stale") else ""
             repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
             if item.get("pr") is not None:
-                ref = f"PR #{item['pr']} "
+                ref = f"PR #{_flat_text(item['pr'])} "
             elif item.get("issue") is not None:
-                ref = f"#{item['issue']} "
+                ref = f"#{_flat_text(item['issue'])} "
             else:
                 ref = ""
             ident = f" ({_flat_text(item['identity'])})" if item.get("identity") else ""
@@ -1748,7 +1776,7 @@ def render_markdown(state: dict[str, Any]) -> str:
             if not isinstance(info, dict):
                 continue
             tag = " [stale]" if info.get("stale") else ""
-            cap_str = f" (cap {info['cap']})" if info.get("cap") is not None else ""
+            cap_str = f" (cap {_flat_text(info['cap'])})" if info.get("cap") is not None else ""
             summary = _flat_text(info.get("summary", info.get("status", "unknown")))
             detail = _flat_text(info.get("detail", ""))
             detail_suffix = f" — {detail}" if detail else ""

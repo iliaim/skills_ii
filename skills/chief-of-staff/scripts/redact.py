@@ -36,6 +36,7 @@ SENSITIVE_KEYS: frozenset[str] = HTTP_HEADER_KEYS | frozenset(
         "refreshtoken",
         "refresh_token",
         "id_token",
+        "idtoken",
         "api_key",
         "apikey",
         "client_secret",
@@ -80,8 +81,15 @@ RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
         "[REDACTED_SLACK_TOKEN]",
     ),
     (
-        ("token=", "api_key=", "apikey=", "access_token=", "auth_token=", "client_secret=", "refresh_token=", "id_token=", "secret=", "password="),
-        re.compile(r"(?i)([?&](?:token|api_key|apikey|access_token|auth_token|client_secret|refresh_token|id_token|secret|password)=)[^&\s\"'<>]+"),
+        (
+            "token=", "api_key=", "apikey=", "access_token=", "accesstoken=", "auth_token=", "authtoken=",
+            "client_secret=", "clientsecret=", "refresh_token=", "refreshtoken=", "private_key=", "privatekey=",
+            "id_token=", "idtoken=", "secret=", "password=",
+        ),
+        re.compile(
+            r"(?i)([?&](?:token|api_key|apikey|access_token|accesstoken|auth_token|authtoken|"
+            r"client_secret|clientsecret|refresh_token|refreshtoken|private_key|privatekey|id_token|idtoken|secret|password)=)[^&\s\"'<>]+"
+        ),
         r"\1[REDACTED]",
     ),
     (
@@ -236,7 +244,7 @@ def _protected_root_dirs() -> frozenset[Path]:
         Path("/var/tmp"),  # nosec B108
         Path("/etc"),
         Path("/private"),
-        Path("/private/tmp"),
+        Path("/private/tmp"),  # nosec B108
         Path("/private/var"),
         Path("/private/var/tmp"),  # nosec B108
         Path("/private/etc"),
@@ -338,7 +346,7 @@ def _scrub_inline_json(text: str, *, redact_unclosed: bool = False) -> str:
             parts.append(f"[REDACTED]{opener}")
             pos = close_idx + 1
         elif redact_unclosed:
-            parts.append(f"[REDACTED]{opener}")
+            parts.append("[REDACTED]")
             pos = length
         else:
             pos = match.end()

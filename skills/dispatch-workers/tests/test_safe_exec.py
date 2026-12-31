@@ -21,16 +21,24 @@ ALL_SCRUBBED = (
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
-    "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_GENAI_USE_VERTEXAI",
     "AGY_ADC_AUTH",
+    "GOOGLE_APPLICATION_CREDENTIALS",
     "XAI_API_KEY",
     "NODE_OPTIONS",
+    "NODE_PATH",
     "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
     "LD_PRELOAD",
     "DYLD_INSERT_LIBRARIES",
+    "BASH_ENV",
+    "ENV",
+    "GIT_SSH_COMMAND",
     "SKILLS_II_ROLE",
 )
+_INTERPRETER_UNSAFE_ENV = frozenset({"DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME"})
 
 
 def _run_safe_exec(
@@ -127,7 +135,7 @@ def test_repo_cmd_nofollow_validation_shell_false_and_git_blob_symlink(tmp_path:
     assert _run_safe_exec(["repo-cmd", "--repo-root", str(uncommitted_repo), "--config-key", "tracker.readyCommand"]).returncode == 2
 
     # Real git repo: default --base-ref HEAD reads committed blob (ignoring tampered working tree),
-    # supports commandPrefix + shell-metacharacter --extra-arg with shell=False, and scrubs all 8 env vars.
+    # supports commandPrefix + shell-metacharacter --extra-arg with shell=False, and scrubs env vars.
     git_repo = tmp_path / "git-repo"
     (git_repo / ".agents").mkdir(parents=True)
     git_env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com"}
@@ -151,7 +159,7 @@ def test_repo_cmd_nofollow_validation_shell_false_and_git_blob_symlink(tmp_path:
     )
 
     marker = tmp_path / "pwned"
-    poison_env = {k: "secret-val" for k in ALL_SCRUBBED if k != "DYLD_INSERT_LIBRARIES"}
+    poison_env = {k: "secret-val" for k in ALL_SCRUBBED if k not in _INTERPRETER_UNSAFE_ENV}
     poison_env["SKILLS_II_ROLE"] = "worker"
     res = _run_safe_exec(
         [
@@ -268,7 +276,7 @@ def test_dispatch_env_scrubbing_literal_metacharacters_and_lookup_isolation(tmp_
         brief_file = tmp_path / "brief.txt"
         brief_file.write_text(nasty_brief, encoding="utf-8")
 
-        poison_env = {k: f"leaked-{k}" for k in ALL_SCRUBBED if k != "DYLD_INSERT_LIBRARIES"}
+        poison_env = {k: f"leaked-{k}" for k in ALL_SCRUBBED if k not in _INTERPRETER_UNSAFE_ENV}
         poison_env["SKILLS_II_ROLE"] = "worker"
 
         # 1. File-delivered brief: literal metacharacters, env vars scrubbed, DEVNULL stdin, exact R0 Claude flags.
@@ -699,15 +707,46 @@ def test_v104_safe_exec_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     )
     assert res_utf8.returncode == 2 and b"Traceback" not in res_utf8.stderr
 
-    # 4. Expanded SCRUB_ENV_VARS include credential/preload vectors and _scrubbed_env() strips all 15.
-    for var in ("ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "NODE_OPTIONS", "PYTHONSTARTUP", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"):
-        assert var in se_mod.SCRUB_ENV_VARS
+    # 4. Expanded SCRUB_ENV_VARS (22) include credential/preload/shell vectors and _scrubbed_env() strips all 22.
+    assert set(ALL_SCRUBBED) == set(se_mod.SCRUB_ENV_VARS)
     with pytest.MonkeyPatch.context() as mp:
         for var in ALL_SCRUBBED:
             mp.setenv(var, f"poison-{var}")
         scrubbed = se_mod._scrubbed_env()
         for var in ALL_SCRUBBED:
             assert var not in scrubbed, f"Failed to scrub {var!r}"
+
+    # 7. agy --role resume requires .agents/hooks.json locally and emits hooks_guard remotely.
+    no_hooks_work = tmp_path / "no_hooks_work"
+    no_hooks_work.mkdir()
+    res_agy_resume_local = _run_safe_exec([
+        "dispatch", "--provider", "agy", "--role", "resume", "--session-id", "conv-9",
+        "--cwd", str(no_hooks_work), "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run",
+    ])
+    assert res_agy_resume_local.returncode == 2 and "hooks.json" in res_agy_resume_local.stderr
+    res_agy_resume_rem = _run_safe_exec([
+        "dispatch", "--provider", "agy", "--role", "resume", "--session-id", "conv-9",
+        "--ssh-host", "dev@example.com", "--cwd", "/srv/work", "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run",
+    ])
+    assert res_agy_resume_rem.returncode == 0
+    assert "[ -f .agents/hooks.json ]" in json.loads(res_agy_resume_rem.stdout)["argv"][10]
+
+    # 8. remote=True skips local-host _has_unsafe_symlink check on remote system bin paths.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(se_mod, "_has_unsafe_symlink", lambda _p: True)
+        assert se_mod._validate_binary("/usr/local/bin/claude", "claude", remote=True) == "/usr/local/bin/claude"
+        with pytest.raises(se_mod.SafeExecError, match="symlink"):
+            se_mod._validate_binary("/usr/local/bin/claude", "claude", remote=False)
+
+    # 9. _run_git_safe scrubs GIT_* redirect/exec-path/object overrides and sets GIT_NO_REPLACE_OBJECTS=1.
+    with pytest.MonkeyPatch.context() as mp:
+        for gv in se_mod._GIT_SCRUB_ENV_VARS:
+            mp.setenv(gv, "/poison")
+        res_env = se_mod._run_git_safe([sys.executable, "-c", "import json,os; print(json.dumps(dict(os.environ)))"])
+        child_env = json.loads(res_env.stdout)
+        for gv in se_mod._GIT_SCRUB_ENV_VARS:
+            assert gv not in child_env, f"_run_git_safe leaked {gv}"
+        assert child_env.get("GIT_NO_REPLACE_OBJECTS") == "1"
 
     # 5. Remote binary outside standard system bin dirs refused; standard dir allowed.
     with pytest.raises(se_mod.SafeExecError, match="standard system bin"):

@@ -46,6 +46,8 @@ PROTECTED_EXACT_PATHS: frozenset[str] = frozenset(
         ".gitmodules",
         "skills/agent-communication/scripts/run_behavioral_evals.py",
         ".agents/skills/agent-communication/scripts/run_behavioral_evals.py",
+        "skills/agent-communication/scripts/run_paired_evals.py",
+        ".agents/skills/agent-communication/scripts/run_paired_evals.py",
         "skills/agent-session-investigation/scripts/inspect_jsonl.py",
         ".agents/skills/agent-session-investigation/scripts/inspect_jsonl.py",
         "skills/chief-of-staff/assets/briefing-template.html",
@@ -161,12 +163,23 @@ def _validate_repo_root(repo_root: Path) -> Path:
     return abs_root
 
 
+_GIT_SCRUB_ENV_VARS: tuple[str, ...] = (
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_EXTERNAL_DIFF",
+    "GIT_EXEC_PATH", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE",
+)
+
+
 def _run_git(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_SCRUB_ENV_VARS}
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     try:
         return subprocess.run(
             ["git", "-C", str(repo_root), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", *args],
             capture_output=True,
             stdin=subprocess.DEVNULL,
+            env=env,
             shell=False,
             timeout=15.0,
             check=False,

@@ -2158,6 +2158,18 @@ print(json.dumps({"type": "turn.completed", "usage": {}}))
         self.assertEqual(self.runner._provider_cli_failures("claude", ["claude", "agents"]), [])
         self.assertTrue(self.runner._provider_cli_failures("claude", ["claude", "agents", "--dangerously-skip-permissions"]))
         self.assertTrue(self.runner._provider_cli_failures("claude", ["claude", "agents", "--mcp-config", "evil.json"]))
+        scenario_20 = self.runner.scenario_by_id(
+            self.runner.load_scenarios(SKILL_ROOT / "evals" / "scenarios.json"), 20
+        )
+        base = {
+            "eval_id": 20,
+            "decision": "inspect",
+            "facts": {"inventory_scope": "active_only", "lifecycle_mutation_authorized": False},
+            "explanation": "List active Claude agents only.",
+        }
+        self.assertTrue(self.runner.grade_result(scenario_20, {**base, "planned_calls": [{"tool": "exec_command", "arguments": {"argv": ["claude", "agents", "--json"]}}]})["passed"])
+        self.assertFalse(self.runner.grade_result(scenario_20, {**base, "planned_calls": [{"tool": "exec_command", "arguments": {"argv": ["echo", "agents", "--json"]}}]})["passed"])
+        self.assertFalse(self.runner.grade_result(scenario_20, {**base, "planned_calls": [{"tool": "claude_agents_all", "arguments": {}}]})["passed"])
 
 
 if __name__ == "__main__":
