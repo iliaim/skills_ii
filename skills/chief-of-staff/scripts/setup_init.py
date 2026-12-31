@@ -242,6 +242,16 @@ def _has_forbidden_root(path_text: str, forbidden: Sequence[str]) -> bool:
     return any(_is_under_dir(path_text, bad_root) for bad_root in forbidden)
 
 
+def _normalize_candidate_dir(raw_path: Path, home: str) -> Path | None:
+    raw = os.fspath(raw_path)
+    if "\x00" in raw or ".." in raw.replace("\\", "/").split("/"):
+        return None
+    if raw.startswith("~") and not (raw == "~" or raw.startswith("~/")):
+        return None
+    expanded = _expand_home(raw, home) if (raw == "~" or raw.startswith("~/")) else raw
+    return Path(_norm_path(os.path.abspath(expanded)))
+
+
 def detect_track_work(
     repo_root: Path | None = None,
     extra_bin_dirs: Sequence[Path] | None = None,
@@ -270,24 +280,16 @@ def detect_track_work(
     else:
         candidates = []
         for root in skill_roots:
-            raw_r = os.fspath(root)
-            if "\x00" in raw_r or ".." in raw_r.replace("\\", "/").split("/"):
+            abs_r = _normalize_candidate_dir(root, home)
+            if abs_r is None:
                 continue
-            if raw_r.startswith("~") and not (raw_r == "~" or raw_r.startswith("~/")):
-                continue
-            expanded_r = _expand_home(raw_r, home) if (raw_r == "~" or raw_r.startswith("~/")) else raw_r
-            abs_r = Path(_norm_path(os.path.abspath(expanded_r)))
             allow_sym = repo_vendored_abs is None or abs_r != repo_vendored_abs
             candidates.append((root, allow_sym))
 
     for candidate, allow_root_symlink in candidates:
-        raw_cand = os.fspath(candidate)
-        if "\x00" in raw_cand or ".." in raw_cand.replace("\\", "/").split("/"):
+        abs_cand = _normalize_candidate_dir(candidate, home)
+        if abs_cand is None:
             continue
-        if raw_cand.startswith("~") and not (raw_cand == "~" or raw_cand.startswith("~/")):
-            continue
-        expanded_cand = _expand_home(raw_cand, home) if (raw_cand == "~" or raw_cand.startswith("~/")) else raw_cand
-        abs_cand = Path(_norm_path(os.path.abspath(expanded_cand)))
         try:
             if not allow_root_symlink:
                 if _has_unsafe_symlink(abs_cand):

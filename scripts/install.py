@@ -1071,6 +1071,66 @@ def _check_native_provider_hooks(
         )
 
 
+def _check_guard_hook_file(
+    hook_path: Path,
+    findings: list[DoctorFinding],
+    *,
+    missing_msg: str,
+    non_exec_msg: str,
+    provider: str | None = None,
+) -> None:
+    """Append error finding if chief_guard_hook.sh is missing or not executable."""
+    if not hook_path.is_file():
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="missing_guard_hook",
+                provider=provider,
+                path=str(hook_path),
+                message=missing_msg,
+            )
+        )
+    elif not (hook_path.stat().st_mode & stat.S_IXUSR):
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="non_executable_guard_hook",
+                provider=provider,
+                path=str(hook_path),
+                message=non_exec_msg,
+            )
+        )
+
+
+def _doctor_check_antigravity_guard(
+    repo_hook: Path,
+    agy_plugin: Path,
+    findings: list[DoctorFinding],
+) -> None:
+    """Verify installed Antigravity plugin ships an executable hook wired into hooks.json."""
+    inst_hook = agy_plugin / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh"
+    same_as_repo = repo_hook.is_file() and inst_hook.exists() and inst_hook.resolve() == repo_hook.resolve()
+    if not same_as_repo:
+        _check_guard_hook_file(
+            inst_hook,
+            findings,
+            provider="antigravity",
+            missing_msg=f"Installed Antigravity plugin is missing chief_guard_hook.sh at {inst_hook}.",
+            non_exec_msg=f"Installed Antigravity chief_guard_hook.sh is not executable: {inst_hook}.",
+        )
+    agy_hooks_json = agy_plugin / "hooks.json"
+    if not _has_pre_tool_use_guard(agy_hooks_json, provider="antigravity"):
+        findings.append(
+            DoctorFinding(
+                severity="error",
+                code="inactive_chief_guard_hook",
+                provider="antigravity",
+                path=str(agy_hooks_json),
+                message=f"Installed Antigravity hooks.json does not wire chief_guard_hook.sh for PreToolUse: {agy_hooks_json}.",
+            )
+        )
+
+
 def _doctor_check_guard_hooks(
     repo_root: Path,
     providers: Sequence[str],
@@ -1091,62 +1151,17 @@ def _doctor_check_guard_hooks(
         )
 
     repo_hook = repo_root / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh"
-    if not repo_hook.is_file():
-        findings.append(
-            DoctorFinding(
-                severity="error",
-                code="missing_guard_hook",
-                path=str(repo_hook),
-                message=f"Missing chief_guard hook wrapper at {repo_hook}.",
-            )
-        )
-    elif not (repo_hook.stat().st_mode & stat.S_IXUSR):
-        findings.append(
-            DoctorFinding(
-                severity="error",
-                code="non_executable_guard_hook",
-                path=str(repo_hook),
-                message=f"Hook wrapper is not executable (missing +x): {repo_hook}.",
-            )
-        )
+    _check_guard_hook_file(
+        repo_hook,
+        findings,
+        missing_msg=f"Missing chief_guard hook wrapper at {repo_hook}.",
+        non_exec_msg=f"Hook wrapper is not executable (missing +x): {repo_hook}.",
+    )
 
     if "antigravity" in providers:
         agy_plugin = dirs["antigravity"] / PLUGIN_NAME
         if agy_plugin.is_dir():
-            inst_hook = agy_plugin / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh"
-            same_as_repo = repo_hook.is_file() and inst_hook.exists() and inst_hook.resolve() == repo_hook.resolve()
-            if not same_as_repo:
-                if not inst_hook.is_file():
-                    findings.append(
-                        DoctorFinding(
-                            severity="error",
-                            code="missing_guard_hook",
-                            provider="antigravity",
-                            path=str(inst_hook),
-                            message=f"Installed Antigravity plugin is missing chief_guard_hook.sh at {inst_hook}.",
-                        )
-                    )
-                elif not (inst_hook.stat().st_mode & stat.S_IXUSR):
-                    findings.append(
-                        DoctorFinding(
-                            severity="error",
-                            code="non_executable_guard_hook",
-                            provider="antigravity",
-                            path=str(inst_hook),
-                            message=f"Installed Antigravity chief_guard_hook.sh is not executable: {inst_hook}.",
-                        )
-                    )
-            agy_hooks_json = agy_plugin / "hooks.json"
-            if not _has_pre_tool_use_guard(agy_hooks_json, provider="antigravity"):
-                findings.append(
-                    DoctorFinding(
-                        severity="error",
-                        code="inactive_chief_guard_hook",
-                        provider="antigravity",
-                        path=str(agy_hooks_json),
-                        message=f"Installed Antigravity hooks.json does not wire chief_guard_hook.sh for PreToolUse: {agy_hooks_json}.",
-                    )
-                )
+            _doctor_check_antigravity_guard(repo_hook, agy_plugin, findings)
 
     if "claude" in providers:
         claude_home = dirs["claude"].parent

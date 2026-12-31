@@ -1743,6 +1743,39 @@ def collect_briefing(
     return _REDACT.scrub_data(state)
 
 
+def _format_briefing_prefix(item: Mapping[str, Any], *, include_pr: bool = False) -> str:
+    repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
+    if include_pr and item.get("pr") is not None:
+        ref = f"PR #{_flat_text(item['pr'])} "
+    elif item.get("issue") is not None:
+        ref = f"#{_flat_text(item['issue'])} "
+    else:
+        ref = ""
+    return f"{repo_pfx}{ref}"
+
+
+def _render_headroom_lines(quotas: Any, rate_limits: Any) -> list[str]:
+    lines: list[str] = []
+    if isinstance(quotas, dict) and quotas:
+        for name, info in sorted(quotas.items()):
+            if not isinstance(info, dict):
+                continue
+            tag = " [stale]" if info.get("stale") else ""
+            cap_str = f" (cap {_flat_text(info['cap'])})" if info.get("cap") is not None else ""
+            summary = _flat_text(info.get("summary", info.get("status", "unknown")))
+            detail = _flat_text(info.get("detail", ""))
+            detail_suffix = f" — {detail}" if detail else ""
+            lines.append(f"- **{_flat_text(name)}**{cap_str}: {summary}{detail_suffix}{tag}")
+    for rl in rate_limits:
+        if not isinstance(rl, dict):
+            continue
+        lines.append(
+            f"- Rate limit {_flat_text(rl.get('statusCode', 429))} on {_flat_text(rl.get('provider', 'provider'))} "
+            f"(backoff until {_flat_text(rl.get('backoffUntil', 'n/a'))})"
+        )
+    return lines or ["- No providers configured in fleet.json."]
+
+
 def render_markdown(state: dict[str, Any]) -> str:
     """Render concise priority-ordered inline Markdown executive briefing delta."""
     scrubbed = _REDACT.scrub_data(state)
@@ -1763,9 +1796,7 @@ def render_markdown(state: dict[str, Any]) -> str:
     if decisions:
         for item in decisions:
             tag = " [stale]" if item.get("stale") else ""
-            ref = f"#{_flat_text(item['issue'])} " if item.get("issue") is not None else ""
-            repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
-            lines.append(f"- {repo_pfx}{ref}{_flat_text(item.get('title', ''))}{tag}")
+            lines.append(f"- {_format_briefing_prefix(item)}{_flat_text(item.get('title', ''))}{tag}")
     else:
         lines.append("- None.")
 
@@ -1779,9 +1810,7 @@ def render_markdown(state: dict[str, Any]) -> str:
                 tags += " [stale]"
             if item.get("partialCoverage") and "[partial coverage]" not in title:
                 tags += " [partial coverage]"
-            ref = f"#{_flat_text(item['issue'])} " if item.get("issue") is not None else ""
-            repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
-            lines.append(f"- {repo_pfx}{ref}{title}{tags}")
+            lines.append(f"- {_format_briefing_prefix(item)}{title}{tags}")
     else:
         lines.append("- None.")
 
@@ -1789,9 +1818,7 @@ def render_markdown(state: dict[str, Any]) -> str:
     shipped = scrubbed.get("shipped") or []
     if shipped:
         for item in shipped:
-            ref = f"#{_flat_text(item['issue'])} " if item.get("issue") is not None else ""
-            repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
-            lines.append(f"- {repo_pfx}{ref}{_flat_text(item.get('title', ''))}")
+            lines.append(f"- {_format_briefing_prefix(item)}{_flat_text(item.get('title', ''))}")
     else:
         lines.append("- None.")
 
@@ -1801,44 +1828,13 @@ def render_markdown(state: dict[str, Any]) -> str:
         for item in in_flight:
             draft_tag = " [draft]" if item.get("draft") else ""
             tag = " [stale]" if item.get("stale") else ""
-            repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
-            if item.get("pr") is not None:
-                ref = f"PR #{_flat_text(item['pr'])} "
-            elif item.get("issue") is not None:
-                ref = f"#{_flat_text(item['issue'])} "
-            else:
-                ref = ""
             ident = f" ({_flat_text(item['identity'])})" if item.get("identity") else ""
-            lines.append(f"- {repo_pfx}{ref}{_flat_text(item.get('title', ''))}{draft_tag}{ident}{tag}")
+            lines.append(f"- {_format_briefing_prefix(item, include_pr=True)}{_flat_text(item.get('title', ''))}{draft_tag}{ident}{tag}")
     else:
         lines.append("- None.")
 
     lines.extend(["", "## Provider Headroom"])
-    quotas = scrubbed.get("quotas") or {}
-    rate_limits = scrubbed.get("rateLimits") or []
-    wrote_headroom = False
-    if isinstance(quotas, dict) and quotas:
-        for name, info in sorted(quotas.items()):
-            if not isinstance(info, dict):
-                continue
-            tag = " [stale]" if info.get("stale") else ""
-            cap_str = f" (cap {_flat_text(info['cap'])})" if info.get("cap") is not None else ""
-            summary = _flat_text(info.get("summary", info.get("status", "unknown")))
-            detail = _flat_text(info.get("detail", ""))
-            detail_suffix = f" — {detail}" if detail else ""
-            lines.append(f"- **{_flat_text(name)}**{cap_str}: {summary}{detail_suffix}{tag}")
-            wrote_headroom = True
-    for rl in rate_limits:
-        if not isinstance(rl, dict):
-            continue
-        lines.append(
-            f"- Rate limit {_flat_text(rl.get('statusCode', 429))} on {_flat_text(rl.get('provider', 'provider'))} "
-            f"(backoff until {_flat_text(rl.get('backoffUntil', 'n/a'))})"
-        )
-        wrote_headroom = True
-    if not wrote_headroom:
-        lines.append("- No providers configured in fleet.json.")
-
+    lines.extend(_render_headroom_lines(scrubbed.get("quotas") or {}, scrubbed.get("rateLimits") or []))
     return "\n".join(lines) + "\n"
 
 
