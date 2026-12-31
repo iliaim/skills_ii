@@ -827,6 +827,19 @@ def _probe_track_work_tracker(
         return {"status": "error", "mode": "track-work", "error": str(exc)}
 
 
+def _parse_gh_json_array(stdout: str, *, label: str, invalid_label: str) -> tuple[list[Any], str | None]:
+    """Parse a gh CLI JSON array response, returning (items, error_or_none)."""
+    if not stdout.strip():
+        return [], None
+    try:
+        parsed = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        return [], f"invalid {invalid_label} JSON: {exc}"
+    if isinstance(parsed, list):
+        return parsed, None
+    return [], f"{label} list output must be a JSON array"
+
+
 def _probe_github_tracker(
     repo_slug: str,
     tracker_deadline: float,
@@ -866,32 +879,13 @@ def _probe_github_tracker(
             if p_timeout > 0
             else None
         )
-        issues_error: str | None = None
-        issues: list[Any] = []
-        if issues_proc.stdout.strip():
-            try:
-                parsed_issues = json.loads(issues_proc.stdout)
-                if isinstance(parsed_issues, list):
-                    issues = parsed_issues
-                else:
-                    issues_error = "Issue list output must be a JSON array"
-            except json.JSONDecodeError as exc:
-                issues_error = f"invalid issue JSON: {exc}"
-        prs_error: str | None = None
-        prs: list[Any] = []
+        issues, issues_error = _parse_gh_json_array(issues_proc.stdout, label="Issue", invalid_label="issue")
         if prs_proc is None:
-            prs_error = "PR list probe timed out"
+            prs, prs_error = [], "PR list probe timed out"
         elif prs_proc.returncode != 0:
-            prs_error = _proc_error_text(prs_proc)
-        elif prs_proc.stdout.strip():
-            try:
-                parsed_prs = json.loads(prs_proc.stdout)
-                if isinstance(parsed_prs, list):
-                    prs = parsed_prs
-                else:
-                    prs_error = "PR list output must be a JSON array"
-            except json.JSONDecodeError as exc:
-                prs_error = f"invalid PR JSON: {exc}"
+            prs, prs_error = [], _proc_error_text(prs_proc)
+        else:
+            prs, prs_error = _parse_gh_json_array(prs_proc.stdout, label="PR", invalid_label="PR")
         partial = (prs_error is not None) or (issues_error is not None)
         tracker_entry: dict[str, Any] = {
             "status": "partial" if partial else "ok",

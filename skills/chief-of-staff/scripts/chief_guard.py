@@ -126,6 +126,10 @@ _SCRIPT_SPECS = {
 }
 
 
+def _has_short_opt(tok: str, chars: str) -> bool:
+    return tok.startswith("-") and not tok.startswith("--") and any(c in tok[1:] for c in chars)
+
+
 def _norm(p: str) -> str:
     n = posixpath.normpath(p.replace("\\", "/"))
     return "/" + n.lstrip("/") if n.startswith("//") else n
@@ -401,7 +405,7 @@ def _check_git(args: list[str], cwd: str | None, env: Mapping[str, str] | None) 
         return False
     if sub == "grep":
         pre_dd = rest[: rest.index("--") if "--" in rest else len(rest)]
-        return all(not (t.startswith(("-O", "--op")) or (t.startswith("-") and not t.startswith("--") and "O" in t[1:])) for t in pre_dd)
+        return all(not (t.startswith(("-O", "--op")) or _has_short_opt(t, "O")) for t in pre_dd)
     if sub in _RO_GIT_SUBS:
         return True
     if sub == "branch":
@@ -459,7 +463,7 @@ def _check_gh(args: list[str]) -> bool:
         elif t.startswith("--jq="):
             if _JQ_ENV_RE.search(t.split("=", 1)[1]):
                 return False
-        elif t.startswith("-") and not t.startswith("--") and "q" in t[1:]:
+        elif _has_short_opt(t, "q"):
             after_q = t[1:].split("q", 1)[1]
             expr = after_q if after_q else (pre_dd[k + 1] if k + 1 < len(pre_dd) else "")
             if not expr or _JQ_ENV_RE.search(expr):
@@ -636,7 +640,7 @@ def _check_cli_or_util(exe: str, args: list[str]) -> bool:
             "--permission-mode", "--plugin-dir", "--mcp-config", "--settings",
             "--debug-file=", "--dangerously-", "--allow-dangerously-",
         )
-        if not args or any(a in bad or a.startswith(bad_pfx) or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "prcw")) for a in args):
+        if not args or any(a in bad or a.startswith(bad_pfx) or _has_short_opt(a, "prcw") for a in args):
             return False
         return (
             args in (["--version"], ["-v"], ["--help"], ["-h"])
@@ -656,7 +660,7 @@ def _check_cli_or_util(exe: str, args: list[str]) -> bool:
             "--conversation=", "--resume=", "--continue=", "--settings=", "--permission-mode", "--mode=",
             "--add-dir=", "--no-sandbox=", "--dangerously-", "--yolo=", "--mcp-config=", "--plugin-dir=", "--workspace=", "--sandbox=",
         )
-        if not args or any(a in bad or a.startswith(bad_pfx) or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "prci")) for a in args):
+        if not args or any(a in bad or a.startswith(bad_pfx) or _has_short_opt(a, "prci") for a in args):
             return False
         return (
             args in (["--version"], ["-v"], ["--help"], ["-h"])
@@ -688,7 +692,7 @@ def _check_cli_or_util(exe: str, args: list[str]) -> bool:
             t in _BAD_JQ_FLAGS
             or t.startswith(tuple(f"{f}=" for f in _BAD_JQ_FLAGS))
             or t.startswith("--library-path")
-            or (t.startswith("-") and not t.startswith("--") and any(c in t[1:] for c in ("f", "L")))
+            or _has_short_opt(t, "fL")
             for t in pre_dd
         ):
             return False
@@ -696,7 +700,7 @@ def _check_cli_or_util(exe: str, args: list[str]) -> bool:
     if exe == "printf":
         return all(not t.startswith("-") for t in pre_dd) and (not args or "$" not in (args[1] if args[0] == "--" and len(args) > 1 else args[0]))
     if exe == "sort":
-        return all(not (t == "-o" or t.startswith(("--o", "--co")) or (t.startswith("-") and not t.startswith("--") and "o" in t[1:])) for t in pre_dd)
+        return all(not (t == "-o" or t.startswith(("--o", "--co")) or _has_short_opt(t, "o")) for t in pre_dd)
     if exe == "rg":
         return all(not (t in ("--pre", "--pre-glob", "--hostname-bin") or t.startswith(("--pre=", "--pre-glob=", "--hostname-bin="))) for t in pre_dd)
     if exe == "find":
