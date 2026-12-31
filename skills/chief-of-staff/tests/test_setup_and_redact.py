@@ -993,9 +993,14 @@ def test_setup_init_detect_track_work_ancestor_symlink(
         setup_init._read_existing_json_object(sym_ancestor_repo / ".agents" / "orchestration.json", "orch")
 
 
-def test_v104_redact_patterns_and_setup_path_filtering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_v104_redact_patterns_and_setup_path_filtering(
+    non_tmp_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     redact = _load_module("chief_redact_v104", "redact.py")
     setup_init = _load_module("chief_setup_v104", "setup_init.py")
+    assert setup_init._resolve_safe_executable("", []) is None
 
     # Dynamically construct synthetic secrets so test_public_hygiene stays clean.
     xai = "xai-" + ("A" * 24)
@@ -1028,26 +1033,17 @@ def test_v104_redact_patterns_and_setup_path_filtering(tmp_path: Path, monkeypat
     det = setup_init.detect_providers(extra_bin_dirs=[])
     assert det["codex"]["installed"] is False
 
-    # Explicit CWD '.' filtering with non-tmp positive control.
-    import shutil as _shutil
-    nt_root = Path(__file__).resolve().parents[3] / ".pytest_cache" / f"setup_dot_{os.getpid()}"
-    if nt_root.exists():
-        _shutil.rmtree(nt_root)
-    nt_bin = nt_root / "bin"
+    # Explicit CWD '.' filtering with non-tmp positive control (LIFO teardown restores CWD before removal).
+    nt_bin = non_tmp_dir / "bin"
     nt_bin.mkdir(parents=True)
-    orig_cwd = os.getcwd()
-    try:
-        nt_codex = nt_bin / "codex"
-        nt_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        nt_codex.chmod(0o755)
-        monkeypatch.chdir(nt_bin)
-        monkeypatch.setenv("PATH", ".")
-        assert setup_init.detect_providers(extra_bin_dirs=[])["codex"]["installed"] is False
-        monkeypatch.setenv("PATH", str(nt_bin))
-        assert setup_init.detect_providers(extra_bin_dirs=[])["codex"]["installed"] is True
-    finally:
-        os.chdir(orig_cwd)
-        _shutil.rmtree(nt_root, ignore_errors=True)
+    nt_codex = nt_bin / "codex"
+    nt_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    nt_codex.chmod(0o755)
+    monkeypatch.chdir(nt_bin)
+    monkeypatch.setenv("PATH", ".")
+    assert setup_init.detect_providers(extra_bin_dirs=[])["codex"]["installed"] is False
+    monkeypatch.setenv("PATH", str(nt_bin))
+    assert setup_init.detect_providers(extra_bin_dirs=[])["codex"]["installed"] is True
 
     # main() also rejects absolute binary paths inside forbidden roots for configured_binary_found.
     repo = tmp_path / "repo"

@@ -77,8 +77,8 @@ def _filter_safe_path(raw_path: str, forbidden: Sequence[str] | None = None) -> 
 
 
 def _resolve_safe_executable(path_str: str | None, forbidden: Sequence[str]) -> str | None:
-    """Return absolute executable path if non-None and neither lexical nor resolved target is forbidden."""
-    if path_str is None:
+    """Return absolute executable path if non-empty and neither lexical nor resolved target is forbidden."""
+    if not path_str:
         return None
     abs_path = os.path.abspath(path_str)
     try:
