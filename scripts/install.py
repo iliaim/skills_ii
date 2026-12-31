@@ -619,29 +619,24 @@ def _iter_plugin_cache_candidates(cache_dir: Path) -> list[Path]:
     candidates: list[Path] = []
     if cache_dir.is_symlink():
         return candidates
-    direct = cache_dir / PLUGIN_NAME
-    if direct.is_dir() and not direct.is_symlink():
-        candidates.append(direct)
+
+    def _add_plugin_and_versions(plugin_root: Path) -> None:
+        if not plugin_root.is_dir() or plugin_root.is_symlink():
+            return
+        candidates.append(plugin_root)
         try:
-            for ver_dir in sorted(direct.iterdir()):
+            for ver_dir in sorted(plugin_root.iterdir()):
                 if ver_dir.is_dir() and not ver_dir.is_symlink():
                     candidates.append(ver_dir)
         except OSError:
             pass
+
+    _add_plugin_and_versions(cache_dir / PLUGIN_NAME)
     if cache_dir.is_dir():
         try:
             for marketplace_dir in sorted(cache_dir.iterdir()):
-                if not marketplace_dir.is_dir() or marketplace_dir.is_symlink():
-                    continue
-                mp_plugin = marketplace_dir / PLUGIN_NAME
-                if mp_plugin.is_dir() and not mp_plugin.is_symlink():
-                    candidates.append(mp_plugin)
-                    try:
-                        for ver_dir in sorted(mp_plugin.iterdir()):
-                            if ver_dir.is_dir() and not ver_dir.is_symlink():
-                                candidates.append(ver_dir)
-                    except OSError:
-                        pass
+                if marketplace_dir.is_dir() and not marketplace_dir.is_symlink():
+                    _add_plugin_and_versions(marketplace_dir / PLUGIN_NAME)
         except OSError:
             pass
     return candidates

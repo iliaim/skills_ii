@@ -322,6 +322,86 @@ def is_protected_path(rel_path: str) -> bool:
     return False
 
 
+def _resolve_trusted_config(
+    repo_path: Path,
+    base_sha: str,
+) -> tuple[dict[str, Any] | None, str, str | None, str | None]:
+    """Resolve .agents/orchestration.json safely from a git blob or declarative uncommitted fallback."""
+    # Step 2: ls-tree -z asserting 100644/100755 (reject 120000 symlinks)
+    ls_proc = _run_git(repo_path, ["ls-tree", "-z", base_sha, "--", _CONFIG_REL_PATH])
+    if ls_proc.returncode != 0:
+        err = ls_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise GateCheckError(f"git ls-tree failed: {err}")
+    entry = _parse_ls_tree_single(ls_proc.stdout, _CONFIG_REL_PATH)
+
+    if entry is None:
+        # Step 4a: declarative-only uncommitted fallback
+        uncommitted = _read_uncommitted_declarative_config(repo_path)
+        if uncommitted is not None:
+            return uncommitted, "uncommitted-declarative", None, None
+        return None, "absent", None, None
+
+    git_mode, obj_type, blob_sha = entry
+    if git_mode == "120000":
+        raise GateCheckError(f"Refusing git symlink (mode 120000) for {_CONFIG_REL_PATH}")
+    if git_mode not in ALLOWED_GIT_FILE_MODES or obj_type != "blob":
+        raise GateCheckError(
+            f"Refusing unexpected git tree entry mode={git_mode!r} type={obj_type!r} for {_CONFIG_REL_PATH}"
+        )
+    # Step 3: read blob bytes directly via git cat-file blob <sha>
+    cat_proc = _run_git(repo_path, ["cat-file", "blob", blob_sha])
+    if cat_proc.returncode != 0:
+        err = cat_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise GateCheckError(f"git cat-file blob failed: {err}")
+    try:
+        parsed = json.loads(cat_proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise GateCheckError(f"Invalid JSON in trusted blob {_CONFIG_REL_PATH}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise GateCheckError(f"Trusted blob {_CONFIG_REL_PATH} must contain a JSON object")
+    _validate_command_fields(parsed, "orchestration", require_declarative=False)
+    return parsed, "git-blob", git_mode, blob_sha
+
+
+def _check_pr_diff(
+    repo_path: Path,
+    pr_base: str,
+    pr_head: str,
+    expected_head_sha: str | None,
+) -> dict[str, Any]:
+    """Verify exact PR HEAD SHA (when given) and check whether any protected paths were touched."""
+    pr_base_sha = _rev_parse_commit(repo_path, pr_base, "--pr-base")
+    pr_head_sha = _rev_parse_commit(repo_path, pr_head, "--pr-head")
+    head_sha_matches = True
+    if expected_head_sha is not None:
+        exp = _validate_sha(expected_head_sha, "--expected-head-sha")
+        head_sha_matches = pr_head_sha == exp
+
+    diff_proc = _run_git(
+        repo_path,
+        ["diff", "--no-renames", "--name-only", "-z", f"{pr_base_sha}...{pr_head_sha}"],
+    )
+    if diff_proc.returncode != 0:
+        err = diff_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise GateCheckError(f"git diff failed (fail closed): {err}")
+
+    changed_paths = [
+        chunk.decode("utf-8", errors="replace")
+        for chunk in diff_proc.stdout.split(b"\x00")
+        if chunk
+    ]
+    touched = sorted({p for p in changed_paths if is_protected_path(p)})
+    owner_reserved_touched = bool(touched)
+    return {
+        "prBaseCommit": pr_base_sha,
+        "prHeadCommit": pr_head_sha,
+        "headShaMatches": head_sha_matches,
+        "ownerReservedTouched": owner_reserved_touched,
+        "touchedProtectedPaths": touched,
+        "autoMergeAllowed": (not owner_reserved_touched) and head_sha_matches,
+    }
+
+
 def check_config(
     repo_root: Path,
     *,
@@ -342,50 +422,7 @@ def check_config(
 
     # Step 1: verify base-ref commit
     base_sha = _rev_parse_commit(repo_path, base_ref, "--base-ref")
-
-    # Step 2: ls-tree -z asserting 100644/100755 (reject 120000 symlinks)
-    ls_proc = _run_git(repo_path, ["ls-tree", "-z", base_sha, "--", _CONFIG_REL_PATH])
-    if ls_proc.returncode != 0:
-        err = ls_proc.stderr.decode("utf-8", errors="replace").strip()
-        raise GateCheckError(f"git ls-tree failed: {err}")
-    entry = _parse_ls_tree_single(ls_proc.stdout, _CONFIG_REL_PATH)
-
-    config_data: dict[str, Any] | None
-    source: str
-    blob_sha: str | None = None
-    git_mode: str | None = None
-
-    if entry is not None:
-        git_mode, obj_type, blob_sha = entry
-        if git_mode == "120000":
-            raise GateCheckError(f"Refusing git symlink (mode 120000) for {_CONFIG_REL_PATH}")
-        if git_mode not in ALLOWED_GIT_FILE_MODES or obj_type != "blob":
-            raise GateCheckError(
-                f"Refusing unexpected git tree entry mode={git_mode!r} type={obj_type!r} for {_CONFIG_REL_PATH}"
-            )
-        # Step 3: read blob bytes directly via git cat-file blob <sha>
-        cat_proc = _run_git(repo_path, ["cat-file", "blob", blob_sha])
-        if cat_proc.returncode != 0:
-            err = cat_proc.stderr.decode("utf-8", errors="replace").strip()
-            raise GateCheckError(f"git cat-file blob failed: {err}")
-        try:
-            parsed = json.loads(cat_proc.stdout.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise GateCheckError(f"Invalid JSON in trusted blob {_CONFIG_REL_PATH}: {exc}") from exc
-        if not isinstance(parsed, dict):
-            raise GateCheckError(f"Trusted blob {_CONFIG_REL_PATH} must contain a JSON object")
-        _validate_command_fields(parsed, "orchestration", require_declarative=False)
-        config_data = parsed
-        source = "git-blob"
-    else:
-        # Step 4a: declarative-only uncommitted fallback
-        uncommitted = _read_uncommitted_declarative_config(repo_path)
-        if uncommitted is not None:
-            config_data = uncommitted
-            source = "uncommitted-declarative"
-        else:
-            config_data = None
-            source = "absent"
+    config_data, source, git_mode, blob_sha = _resolve_trusted_config(repo_path, base_sha)
 
     result: dict[str, Any] = {
         "status": "ok",
@@ -402,38 +439,7 @@ def check_config(
         raise GateCheckError("--pr-base and --pr-head must be provided together")
 
     if pr_base is not None and pr_head is not None:
-        pr_base_sha = _rev_parse_commit(repo_path, pr_base, "--pr-base")
-        pr_head_sha = _rev_parse_commit(repo_path, pr_head, "--pr-head")
-        head_sha_matches = True
-        if expected_head_sha is not None:
-            exp = _validate_sha(expected_head_sha, "--expected-head-sha")
-            head_sha_matches = pr_head_sha == exp
-
-        diff_proc = _run_git(
-            repo_path,
-            ["diff", "--no-renames", "--name-only", "-z", f"{pr_base_sha}...{pr_head_sha}"],
-        )
-        if diff_proc.returncode != 0:
-            err = diff_proc.stderr.decode("utf-8", errors="replace").strip()
-            raise GateCheckError(f"git diff failed (fail closed): {err}")
-
-        changed_paths = [
-            chunk.decode("utf-8", errors="replace")
-            for chunk in diff_proc.stdout.split(b"\x00")
-            if chunk
-        ]
-        touched = sorted({p for p in changed_paths if is_protected_path(p)})
-        owner_reserved_touched = bool(touched)
-        result.update(
-            {
-                "prBaseCommit": pr_base_sha,
-                "prHeadCommit": pr_head_sha,
-                "headShaMatches": head_sha_matches,
-                "ownerReservedTouched": owner_reserved_touched,
-                "touchedProtectedPaths": touched,
-                "autoMergeAllowed": (not owner_reserved_touched) and head_sha_matches,
-            }
-        )
+        result.update(_check_pr_diff(repo_path, pr_base, pr_head, expected_head_sha))
     elif expected_head_sha is not None:
         exp = _validate_sha(expected_head_sha, "--expected-head-sha")
         result["headShaMatches"] = base_sha == exp
