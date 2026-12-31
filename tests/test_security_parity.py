@@ -23,22 +23,22 @@ CANONICAL_RUNTIME_SCRUB_VARS: frozenset[str] = frozenset({
     "BASH_ENV",
     "ENV",
     "GIT_SSH_COMMAND",
-})
-CANONICAL_GIT_SCRUB_VARS: frozenset[str] = frozenset({
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_PARAMETERS",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_EXEC_PATH",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_GRAFT_FILE",
+})
+CANONICAL_GIT_SCRUB_VARS: frozenset[str] = frozenset({
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM",
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
     "GIT_COMMON_DIR",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_EXEC_PATH",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_GRAFT_FILE",
 })
 ALL_CANONICAL_SCRUB_VARS: frozenset[str] = CANONICAL_RUNTIME_SCRUB_VARS | CANONICAL_GIT_SCRUB_VARS
 
@@ -103,7 +103,7 @@ def test_dynamic_env_scrubbing_across_all_three_scripts(
     assert "core.fsmonitor=false" in gate_captured["argv"]
     assert "core.hooksPath=/dev/null" in gate_captured["argv"]
 
-    # 2. safe_exec._scrubbed_env() strips all 11 runtime vars; _run_git_safe strips all 25 + disables replace objects.
+    # 2. safe_exec._scrubbed_env() strips all 17 runtime/git-injection vars; _run_git_safe strips all 25 + disables replace objects.
     se_env = safe_exec._scrubbed_env()
     for key in CANONICAL_RUNTIME_SCRUB_VARS:
         assert key not in se_env, f"safe_exec._scrubbed_env leaked {key}"

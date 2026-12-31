@@ -41,6 +41,12 @@ SCRUB_ENV_VARS: tuple[str, ...] = (
     "BASH_ENV",
     "ENV",
     "GIT_SSH_COMMAND",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_EXEC_PATH",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_GRAFT_FILE",
     "SKILLS_II_ROLE",
 )
 _REMOTE_TRUSTED_BIN_DIRS = frozenset({

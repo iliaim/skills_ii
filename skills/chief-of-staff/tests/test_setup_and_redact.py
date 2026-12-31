@@ -1050,7 +1050,8 @@ def test_v104_redact_patterns_and_setup_path_filtering(
     repo.mkdir()
     fleet_path = tmp_path / "fleet.json"
     fleet_path.write_text(json.dumps({"providers": {"codex": {"enabled": True, "binary": str(fake_codex)}}}), encoding="utf-8")
-    import io, contextlib
+    import contextlib
+    import io
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         assert setup_init.main(["--repo-root", str(repo), "--fleet-config", str(fleet_path)]) == 0

@@ -189,11 +189,10 @@ def apply_catalog_mutation(target_record, mutation):
         else:
             raise AssertionError(f"unresolvable mutation path: {path}")
     leaf = path_parts[-1]
-    if isinstance(cursor, dict) and leaf in cursor:
-        current = cursor[leaf]
-    elif isinstance(cursor, list) and leaf.isdigit() and int(leaf) < len(cursor):
-        current = cursor[int(leaf)]
-    else:
+    if not (
+        (isinstance(cursor, dict) and leaf in cursor)
+        or (isinstance(cursor, list) and leaf.isdigit() and int(leaf) < len(cursor))
+    ):
         raise AssertionError(f"unresolvable mutation path: {path}")
     if operation == "remove":
         if isinstance(cursor, dict):
@@ -220,7 +219,7 @@ def _subset_match(actual, expected):
     if isinstance(expected, list):
         return isinstance(actual, list) and len(actual) == len(expected) and all(
             _subset_match(actual_value, expected_value)
-            for actual_value, expected_value in zip(actual, expected)
+            for actual_value, expected_value in zip(actual, expected, strict=True)
         )
     return actual == expected
 

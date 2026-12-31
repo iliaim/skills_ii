@@ -3,7 +3,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -36,6 +35,12 @@ ALL_SCRUBBED = (
     "BASH_ENV",
     "ENV",
     "GIT_SSH_COMMAND",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_EXEC_PATH",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_GRAFT_FILE",
     "SKILLS_II_ROLE",
 )
 _INTERPRETER_UNSAFE_ENV = frozenset({"DYLD_INSERT_LIBRARIES", "LD_PRELOAD", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME"})
@@ -707,7 +712,7 @@ def test_v104_safe_exec_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     )
     assert res_utf8.returncode == 2 and b"Traceback" not in res_utf8.stderr
 
-    # 4. Expanded SCRUB_ENV_VARS (22) include credential/preload/shell vectors and _scrubbed_env() strips all 22.
+    # 4. Expanded SCRUB_ENV_VARS (28) include credential/preload/shell/git-injection vectors and _scrubbed_env() strips all 28.
     assert set(ALL_SCRUBBED) == set(se_mod.SCRUB_ENV_VARS)
     with pytest.MonkeyPatch.context() as mp:
         for var in ALL_SCRUBBED:
