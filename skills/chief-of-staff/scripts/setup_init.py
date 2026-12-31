@@ -61,13 +61,31 @@ def _build_search_path(extra_bin_dirs: Sequence[Path] | None = None) -> str:
     return os.pathsep.join(search_dirs)
 
 
+def _filter_safe_path(raw_path: str, forbidden: Sequence[str] | None = None) -> str:
+    blocked = _forbidden_track_work_roots() if forbidden is None else forbidden
+    return os.pathsep.join(
+        entry
+        for entry in raw_path.split(os.pathsep)
+        if entry and entry != "." and os.path.isabs(entry) and not _has_forbidden_root(entry, blocked)
+    )
+
+
 def detect_providers(extra_bin_dirs: Sequence[Path] | None = None) -> dict[str, dict[str, Any]]:
     """Detect installed provider CLIs across PATH + extra_bin_dirs, recording installed flag and detected binary path."""
-    search_path = _build_search_path(extra_bin_dirs)
+    forbidden = _forbidden_track_work_roots()
+    search_path = _filter_safe_path(_build_search_path(extra_bin_dirs), forbidden)
 
     detected: dict[str, dict[str, Any]] = {}
     for name in PROVIDER_NAMES:
         found = shutil.which(name, path=search_path) if search_path else None
+        if found is not None:
+            abs_found = os.path.abspath(found)
+            try:
+                real_found = str(Path(abs_found).resolve())
+            except OSError:
+                real_found = abs_found
+            if _has_forbidden_root(abs_found, forbidden) or _has_forbidden_root(real_found, forbidden):
+                found = None
         detected[name] = {
             "installed": found is not None,
             "binary": os.path.abspath(found) if found is not None else name,
@@ -552,19 +570,30 @@ def main(argv: list[str] | None = None) -> int:
             fleet_config_path=args.fleet_config,
         )
         # Publish local status flags without invoking binaries or exposing configuration.
-        public_summary = {"status": summary["status"], "providers": {}}
+        orch_cfg = summary.get("orchestration") if isinstance(summary.get("orchestration"), dict) else {}
+        tracker_cfg = orch_cfg.get("tracker") if isinstance(orch_cfg.get("tracker"), dict) else {}
+        tw_cfg = summary["fleet"].get("trackWork") if isinstance(summary["fleet"].get("trackWork"), dict) else {}
+        overlay_path = Path(summary["repoConfigPath"]).parent / "orchestration-overlay.md"
+        public_summary: dict[str, Any] = {
+            "status": summary["status"],
+            "trackerKind": tracker_cfg.get("kind"),
+            "trackWorkInstalled": bool(tw_cfg.get("installed")),
+            "overlayExists": overlay_path.is_file(),
+            "providers": {},
+        }
+        safe_env_path = _filter_safe_path(os.environ.get("PATH", ""))
         providers = summary["fleet"].get("providers")
         for name, info in summary["providers"].items():
             configured = providers.get(name) if isinstance(providers, dict) else None
             binary = configured.get("binary") if isinstance(configured, dict) else None
+            if isinstance(binary, str) and binary and "\x00" not in binary:
+                found = shutil.which(binary) if "/" in binary else (shutil.which(binary, path=safe_env_path) if safe_env_path else None)
+                found_ok = found is not None
+            else:
+                found_ok = False
             public_summary["providers"][name] = {
                 "installed": info["installed"],
-                "configured_binary_found": (
-                    isinstance(binary, str)
-                    and bool(binary)
-                    and "\x00" not in binary
-                    and shutil.which(binary) is not None
-                ),
+                "configured_binary_found": found_ok,
             }
     except (ValueError, OSError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"Error: {exc}\n")

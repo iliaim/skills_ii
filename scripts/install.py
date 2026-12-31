@@ -22,24 +22,31 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
 PLUGIN_NAME = "skills-ii"
 GUARD_HOOK_NEEDLES = ("chief_guard_hook.sh", "chief_guard.py")
 _PROVIDER_GUARD_PROBES: dict[str, tuple[str, ...]] = {
-    "claude": ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"),
+    "claude": ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "mcp__filesystem__write_file"),
     "codex": (
         "Edit",
         "Write",
         "MultiEdit",
         "NotebookEdit",
         "apply_patch",
+        "write_file",
+        "edit_file",
+        "create_file",
         "Bash",
         "bash",
         "Shell",
         "shell",
         "exec_command",
         "shell_command",
+        "run_command",
+        "send_command_input",
+        "local_shell",
         "write_stdin",
         "delete_file",
         "remove_file",
         "move_file",
         "rename_file",
+        "mcp__filesystem__write_file",
     ),
     "antigravity": (
         "write_to_file",
@@ -55,6 +62,14 @@ _PROVIDER_GUARD_PROBES: dict[str, tuple[str, ...]] = {
         "apply_patch",
         "run_command",
         "send_command_input",
+        "write_stdin",
+        "exec_command",
+        "shell_command",
+        "Bash",
+        "Edit",
+        "Write",
+        "call_mcp_tool",
+        "mcp_github_merge",
     ),
 }
 DEFAULT_PROVIDERS = ("antigravity", "claude", "codex")
@@ -649,17 +664,24 @@ def _has_codex_native_plugin(codex_home: Path) -> bool:
             if saw_match and config_disabled:
                 return False
 
+    def _plugin_dir_has_codex_guard(candidate: Path) -> bool:
+        return (
+            _has_pre_tool_use_guard(candidate / ".codex-plugin" / "hooks.json", provider="codex")
+            or _has_pre_tool_use_guard(candidate / "hooks.json", provider="codex")
+        )
+
     plugins_dir = codex_home / "plugins"
-    if (plugins_dir / PLUGIN_NAME).is_dir():
+    if (plugins_dir / PLUGIN_NAME).is_dir() and _plugin_dir_has_codex_guard(plugins_dir / PLUGIN_NAME):
         return True
 
     cache_dir = plugins_dir / "cache"
-    if (cache_dir / PLUGIN_NAME).is_dir():
+    if (cache_dir / PLUGIN_NAME).is_dir() and _plugin_dir_has_codex_guard(cache_dir / PLUGIN_NAME):
         return True
     if cache_dir.is_dir():
         try:
             for marketplace_dir in sorted(cache_dir.iterdir()):
-                if marketplace_dir.is_dir() and (marketplace_dir / PLUGIN_NAME).is_dir():
+                cand = marketplace_dir / PLUGIN_NAME
+                if marketplace_dir.is_dir() and cand.is_dir() and _plugin_dir_has_codex_guard(cand):
                     return True
         except OSError:
             pass
@@ -667,7 +689,7 @@ def _has_codex_native_plugin(codex_home: Path) -> bool:
     if plugins_dir.is_dir():
         try:
             for manifest in sorted(plugins_dir.glob("*.json")):
-                if _extract_skills_ii_plugin_ids(_load_json_safe(manifest)):
+                if _extract_skills_ii_plugin_ids(_load_json_safe(manifest)) and _has_codex_hooks_json(codex_home):
                     return True
         except OSError:
             pass
@@ -819,6 +841,27 @@ def _doctor_check_duplicates_and_legacy(
                 message=f"Duplicate skills ({', '.join(dups)}) across {left} ({left_root}) and {right} ({right_root}): {detail}.",
             )
         )
+
+    # Native plugin + ~/.agents/skills duplicate check for Claude and Codex.
+    univ_skills = sorted(installed_by_root.get("universal", {}))
+    if univ_skills:
+        for prov, has_plugin in (
+            ("claude", "claude" in providers and _has_claude_native_plugin(dirs["claude"].parent)),
+            ("codex", "codex" in providers and _has_codex_native_plugin(dirs["codex"].parent)),
+        ):
+            if has_plugin and not installed_by_root.get(prov):
+                findings.append(
+                    DoctorFinding(
+                        severity="error",
+                        code="duplicate_skill_root",
+                        provider=f"{prov}+universal",
+                        path=f"{dirs[prov].parent}/plugins | {dirs['universal']}",
+                        message=(
+                            f"Duplicate skills ({', '.join(univ_skills)}) across native {prov} plugin "
+                            f"and universal ({dirs['universal']}); remove one install root to avoid duplicate loading."
+                        ),
+                    )
+                )
 
     legacy_scan_dirs: list[tuple[str, Path]] = []
     seen_scan_dirs: set[Path] = set()
@@ -1031,6 +1074,23 @@ def run_doctor(
         "warning_count": warning_count,
         "manifest_sync": manifest_sync_status,
         "checked_providers": list(providers),
+        "inventory": {
+            p: (
+                "plugin" if (p == "antigravity" and (dirs[p] / PLUGIN_NAME).is_dir())
+                else (
+                    "native-plugin" if (
+                        (p == "claude" and _has_claude_native_plugin(dirs[p].parent) and not installed_by_root.get(p))
+                        or (p == "codex" and _has_codex_native_plugin(dirs[p].parent) and not installed_by_root.get(p))
+                    )
+                    else (
+                        f"skills ({len(installed_by_root.get(p, {}))}/{len(canonical_names)})"
+                        if installed_by_root.get(p)
+                        else "none"
+                    )
+                )
+            )
+            for p in providers
+        },
         "findings": [item.to_dict() for item in findings],
     }
     return (0 if error_count == 0 else 1), report
@@ -1134,6 +1194,9 @@ def main(argv: list[str] | None = None) -> int:
                 prov = f" ({item['provider']})" if "provider" in item else ""
                 print(f"[{tag}] {item['code']}{prov}: {item['message']}")
             status = "OK" if report["healthy"] else "FAILED"
+            inv = ", ".join(f"{k}: {v}" for k, v in report.get("inventory", {}).items())
+            if inv:
+                print(f"[inventory] {inv}")
             print(
                 f"[doctor] {status} "
                 f"({report['error_count']} error(s), {report['warning_count']} warning(s); "

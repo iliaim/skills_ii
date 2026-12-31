@@ -21,14 +21,29 @@ from typing import Any, Mapping, Sequence
 
 SCRUB_ENV_VARS: tuple[str, ...] = (
     "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_API_KEY",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GOOGLE_GENAI_USE_VERTEXAI",
     "AGY_ADC_AUTH",
+    "GOOGLE_APPLICATION_CREDENTIALS",
     "XAI_API_KEY",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
     "SKILLS_II_ROLE",
 )
+_REMOTE_TRUSTED_BIN_DIRS = frozenset({
+    "/bin",
+    "/usr/bin",
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+    "/opt/local/bin",
+    "/snap/bin",
+})
 ALLOWED_REPO_CMD_KEYS = frozenset({
     "tracker.readyCommand",
     "tracker.claimCommand",
@@ -249,6 +264,7 @@ def _validate_binary(
     provider: str,
     *,
     extra_untrusted_roots: Sequence[str] = (),
+    remote: bool = False,
 ) -> str:
     if not isinstance(binary, str) or not _BINARY_RE.fullmatch(binary) or ".." in binary.split("/") or "\x00" in binary:
         raise SafeExecError(f"Unsafe binary for provider {provider!r}: {binary!r}")
@@ -283,6 +299,8 @@ def _validate_binary(
                 b = bad.rstrip("/")
                 if b and (cand == b or cand.startswith(b + "/")):
                     raise SafeExecError(f"Refusing binary under untrusted root {bad}: {binary!r}")
+        if remote and posixpath.dirname(norm_bin) not in _REMOTE_TRUSTED_BIN_DIRS:
+            raise SafeExecError(f"Refusing remote binary outside standard system bin directories: {binary!r}")
         return norm_bin
     return binary
 
@@ -413,12 +431,16 @@ def _resolve_ssh_target(args: argparse.Namespace, fleet: dict[str, Any]) -> str 
         if not isinstance(hcfg, dict):
             raise SafeExecError(f"Unknown host in fleet.json: {args.host!r}")
         if hcfg.get("transport") == "ssh":
-            ssh_target = next(
-                (v for v in (hcfg.get("sshTarget"), hcfg.get("sshHost"), hcfg.get("host"), args.host) if isinstance(v, str) and v),
-                None,
-            )
-            if ssh_target is None:
-                raise SafeExecError(f"Unsafe SSH target for host: {args.host!r}")
+            chosen: str | None = None
+            for field in ("sshTarget", "sshHost", "host"):
+                val = hcfg.get(field)
+                if val is None:
+                    continue
+                if not isinstance(val, str) or not val:
+                    raise SafeExecError(f"Invalid {field!r} for host {args.host!r}")
+                chosen = val
+                break
+            ssh_target = chosen if chosen is not None else args.host
         elif hcfg.get("transport") != "local":
             raise SafeExecError(f"Unsupported host transport: {hcfg.get('transport')!r}")
     if ssh_target is not None:
@@ -474,14 +496,21 @@ def _run_dispatch(args: argparse.Namespace) -> int:
                 extra_untrusted.append(validated_local_cwd)
         elif args.cwd.startswith("/") and "\\" not in args.cwd and ".." not in args.cwd.split("/"):
             extra_untrusted.append(_norm_path(os.path.abspath(args.cwd)))
-    binary = _validate_binary(prov_cfg.get("binary", args.provider), args.provider, extra_untrusted_roots=extra_untrusted)
+    binary = _validate_binary(
+        prov_cfg.get("binary", args.provider),
+        args.provider,
+        extra_untrusted_roots=extra_untrusted,
+        remote=(ssh_target is not None),
+    )
     settings_path = _validate_agy_settings(args, ssh_target)
     if args.brief_file is not None:
         brief = _read_regular_nofollow(args.brief_file, "--brief-file")
     elif args.brief_stdin:
-        brief = sys.stdin.read()
-    elif args.role == "resume":
-        brief = ""
+        try:
+            buf = getattr(sys.stdin, "buffer", None)
+            brief = buf.read().decode("utf-8", errors="strict") if buf is not None else sys.stdin.read()
+        except UnicodeDecodeError as exc:
+            raise SafeExecError(f"Invalid UTF-8 on --brief-stdin: {exc}") from exc
     else:
         raise SafeExecError(f"--role {args.role} requires --brief-file or --brief-stdin.")
 
@@ -516,7 +545,7 @@ def _run_dispatch(args: argparse.Namespace) -> int:
                 else ""
             )
             remote = f"{unset_cmd} && cd -- {shlex.quote(run_cwd)} && {hooks_guard}{settings_guard}{quoted}"
-            argv = ["ssh", "-n", "-o", "BatchMode=yes", "--", ssh_target, remote]
+            argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "--", ssh_target, remote]
             proc_cwd = None
         else:
             argv, proc_cwd = inner, run_cwd
