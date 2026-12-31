@@ -35,6 +35,13 @@ ALL_SCRUBBED = (
     "BASH_ENV",
     "ENV",
     "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_ASKPASS",
+    "GIT_PROXY_COMMAND",
+    "GIT_TEMPLATE_DIR",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_PARAMETERS",
     "GIT_EXTERNAL_DIFF",
@@ -494,9 +501,9 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(
         ]
         assert ssh_out["argv"][9] == "dev@example.com"
         remote_cmd = ssh_out["argv"][10]
-        for var in ALL_SCRUBBED:
-            assert var in remote_cmd
-        assert remote_cmd.startswith("unset ")
+        unset_part = remote_cmd.split(" && ", 1)[0]
+        assert unset_part.startswith("unset ")
+        assert set(ALL_SCRUBBED) <= set(unset_part.split()[1:])
         assert "cd -- /remote/repo && " in remote_cmd
         # Brief must be single-quoted via shlex.quote so $(id) / `uname` never expand remotely.
         assert "'Audit $(id) `uname` '\"'\"'q'\"'\"''" in remote_cmd
@@ -712,7 +719,7 @@ def test_v104_safe_exec_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     )
     assert res_utf8.returncode == 2 and b"Traceback" not in res_utf8.stderr
 
-    # 4. Expanded SCRUB_ENV_VARS (28) include credential/preload/shell/git-injection vectors and _scrubbed_env() strips all 28.
+    # 4. Expanded SCRUB_ENV_VARS (35) include credential/preload/shell/git-injection vectors and _scrubbed_env() strips all 35.
     assert set(ALL_SCRUBBED) == set(se_mod.SCRUB_ENV_VARS)
     with pytest.MonkeyPatch.context() as mp:
         for var in ALL_SCRUBBED:

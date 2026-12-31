@@ -41,6 +41,13 @@ SCRUB_ENV_VARS: tuple[str, ...] = (
     "BASH_ENV",
     "ENV",
     "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_ASKPASS",
+    "GIT_PROXY_COMMAND",
+    "GIT_TEMPLATE_DIR",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_PARAMETERS",
     "GIT_EXTERNAL_DIFF",
@@ -86,9 +93,14 @@ def _assert_not_chief(env: Mapping[str, str] | None = None) -> None:
         raise SafeExecError("safe_exec.py is strictly forbidden in Chief of Staff sessions (SKILLS_II_ROLE=chief).")
 
 
+_GIT_CONFIG_KV_RE = re.compile(r"^GIT_CONFIG_(?:KEY|VALUE)_\d+$")
+
+
 def _scrubbed_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     clean = dict(env if env is not None else os.environ)
     for key in SCRUB_ENV_VARS:
+        clean.pop(key, None)
+    for key in [k for k in clean if _GIT_CONFIG_KV_RE.fullmatch(k)]:
         clean.pop(key, None)
     return clean
 

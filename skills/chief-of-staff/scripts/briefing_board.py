@@ -519,6 +519,13 @@ _SCRUBBED_PROBE_ENV_VARS: tuple[str, ...] = (
     "BASH_ENV",
     "ENV",
     "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_ASKPASS",
+    "GIT_PROXY_COMMAND",
+    "GIT_TEMPLATE_DIR",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_GLOBAL",
@@ -536,9 +543,14 @@ _SCRUBBED_PROBE_ENV_VARS: tuple[str, ...] = (
 )
 
 
+_GIT_CONFIG_KV_RE = re.compile(r"^GIT_CONFIG_(?:KEY|VALUE)_\d+$")
+
+
 def _scrubbed_probe_env() -> dict[str, str]:
     env = dict(os.environ)
     for key in _SCRUBBED_PROBE_ENV_VARS:
+        env.pop(key, None)
+    for key in [k for k in env if _GIT_CONFIG_KV_RE.fullmatch(k)]:
         env.pop(key, None)
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return env
