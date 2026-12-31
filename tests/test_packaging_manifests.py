@@ -996,9 +996,23 @@ def test_install_doctor_claude_and_codex_hooks_plugins_overlap_and_malformed_con
     rc, rep, _ = _doctor_json(c1, x1, providers="claude")
     assert rc == 0 and rep["warning_count"] == 0, rep
 
+    def _populate_mock_plugin(plugin_dir: Path, provider: str) -> Path:
+        manifest_dir = plugin_dir / f".{provider}-plugin"
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        (manifest_dir / "hooks.json").write_text(
+            (REPO_ROOT / f".{provider}-plugin" / "hooks.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        hook_script = plugin_dir / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh"
+        hook_script.parent.mkdir(parents=True, exist_ok=True)
+        hook_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        hook_script.chmod(0o755)
+        return plugin_dir
+
     # 2. Claude installed_plugins.json native plugin (dict-keyed real schema & list schema).
     c2 = tmp_path / "case2_claude"
     x2 = tmp_path / "case2_codex"
+    c2_plug = _populate_mock_plugin(tmp_path / "case2_claude_plugin", "claude")
     (c2 / "plugins").mkdir(parents=True)
     (c2 / "plugins" / "installed_plugins.json").write_text(
         json.dumps(
@@ -1006,7 +1020,7 @@ def test_install_doctor_claude_and_codex_hooks_plugins_overlap_and_malformed_con
                 "version": 2,
                 "plugins": {
                     "skills-ii@skills-ii": [
-                        {"scope": "user", "installPath": "/opt/skills-ii", "version": "2.0.0"}
+                        {"scope": "user", "installPath": str(c2_plug), "version": "2.0.0"}
                     ]
                 },
             }
@@ -1026,9 +1040,9 @@ def test_install_doctor_claude_and_codex_hooks_plugins_overlap_and_malformed_con
     text_out = _doctor_text(c2, x2, providers="claude")
     assert text_out.returncode == 0 and "[warn] duplicate_plugin_and_skills (claude)" in text_out.stdout
 
-    # List-format installed_plugins.json also detected cleanly.
+    # List-format installed_plugins.json with installPath also detected cleanly.
     (c2 / "plugins" / "installed_plugins.json").write_text(
-        json.dumps({"plugins": [{"name": "skills-ii", "version": "2.0.0"}]}),
+        json.dumps({"plugins": [{"name": "skills-ii", "version": "2.0.0", "installPath": str(c2_plug)}]}),
         encoding="utf-8",
     )
     rc, rep, _ = _doctor_json(c2, x2, providers="claude")
@@ -1074,12 +1088,7 @@ def test_install_doctor_claude_and_codex_hooks_plugins_overlap_and_malformed_con
     # 4. Codex native plugin enabled (.tmp/marketplaces/skills-ii + config.toml) -> 0 warnings alone, overlap warning with bare skills.
     c4 = tmp_path / "case4_claude"
     x4 = tmp_path / "case4_codex"
-    codex_mp = x4 / ".tmp" / "marketplaces" / "skills-ii"
-    (codex_mp / ".codex-plugin").mkdir(parents=True)
-    (codex_mp / ".codex-plugin" / "hooks.json").write_text(
-        (REPO_ROOT / ".codex-plugin" / "hooks.json").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
+    _populate_mock_plugin(x4 / ".tmp" / "marketplaces" / "skills-ii", "codex")
     (x4 / "config.toml").write_text(
         '[plugins."skills-ii@skills-ii"]\nenabled = true\n',
         encoding="utf-8",
@@ -1107,12 +1116,7 @@ def test_install_doctor_claude_and_codex_hooks_plugins_overlap_and_malformed_con
     # 5. Codex plugins/cache/<marketplace>/skills-ii directory detected cleanly without config.toml.
     c5 = tmp_path / "case5_claude"
     x5 = tmp_path / "case5_codex"
-    codex_cache_plugin = x5 / "plugins" / "cache" / "local-marketplace" / "skills-ii"
-    (codex_cache_plugin / ".codex-plugin").mkdir(parents=True)
-    (codex_cache_plugin / ".codex-plugin" / "hooks.json").write_text(
-        (REPO_ROOT / ".codex-plugin" / "hooks.json").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
+    _populate_mock_plugin(x5 / "plugins" / "cache" / "local-marketplace" / "skills-ii", "codex")
     rc, rep, _ = _doctor_json(c5, x5, providers="codex")
     assert rc == 0 and rep["warning_count"] == 0, rep
 
@@ -1430,12 +1434,16 @@ def test_v104_doctor_codex_hooks_native_universal_dup_and_inventory(tmp_path: Pa
     assert sorted(f["code"] for f in json.loads(res_cfg_no_hooks.stdout)["findings"]) == ["duplicate_plugin_and_skills", "inactive_chief_guard_hook"]
     (x1 / "config.toml").unlink()
 
-    # Adding .codex-plugin/hooks.json enables native-plugin guard verification (drops inactive_chief_guard_hook).
+    # Adding .codex-plugin/hooks.json + regular hook wrapper enables guard verification (drops inactive_chief_guard_hook).
     (cache_plug / ".codex-plugin").mkdir()
     (cache_plug / ".codex-plugin" / "hooks.json").write_text(
         (REPO_ROOT / ".codex-plugin" / "hooks.json").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
+    hook_file = cache_plug / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh"
+    hook_file.parent.mkdir(parents=True, exist_ok=True)
+    hook_file.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    hook_file.chmod(0o755)
     res_with_hooks = _run_install([
         "--providers", "codex",
         "--codex-skills-dir", str(x1 / "skills"),
@@ -1450,7 +1458,7 @@ def test_v104_doctor_codex_hooks_native_universal_dup_and_inventory(tmp_path: Pa
     # 2. Native Claude plugin + universal ~/.agents/skills emits duplicate_skill_root error.
     (c1 / "plugins").mkdir(parents=True)
     (c1 / "plugins" / "installed_plugins.json").write_text(
-        json.dumps({"version": 2, "plugins": {"skills-ii@skills-ii": [{"scope": "user", "installPath": "/opt/skills-ii", "version": "1.0.4"}]}}),
+        json.dumps({"version": 2, "plugins": {"skills-ii@skills-ii": [{"scope": "user", "installPath": "/opt/skills-ii", "version": "1.0.5"}]}}),
         encoding="utf-8",
     )
     assert _run_install(["--providers", "universal", "--universal-skills-dir", str(u1), "--mode", "link"]).returncode == 0
@@ -1473,3 +1481,57 @@ def test_v104_doctor_codex_hooks_native_universal_dup_and_inventory(tmp_path: Pa
         "--doctor",
     ])
     assert "[inventory]" in res_txt.stdout
+
+
+def test_v105_claude_guard_parity_versioned_cache_and_symlinked_hook_file(tmp_path: Path) -> None:
+    install = _load_module("install_v105_test", REPO_ROOT / "scripts" / "install.py")
+
+    def _make_plugin(plugin_dir: Path, provider: str, *, symlink_hook: bool = False) -> Path:
+        manifest_dir = plugin_dir / f".{provider}-plugin"
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        (manifest_dir / "hooks.json").write_text(
+            (REPO_ROOT / f".{provider}-plugin" / "hooks.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        hook_script = plugin_dir / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh"
+        hook_script.parent.mkdir(parents=True, exist_ok=True)
+        if symlink_hook:
+            target = tmp_path / f"real_{provider}_hook.sh"
+            target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            hook_script.symlink_to(target)
+        else:
+            hook_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            hook_script.chmod(0o755)
+        return plugin_dir
+
+    # 1. Hookless Claude plugin dir + bare skills emits BOTH duplicate_plugin_and_skills AND inactive_chief_guard_hook.
+    c_home = tmp_path / "claude_home"
+    hookless_dir = tmp_path / "hookless_claude"
+    hookless_dir.mkdir()
+    (c_home / "plugins").mkdir(parents=True)
+    (c_home / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 2, "plugins": {"skills-ii@skills-ii": [{"installPath": str(hookless_dir)}]}}),
+        encoding="utf-8",
+    )
+    assert _run_install(["--providers", "claude", "--claude-skills-dir", str(c_home / "skills"), "--mode", "link"]).returncode == 0
+    res_hookless = _run_install(["--providers", "claude", "--claude-skills-dir", str(c_home / "skills"), "--doctor", "--json"])
+    assert res_hookless.returncode == 0
+    rep_hookless = json.loads(res_hookless.stdout)
+    assert sorted(f["code"] for f in rep_hookless["findings"]) == ["duplicate_plugin_and_skills", "inactive_chief_guard_hook"], rep_hookless
+    assert rep_hookless["inventory"]["claude"] == "native-plugin+skills (6/6)", rep_hookless
+
+    # 2. Symlinked chief_guard_hook.sh inside Claude or Codex plugin dir fails _plugin_dir_has_guard.
+    sym_claude = _make_plugin(tmp_path / "sym_claude_plug", "claude", symlink_hook=True)
+    sym_codex = _make_plugin(tmp_path / "sym_codex_plug", "codex", symlink_hook=True)
+    assert install._plugin_dir_has_guard(sym_claude, provider="claude") is False
+    assert install._plugin_dir_has_guard(sym_codex, provider="codex") is False
+    assert install._plugin_dir_has_guard(_make_plugin(tmp_path / "ok_claude_plug", "claude"), provider="claude") is True
+
+    # 3. Versioned Codex cache plugins/cache/mp/skills-ii/1.0.5/ with valid hooks passes with 0 warnings.
+    x_home = tmp_path / "codex_home"
+    _make_plugin(x_home / "plugins" / "cache" / "mp" / "skills-ii" / "1.0.5", "codex")
+    res_ver = _run_install(["--providers", "codex", "--codex-skills-dir", str(x_home / "skills"), "--doctor", "--json"])
+    assert res_ver.returncode == 0
+    rep_ver = json.loads(res_ver.stdout)
+    assert rep_ver["error_count"] == 0 and rep_ver["warning_count"] == 0, rep_ver
+    assert rep_ver["inventory"]["codex"] == "native-plugin", rep_ver

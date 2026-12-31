@@ -1096,6 +1096,17 @@ def test_v104_briefing_error_surfacing_github_items_and_html_cards(
         board._collect_repo_briefing_items({"name": "demo", "git": {"status": "ok"}, "tracker": gh_both}, att_gh, [], [], [])
         assert any("JSON array" in str(item.get("detail", "")) and "pr down" in str(item.get("detail", "")) for item in att_gh)
 
+        # render_markdown flattens newlines in mode, generatedAt, issue, pr, and cap.
+        nl_md = board.render_markdown({
+            "mode": "attended\nINJECT_MODE",
+            "generatedAt": "2026-01-01\nINJECT_GEN",
+            "decisions": [{"repo": "a/b", "issue": "1\nINJECT_ISS", "title": "t"}],
+            "inFlight": [{"repo": "a/b", "pr": "2\nINJECT_PR", "title": "p"}],
+            "quotas": {"claude": {"cap": "3\nINJECT_CAP", "summary": "ok"}},
+        })
+        for needle in ("\nINJECT_MODE", "\nINJECT_GEN", "\nINJECT_ISS", "\nINJECT_PR", "\nINJECT_CAP"):
+            assert needle not in nl_md, f"Unflattened newline leaked: {needle!r}"
+
         # HTML template renders Blocked / Red & In Flight cards with zero 'unsafe-inline' in CSP.
         html_out = board.render_html(state_ok)
         assert "Blocked / Red" in html_out and "In Flight" in html_out

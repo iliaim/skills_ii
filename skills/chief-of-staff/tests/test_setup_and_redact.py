@@ -1008,7 +1008,15 @@ def test_v104_redact_patterns_and_setup_path_filtering(tmp_path: Path, monkeypat
         assert tok not in scrubbed, f"Leaked {tok!r} in {scrubbed!r}"
 
     unclosed = '{"apiKey": "truncated_secret_value_999'
-    assert "truncated_secret_value_999" not in redact.scrub_secrets(unclosed, redact_unclosed=True)
+    scrubbed_unclosed = redact.scrub_secrets(unclosed, redact_unclosed=True)
+    assert "truncated_secret_value_999" not in scrubbed_unclosed
+    assert scrubbed_unclosed.endswith("[REDACTED]") and not scrubbed_unclosed.endswith('"')
+
+    # Compact no-underscore query-param secret names redacted cleanly.
+    compact_url = "https://example.com/cb?accesstoken=AAA111&clientsecret=BBB222&privatekey=CCC333"
+    scrubbed_compact = redact.scrub_secrets(compact_url)
+    for tok in ("AAA111", "BBB222", "CCC333"):
+        assert tok not in scrubbed_compact
 
     # detect_providers filters relative and /tmp PATH entries.
     tmp_bin = tmp_path / "tmp_bin"
@@ -1019,6 +1027,27 @@ def test_v104_redact_patterns_and_setup_path_filtering(tmp_path: Path, monkeypat
     monkeypatch.setenv("PATH", f".:{tmp_bin}")
     det = setup_init.detect_providers(extra_bin_dirs=[])
     assert det["codex"]["installed"] is False
+
+    # Explicit CWD '.' filtering with non-tmp positive control.
+    import shutil as _shutil
+    nt_root = Path(__file__).resolve().parents[3] / ".pytest_cache" / f"setup_dot_{os.getpid()}"
+    if nt_root.exists():
+        _shutil.rmtree(nt_root)
+    nt_bin = nt_root / "bin"
+    nt_bin.mkdir(parents=True)
+    orig_cwd = os.getcwd()
+    try:
+        nt_codex = nt_bin / "codex"
+        nt_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        nt_codex.chmod(0o755)
+        monkeypatch.chdir(nt_bin)
+        monkeypatch.setenv("PATH", ".")
+        assert setup_init.detect_providers(extra_bin_dirs=[])["codex"]["installed"] is False
+        monkeypatch.setenv("PATH", str(nt_bin))
+        assert setup_init.detect_providers(extra_bin_dirs=[])["codex"]["installed"] is True
+    finally:
+        os.chdir(orig_cwd)
+        _shutil.rmtree(nt_root, ignore_errors=True)
 
     # main() also rejects absolute binary paths inside forbidden roots for configured_binary_found.
     repo = tmp_path / "repo"
