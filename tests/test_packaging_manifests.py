@@ -1208,7 +1208,7 @@ def test_doctor_rejects_comment_only_and_readonly_matcher_hooks(tmp_path: Path) 
                 "chief-of-staff-guard": {
                     "PreToolUse": [
                         {
-                            "matcher": "write_to_file|write_file|edit_file|create_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|apply_patch|run_command|send_command_input|write_stdin|exec_command|shell_command|Bash|Edit|Write|call_mcp_tool|mcp_.*",
+                            "matcher": "write_to_file|write_file|edit_file|create_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|apply_patch|run_command|send_command_input|write_stdin|exec_command|shell_command|call_mcp_tool|mcp_.*",
                             "hooks": [{"type": "command", "command": "skills/chief-of-staff/scripts/chief_guard_hook.sh --agy"}],
                         }
                     ]
@@ -1301,7 +1301,7 @@ def test_plugin_hooks_handle_whitespace_roles_and_copy_rejects_escaping_symlinks
     assert install._matcher_covers_provider("Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|bash|Shell|shell|exec_command|shell_command|write_stdin|delete_file|remove_file|move_file|rename_file", "codex") is False
     assert install._matcher_covers_provider("exec_command|apply_patch", "codex") is False
     assert install._matcher_covers_provider("Edit|Write|Bash", "codex") is False
-    full_agy = "write_to_file|write_file|edit_file|create_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|apply_patch|run_command|send_command_input|write_stdin|exec_command|shell_command|Bash|Edit|Write|call_mcp_tool|mcp_.*"
+    full_agy = "write_to_file|write_file|edit_file|create_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|apply_patch|run_command|send_command_input|write_stdin|exec_command|shell_command|call_mcp_tool|mcp_.*"
     assert install._matcher_covers_provider(full_agy, "antigravity") is True
     assert install._matcher_covers_provider("write_file|run_command", "antigravity") is False
 
