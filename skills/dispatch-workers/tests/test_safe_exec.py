@@ -16,12 +16,19 @@ SAFE_EXEC = SKILL_DIR / "scripts" / "safe_exec.py"
 
 ALL_SCRUBBED = (
     "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_API_KEY",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_GENAI_USE_VERTEXAI",
     "AGY_ADC_AUTH",
     "XAI_API_KEY",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
     "SKILLS_II_ROLE",
 )
 
@@ -144,7 +151,7 @@ def test_repo_cmd_nofollow_validation_shell_false_and_git_blob_symlink(tmp_path:
     )
 
     marker = tmp_path / "pwned"
-    poison_env = {k: "secret-val" for k in ALL_SCRUBBED}
+    poison_env = {k: "secret-val" for k in ALL_SCRUBBED if k != "DYLD_INSERT_LIBRARIES"}
     poison_env["SKILLS_II_ROLE"] = "worker"
     res = _run_safe_exec(
         [
@@ -261,7 +268,7 @@ def test_dispatch_env_scrubbing_literal_metacharacters_and_lookup_isolation(tmp_
         brief_file = tmp_path / "brief.txt"
         brief_file.write_text(nasty_brief, encoding="utf-8")
 
-        poison_env = {k: f"leaked-{k}" for k in ALL_SCRUBBED}
+        poison_env = {k: f"leaked-{k}" for k in ALL_SCRUBBED if k != "DYLD_INSERT_LIBRARIES"}
         poison_env["SKILLS_II_ROLE"] = "worker"
 
         # 1. File-delivered brief: literal metacharacters, all 8 env vars scrubbed, DEVNULL stdin, exact R0 Claude flags.
@@ -681,7 +688,7 @@ def test_v104_safe_exec_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         "dispatch", "--provider", "claude", "--role", "reviewer", "--host", "bad_ssh",
         "--cwd", "/srv/app", "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run",
     ])
-    assert res_bad_ssh.returncode == 2
+    assert res_bad_ssh.returncode == 2 and "sshTarget" in res_bad_ssh.stderr
 
     # 3. Invalid UTF-8 on --brief-stdin fails cleanly with exit 2 (no traceback).
     res_utf8 = subprocess.run(
@@ -692,9 +699,15 @@ def test_v104_safe_exec_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     )
     assert res_utf8.returncode == 2 and b"Traceback" not in res_utf8.stderr
 
-    # 4. Expanded SCRUB_ENV_VARS include credential/preload vectors.
+    # 4. Expanded SCRUB_ENV_VARS include credential/preload vectors and _scrubbed_env() strips all 15.
     for var in ("ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "NODE_OPTIONS", "PYTHONSTARTUP", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"):
         assert var in se_mod.SCRUB_ENV_VARS
+    with pytest.MonkeyPatch.context() as mp:
+        for var in ALL_SCRUBBED:
+            mp.setenv(var, f"poison-{var}")
+        scrubbed = se_mod._scrubbed_env()
+        for var in ALL_SCRUBBED:
+            assert var not in scrubbed, f"Failed to scrub {var!r}"
 
     # 5. Remote binary outside standard system bin dirs refused; standard dir allowed.
     with pytest.raises(se_mod.SafeExecError, match="standard system bin"):

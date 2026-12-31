@@ -415,7 +415,12 @@ def _check_git(args: list[str], cwd: str | None, env: Mapping[str, str] | None) 
             return False
         if rest[0] == "get-url":
             return True
-        return rest[0] == "show" and any(t in ("-n", "--no-query") for t in rest[1:])
+        if rest[0] == "show":
+            pre_dd = rest[1 : rest.index("--") if "--" in rest else len(rest)]
+            return any(t in ("-n", "--no-query") for t in pre_dd) and all(
+                not t.startswith("-") or t in ("-n", "--no-query") for t in pre_dd
+            )
+        return False
     if sub in ("worktree", "stash"):
         allowed = ("list",) if sub == "worktree" else ("list", "show")
         return bool(rest) and rest[0] in allowed
@@ -444,6 +449,20 @@ def _check_gh(args: list[str]) -> bool:
         return False
     if any(t in ("--hostname", "-w", "--web") or t.startswith("--hostname=") for t in args):
         return False
+    # Inspect --jq / -q expressions across all gh subcommands (gojq exposes env / $ENV).
+    pre_dd = args[: args.index("--") if "--" in args else len(args)]
+    for k, t in enumerate(pre_dd):
+        if t == "--jq" or t == "-q":
+            if k + 1 >= len(pre_dd) or _JQ_ENV_RE.search(pre_dd[k + 1]):
+                return False
+        elif t.startswith("--jq="):
+            if _JQ_ENV_RE.search(t.split("=", 1)[1]):
+                return False
+        elif t.startswith("-") and not t.startswith("--") and "q" in t[1:]:
+            after_q = t[1:].split("q", 1)[1]
+            expr = after_q if after_q else (pre_dd[k + 1] if k + 1 < len(pre_dd) else "")
+            if not expr or _JQ_ENV_RE.search(expr):
+                return False
     if args in (["--version"], ["status"]) or args[0] == "search":
         return True
     if args[0] == "auth":
@@ -664,7 +683,13 @@ def _check_cli_or_util(exe: str, args: list[str]) -> bool:
     if exe == "file":
         return all((not t.startswith("-") or t in _SAFE_FILE_FLAGS) for t in pre_dd)
     if exe == "jq":
-        if any(t in _BAD_JQ_FLAGS or t.startswith(tuple(f"{f}=" for f in _BAD_JQ_FLAGS)) for t in pre_dd):
+        if any(
+            t in _BAD_JQ_FLAGS
+            or t.startswith(tuple(f"{f}=" for f in _BAD_JQ_FLAGS))
+            or t.startswith("--library-path")
+            or (t.startswith("-") and not t.startswith("--") and any(c in t[1:] for c in ("f", "L")))
+            for t in pre_dd
+        ):
             return False
         return all(not _JQ_ENV_RE.search(t) for t in args)
     if exe == "printf":

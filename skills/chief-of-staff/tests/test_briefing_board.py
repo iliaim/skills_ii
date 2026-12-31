@@ -1006,6 +1006,8 @@ def test_v104_briefing_error_surfacing_github_items_and_html_cards(
         )
         assert state.get("fleetError")
         assert state.get("partialCoverage") is True
+        assert state["repos"][0]["tracker"].get("orchestrationWarning")
+        assert state["repos"][0]["tracker"].get("prsError") == "gh rate limited"
         md = board.render_markdown(state)
         assert "Blocked / Red" in md and "In Flight" in md
         assert "line2" in md and "\nline2" not in md
@@ -1050,7 +1052,19 @@ def test_v104_briefing_error_surfacing_github_items_and_html_cards(
         )
         md_ok = board.render_markdown(state_ok)
         assert "[draft]" in md_ok
-        assert any("42" in str(item.get("title", "")) or "42" in str(item.get("id", "")) for item in state_ok.get("blocked", []))
+        assert any("failing CI, changes requested" in str(item.get("title", "")) for item in state_ok.get("blocked", []))
+
+        # claimsError surfaces in attention detail for partialCoverage track-work results.
+        att: list[dict] = []
+        board._collect_repo_briefing_items(
+            {
+                "name": "demo",
+                "git": {"status": "ok"},
+                "tracker": {"mode": "track-work", "status": "partial", "partialCoverage": True, "claimsError": "claims boom"},
+            },
+            att, [], [], [],
+        )
+        assert any("claims boom" in str(item.get("detail", "")) for item in att)
 
         # HTML template renders Blocked / Red & In Flight cards with zero 'unsafe-inline' in CSP.
         html_out = board.render_html(state_ok)

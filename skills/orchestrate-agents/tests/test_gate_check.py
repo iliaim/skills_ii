@@ -591,10 +591,11 @@ def test_v104_gate_check_protected_paths_and_declarative_fallback(tmp_path: Path
         ".github/CODEOWNERS",
         "src/.gitattributes",
         "skills/agent-communication/scripts/run_behavioral_evals.py",
+        ".agents/skills/agent-communication/scripts/run_behavioral_evals.py",
     ):
         assert gate.is_protected_path(protected), f"Expected protected: {protected!r}"
 
-    # Uncommitted declarative fallback rejects weakened merge/review policy keys.
+    # Uncommitted declarative fallback rejects weakened merge/review policy keys (including non-bool falsy values).
     repo = tmp_path / "dec_repo"
     repo.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
@@ -605,11 +606,25 @@ def test_v104_gate_check_protected_paths_and_declarative_fallback(tmp_path: Path
     subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
 
-    for bad_cfg in (
-        {"review": {"makerChecker": False}},
-        {"merge": {"matchHeadCommit": False}},
-        {"merge": {"autoMergeEnvFlag": "HOME"}},
+    # Positive control: valid declarative config succeeds.
+    (repo / ".agents" / "orchestration.json").write_text(
+        json.dumps({"review": {"makerChecker": True}, "merge": {"matchHeadCommit": True}}),
+        encoding="utf-8",
+    )
+    ok_res = gate.check_config(repo, base_ref="main")
+    assert ok_res["source"] == "uncommitted-declarative"
+
+    for bad_cfg, expected_msg in (
+        ({"review": {"makerChecker": False}}, "makerChecker"),
+        ({"review": {"makerChecker": 0}}, "makerChecker"),
+        ({"review": {"makerChecker": "false"}}, "makerChecker"),
+        ({"review": {"makerChecker": None}}, "makerChecker"),
+        ({"review": "bad"}, "review"),
+        ({"merge": {"matchHeadCommit": False}}, "matchHeadCommit"),
+        ({"merge": {"matchHeadCommit": 0}}, "matchHeadCommit"),
+        ({"merge": {"autoMergeEnvFlag": "HOME"}}, "autoMergeEnvFlag"),
+        ({"merge": "bad"}, "merge"),
     ):
         (repo / ".agents" / "orchestration.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
-        with pytest.raises(gate.GateCheckError):
+        with pytest.raises(gate.GateCheckError, match=expected_msg):
             gate.check_config(repo, base_ref="main")

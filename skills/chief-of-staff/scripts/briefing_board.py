@@ -838,7 +838,17 @@ def _probe_github_tracker(
             if p_timeout > 0
             else None
         )
-        issues = json.loads(issues_proc.stdout) if issues_proc.stdout.strip() else []
+        issues_error: str | None = None
+        issues: list[Any] = []
+        if issues_proc.stdout.strip():
+            try:
+                parsed_issues = json.loads(issues_proc.stdout)
+                if isinstance(parsed_issues, list):
+                    issues = parsed_issues
+                else:
+                    issues_error = "Issue list output must be a JSON array"
+            except json.JSONDecodeError as exc:
+                issues_error = f"invalid issue JSON: {exc}"
         prs_error: str | None = None
         prs: list[Any] = []
         if prs_proc is None:
@@ -854,17 +864,20 @@ def _probe_github_tracker(
                     prs_error = "PR list output must be a JSON array"
             except json.JSONDecodeError as exc:
                 prs_error = f"invalid PR JSON: {exc}"
-        partial = prs_error is not None
+        partial = (prs_error is not None) or (issues_error is not None)
         tracker_entry: dict[str, Any] = {
             "status": "partial" if partial else "ok",
             "mode": "github",
-            "issues": issues if isinstance(issues, list) else [],
+            "issues": issues,
             "prs": prs,
         }
         if partial:
             tracker_entry["partialCoverage"] = True
             tracker_entry["coverage"] = "partial"
-            tracker_entry["prsError"] = prs_error
+            if issues_error:
+                tracker_entry["issuesError"] = issues_error
+            if prs_error:
+                tracker_entry["prsError"] = prs_error
         if tw_validation_error:
             tracker_entry["trackWorkWarning"] = tw_validation_error
         return tracker_entry
@@ -1387,7 +1400,13 @@ def _collect_repo_briefing_items(
 
     if tracker.get("partialCoverage") is True:
         cov_label = tracker.get("coverage", "partial")
-        p_detail = tracker.get("prsError") or tracker.get("queueError") or "Incomplete tracker coverage; verify before admission/close."
+        p_detail = (
+            tracker.get("prsError")
+            or tracker.get("issuesError")
+            or tracker.get("queueError")
+            or tracker.get("claimsError")
+            or "Incomplete tracker coverage; verify before admission/close."
+        )
         attention.append(
             {
                 "title": f"[{label}] Tracker queue [partial coverage] ({cov_label})",
@@ -1738,8 +1757,8 @@ def render_markdown(state: dict[str, Any]) -> str:
         if not isinstance(rl, dict):
             continue
         lines.append(
-            f"- Rate limit {rl.get('statusCode', 429)} on {rl.get('provider', 'provider')} "
-            f"(backoff until {rl.get('backoffUntil', 'n/a')})"
+            f"- Rate limit {_flat_text(rl.get('statusCode', 429))} on {_flat_text(rl.get('provider', 'provider'))} "
+            f"(backoff until {_flat_text(rl.get('backoffUntil', 'n/a'))})"
         )
         wrote_headroom = True
     if not wrote_headroom:

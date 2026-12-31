@@ -656,8 +656,6 @@ def _has_codex_native_plugin(codex_home: Path) -> bool:
                     config_enabled = True
                 elif value is False or (isinstance(value, dict) and value.get("enabled") is False):
                     config_disabled = True
-            if saw_match and config_enabled:
-                return True
             if saw_match and config_disabled:
                 return False
 
@@ -666,6 +664,13 @@ def _has_codex_native_plugin(codex_home: Path) -> bool:
             _has_pre_tool_use_guard(candidate / ".codex-plugin" / "hooks.json", provider="codex")
             or _has_pre_tool_use_guard(candidate / "hooks.json", provider="codex")
         )
+
+    if config_enabled:
+        if _has_codex_hooks_json(codex_home):
+            return True
+        mp_dir = codex_home / ".tmp" / "marketplaces" / PLUGIN_NAME
+        if mp_dir.is_dir() and _plugin_dir_has_codex_guard(mp_dir):
+            return True
 
     plugins_dir = codex_home / "plugins"
     if (plugins_dir / PLUGIN_NAME).is_dir() and _plugin_dir_has_codex_guard(plugins_dir / PLUGIN_NAME):
@@ -1075,14 +1080,21 @@ def run_doctor(
             p: (
                 "plugin" if (p == "antigravity" and (dirs[p] / PLUGIN_NAME).is_dir())
                 else (
-                    "native-plugin" if (
-                        (p == "claude" and _has_claude_native_plugin(dirs[p].parent) and not installed_by_root.get(p))
-                        or (p == "codex" and _has_codex_native_plugin(dirs[p].parent) and not installed_by_root.get(p))
+                    f"native-plugin+skills ({len(installed_by_root.get(p, {}))}/{len(canonical_names)})"
+                    if (
+                        (p == "claude" and _has_claude_native_plugin(dirs[p].parent) and installed_by_root.get(p))
+                        or (p == "codex" and _has_codex_native_plugin(dirs[p].parent) and installed_by_root.get(p))
                     )
                     else (
-                        f"skills ({len(installed_by_root.get(p, {}))}/{len(canonical_names)})"
-                        if installed_by_root.get(p)
-                        else "none"
+                        "native-plugin" if (
+                            (p == "claude" and _has_claude_native_plugin(dirs[p].parent))
+                            or (p == "codex" and _has_codex_native_plugin(dirs[p].parent))
+                        )
+                        else (
+                            f"skills ({len(installed_by_root.get(p, {}))}/{len(canonical_names)})"
+                            if installed_by_root.get(p)
+                            else "none"
+                        )
                     )
                 )
             )

@@ -45,6 +45,7 @@ PROTECTED_EXACT_PATHS: frozenset[str] = frozenset(
         ".gitattributes",
         ".gitmodules",
         "skills/agent-communication/scripts/run_behavioral_evals.py",
+        ".agents/skills/agent-communication/scripts/run_behavioral_evals.py",
         "skills/agent-session-investigation/scripts/inspect_jsonl.py",
         ".agents/skills/agent-session-investigation/scripts/inspect_jsonl.py",
         "skills/chief-of-staff/assets/briefing-template.html",
@@ -271,11 +272,15 @@ def _read_uncommitted_declarative_config(repo_root: Path) -> dict[str, Any] | No
         raise GateCheckError("Uncommitted .agents/orchestration.json must contain a JSON object")
     _validate_command_fields(parsed, "orchestration", require_declarative=True)
     review_cfg = parsed.get("review")
-    if isinstance(review_cfg, dict) and review_cfg.get("makerChecker") is False:
+    if review_cfg is not None and not isinstance(review_cfg, dict):
+        raise GateCheckError("Uncommitted config review section must be a JSON object")
+    if isinstance(review_cfg, dict) and "makerChecker" in review_cfg and review_cfg.get("makerChecker") is not True:
         raise GateCheckError("Uncommitted config cannot disable review.makerChecker")
     merge_cfg = parsed.get("merge")
+    if merge_cfg is not None and not isinstance(merge_cfg, dict):
+        raise GateCheckError("Uncommitted config merge section must be a JSON object")
     if isinstance(merge_cfg, dict):
-        if merge_cfg.get("matchHeadCommit") is False:
+        if "matchHeadCommit" in merge_cfg and merge_cfg.get("matchHeadCommit") is not True:
             raise GateCheckError("Uncommitted config cannot disable merge.matchHeadCommit")
         if merge_cfg.get("autoMergeEnvFlag") is not None:
             raise GateCheckError("Uncommitted config cannot set merge.autoMergeEnvFlag")

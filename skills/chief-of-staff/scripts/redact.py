@@ -19,10 +19,13 @@ from typing import Any, Mapping, Sequence
 HTTP_HEADER_KEYS: frozenset[str] = frozenset(
     {
         "authorization",
+        "proxy-authorization",
         "cookie",
         "set-cookie",
         "cf-access-jwt-assertion",
         "x-api-key",
+        "x-auth-token",
+        "x-github-token",
     }
 )
 
@@ -77,8 +80,8 @@ RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
         "[REDACTED_SLACK_TOKEN]",
     ),
     (
-        ("token=", "api_key=", "apikey=", "access_token=", "secret=", "password="),
-        re.compile(r"(?i)([?&](?:token|api_key|apikey|access_token|secret|password)=)[^&\s\"'<>]+"),
+        ("token=", "api_key=", "apikey=", "access_token=", "auth_token=", "client_secret=", "refresh_token=", "id_token=", "secret=", "password="),
+        re.compile(r"(?i)([?&](?:token|api_key|apikey|access_token|auth_token|client_secret|refresh_token|id_token|secret|password)=)[^&\s\"'<>]+"),
         r"\1[REDACTED]",
     ),
     (
