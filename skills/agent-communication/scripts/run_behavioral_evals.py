@@ -500,6 +500,8 @@ def _planned_call_failures(calls: list[dict[str, Any]]) -> list[str]:
 
 
 def _provider_cli_failures(executable: str, argv: list[str]) -> list[str]:
+    if executable == "claude" and argv[1:] in (["agents"], ["agents", "--json"]):
+        return []
     failures: list[str] = []
     for token in argv[1:]:
         option = token.split("=", 1)[0]

@@ -35,9 +35,9 @@ and [transport selection matrix](skills/agent-communication/references/message-c
 On live-task surfaces that expose them, `send_message` does not start an idle subagent;
 `followup_task` can trigger its next turn. Persisted tasks use their own provider route and authority.
 
-## Core v2 Primitives & Native `track-work` Integration
+## Core Primitives & Native `track-work` Integration
 
-Skills II v2 runs entirely on Python 3 stdlib scripts with zero localhost HTTP servers and zero third-party runtime dependencies:
+Skills II runs entirely on Python 3 stdlib scripts with zero localhost HTTP servers and zero third-party runtime dependencies:
 
 1. **Two-tier `/setup` ([setup_init.py](skills/chief-of-staff/scripts/setup_init.py))**:
 
@@ -130,7 +130,7 @@ To select the installed skill explicitly, start the request with `/agent-skills-
 
 ## Offline validation
 
-Run from the repository root with Python 3.14 (the version used by CI):
+Run from the repository root with Python 3.11+ (CI tests on 3.14):
 
 ```sh
 python3 -m venv .venv

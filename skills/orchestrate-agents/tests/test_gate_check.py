@@ -580,3 +580,36 @@ def test_gate_check_rejects_subdirectory_repo_root(tmp_path: Path) -> None:
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
     with pytest.raises(gate.GateCheckError, match="top-level|repository root"):
         gate.check_config(sub, base_ref="main")
+
+
+def test_v104_gate_check_protected_paths_and_declarative_fallback(tmp_path: Path) -> None:
+    gate = _load_gate()
+    for protected in (
+        ".gemini/settings.json",
+        "skills/track-work/scripts/queue.mjs",
+        ".github/actions/build/action.yml",
+        ".github/CODEOWNERS",
+        "src/.gitattributes",
+        "skills/agent-communication/scripts/run_behavioral_evals.py",
+    ):
+        assert gate.is_protected_path(protected), f"Expected protected: {protected!r}"
+
+    # Uncommitted declarative fallback rejects weakened merge/review policy keys.
+    repo = tmp_path / "dec_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    (repo / ".agents").mkdir()
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    for bad_cfg in (
+        {"review": {"makerChecker": False}},
+        {"merge": {"matchHeadCommit": False}},
+        {"merge": {"autoMergeEnvFlag": "HOME"}},
+    ):
+        (repo / ".agents" / "orchestration.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+        with pytest.raises(gate.GateCheckError):
+            gate.check_config(repo, base_ref="main")

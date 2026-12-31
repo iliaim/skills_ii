@@ -968,7 +968,7 @@ def test_install_doctor_claude_and_codex_hooks_plugins_overlap_and_malformed_con
                 "hooks": {
                     "PreToolUse": [
                         {
-                            "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+                            "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__.*",
                             "hooks": [{"type": "command", "command": "/opt/plugins/skills-ii/chief_guard_hook.sh"}],
                         }
                     ]
@@ -1052,7 +1052,7 @@ def test_install_doctor_claude_and_codex_hooks_plugins_overlap_and_malformed_con
                 "hooks": {
                     "PreToolUse": [
                         {
-                            "matcher": "Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|bash|Shell|shell|exec_command|shell_command|write_stdin|delete_file|remove_file|move_file|rename_file",
+                            "matcher": "Edit|Write|MultiEdit|NotebookEdit|apply_patch|write_file|edit_file|create_file|Bash|bash|Shell|shell|exec_command|shell_command|run_command|send_command_input|local_shell|write_stdin|delete_file|remove_file|move_file|rename_file|mcp__.*",
                             "hooks": [{"type": "command", "command": "/opt/skills-ii/chief_guard_hook.sh"}],
                         }
                     ]
@@ -1102,7 +1102,12 @@ def test_install_doctor_claude_and_codex_hooks_plugins_overlap_and_malformed_con
     # 5. Codex plugins/cache/<marketplace>/skills-ii directory detected cleanly without config.toml.
     c5 = tmp_path / "case5_claude"
     x5 = tmp_path / "case5_codex"
-    (x5 / "plugins" / "cache" / "local-marketplace" / "skills-ii").mkdir(parents=True)
+    codex_cache_plugin = x5 / "plugins" / "cache" / "local-marketplace" / "skills-ii"
+    (codex_cache_plugin / ".codex-plugin").mkdir(parents=True)
+    (codex_cache_plugin / ".codex-plugin" / "hooks.json").write_text(
+        (REPO_ROOT / ".codex-plugin" / "hooks.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
     rc, rep, _ = _doctor_json(c5, x5, providers="codex")
     assert rc == 0 and rep["warning_count"] == 0, rep
 
@@ -1197,7 +1202,21 @@ def test_doctor_rejects_comment_only_and_readonly_matcher_hooks(tmp_path: Path) 
     assert install._has_pre_tool_use_guard(bad_matcher, provider="claude") is False
 
     good_agy = tmp_path / "agy-hooks.json"
-    good_agy.write_text(json.dumps({"chief-of-staff-guard": {"PreToolUse": [{"matcher": "write_to_file|write_file|edit_file|create_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|apply_patch|run_command|send_command_input", "hooks": [{"type": "command", "command": "skills/chief-of-staff/scripts/chief_guard_hook.sh --agy"}]}]}}), encoding="utf-8")
+    good_agy.write_text(
+        json.dumps(
+            {
+                "chief-of-staff-guard": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "write_to_file|write_file|edit_file|create_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|apply_patch|run_command|send_command_input|write_stdin|exec_command|shell_command|Bash|Edit|Write|call_mcp_tool|mcp_.*",
+                            "hooks": [{"type": "command", "command": "skills/chief-of-staff/scripts/chief_guard_hook.sh --agy"}],
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     assert install._has_pre_tool_use_guard(good_agy, provider="antigravity") is True
 
     empty_agy = tmp_path / "empty-agy.json"
@@ -1232,17 +1251,58 @@ def test_plugin_hooks_handle_whitespace_roles_and_copy_rejects_escaping_symlinks
                 check=False,
             )
             assert res.returncode == 2, f"{manifest_rel} bypassed for {role_ws!r}: rc={res.returncode}"
+            assert "dispatch-workers" in res.stderr, f"{manifest_rel} missing dispatch-workers hint for {role_ws!r}: {res.stderr!r}"
 
-    # 2. _matcher_covers_provider enforces full gated write+shell tool coverage.
+        # E2E: symlinked chief_guard_hook.sh fails closed with exit 2.
+        sym_plug = tmp_path / f"sym_plug_{root_env}"
+        (sym_plug / "skills" / "chief-of-staff" / "scripts").mkdir(parents=True, exist_ok=True)
+        (sym_plug / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh").symlink_to(
+            REPO_ROOT / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh"
+        )
+        res_sym = subprocess.run(
+            cmd,
+            shell=True,
+            input=json.dumps({"cwd": str(REPO_ROOT), "tool_name": "Edit", "tool_input": {"file_path": str(REPO_ROOT / "README.md")}}),
+            text=True,
+            capture_output=True,
+            env={**os.environ, "SKILLS_II_ROLE": "chief", root_env: str(sym_plug)},
+            check=False,
+        )
+        assert res_sym.returncode == 2, f"{manifest_rel} allowed symlinked hook: {res_sym.returncode} {res_sym.stderr!r}"
+
+    # Root hooks.json executes verbatim from REPO_ROOT and matches MCP while ignoring Read/Grep/Glob/WebFetch.
+    root_hooks = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
+    root_entry = root_hooks["chief-of-staff-guard"]["PreToolUse"][0]
+    root_matcher = root_entry["matcher"]
+    for must_match in ("call_mcp_tool", "mcp_github_merge", "write_file", "run_command", "apply_patch"):
+        assert re.fullmatch(root_matcher, must_match), f"root hooks.json missed {must_match!r}"
+    for must_skip in ("Read", "Grep", "Glob", "WebFetch"):
+        assert not re.fullmatch(root_matcher, must_skip), f"root hooks.json unexpectedly matched {must_skip!r}"
+    res_root = subprocess.run(
+        root_entry["hooks"][0]["command"],
+        shell=True,
+        cwd=str(REPO_ROOT),
+        input=json.dumps({"cwd": str(REPO_ROOT), "tool_name": "write_file", "tool_input": {"Path": str(REPO_ROOT / "README.md")}}),
+        text=True,
+        capture_output=True,
+        env={**os.environ, "SKILLS_II_ROLE": "chief"},
+        check=False,
+    )
+    assert res_root.returncode == 0 and json.loads(res_root.stdout)["decision"] == "deny"
+
+    # 2. _matcher_covers_provider enforces full gated write+shell+MCP tool coverage.
     install = _load_module("install_iter5_test", REPO_ROOT / "scripts" / "install.py")
-    assert install._matcher_covers_provider("Edit|Write|MultiEdit|NotebookEdit|Bash", "claude") is True
+    assert install._matcher_covers_provider("Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__.*", "claude") is True
+    assert install._matcher_covers_provider("Edit|Write|MultiEdit|NotebookEdit|Bash", "claude") is False
     assert install._matcher_covers_provider("Edit|Write|Bash", "claude") is False
     assert install._matcher_covers_provider("Edit|Bash", "claude") is False
-    assert install._matcher_covers_provider("Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|bash|Shell|shell|exec_command|shell_command|write_stdin|delete_file|remove_file|move_file|rename_file", "codex") is True
-    assert install._matcher_covers_provider("Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|bash|Shell|shell|exec_command|shell_command|write_stdin|delete_file", "codex") is False
+    full_codex = "Edit|Write|MultiEdit|NotebookEdit|apply_patch|write_file|edit_file|create_file|Bash|bash|Shell|shell|exec_command|shell_command|run_command|send_command_input|local_shell|write_stdin|delete_file|remove_file|move_file|rename_file|mcp__.*"
+    assert install._matcher_covers_provider(full_codex, "codex") is True
+    assert install._matcher_covers_provider("Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|bash|Shell|shell|exec_command|shell_command|write_stdin|delete_file|remove_file|move_file|rename_file", "codex") is False
     assert install._matcher_covers_provider("exec_command|apply_patch", "codex") is False
     assert install._matcher_covers_provider("Edit|Write|Bash", "codex") is False
-    assert install._matcher_covers_provider("write_to_file|write_file|edit_file|create_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|apply_patch|run_command|send_command_input", "antigravity") is True
+    full_agy = "write_to_file|write_file|edit_file|create_file|replace_file_content|multi_replace_file_content|delete_file|remove_file|move_file|rename_file|apply_patch|run_command|send_command_input|write_stdin|exec_command|shell_command|Bash|Edit|Write|call_mcp_tool|mcp_.*"
+    assert install._matcher_covers_provider(full_agy, "antigravity") is True
     assert install._matcher_covers_provider("write_file|run_command", "antigravity") is False
 
     # 3. --force does not crash on a looping symlink at destination.
@@ -1333,3 +1393,63 @@ def test_plugin_hooks_handle_whitespace_roles_and_copy_rejects_escaping_symlinks
     # Resolved src vs symlinked repo_root prefix still catches escaping symlink under skills/.
     with pytest.raises(RuntimeError, match="escaping repo root"):
         install._assert_no_escaping_symlinks(fake_repo.resolve() / "skills" / "esc", prefix_link)
+
+
+def test_v104_doctor_codex_hooks_native_universal_dup_and_inventory(tmp_path: Path) -> None:
+    # 1. Codex plugins/cache/local/skills-ii WITHOUT hooks.json must NOT suppress inactive_chief_guard_hook.
+    c1 = tmp_path / "c1"
+    x1 = tmp_path / "x1"
+    u1 = tmp_path / "u1"
+    cache_plug = x1 / "plugins" / "cache" / "local" / "skills-ii"
+    cache_plug.mkdir(parents=True)
+    assert _run_install(["--providers", "codex", "--codex-skills-dir", str(x1 / "skills"), "--mode", "link"]).returncode == 0
+    res_no_hooks = _run_install([
+        "--providers", "codex",
+        "--codex-skills-dir", str(x1 / "skills"),
+        "--universal-skills-dir", str(u1),
+        "--doctor", "--json",
+    ])
+    rep_no_hooks = json.loads(res_no_hooks.stdout)
+    assert [f["code"] for f in rep_no_hooks["findings"]] == ["inactive_chief_guard_hook"], rep_no_hooks
+
+    # Adding .codex-plugin/hooks.json enables native-plugin detection (now warns duplicate_plugin_and_skills).
+    (cache_plug / ".codex-plugin").mkdir()
+    (cache_plug / ".codex-plugin" / "hooks.json").write_text(
+        (REPO_ROOT / ".codex-plugin" / "hooks.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    res_with_hooks = _run_install([
+        "--providers", "codex",
+        "--codex-skills-dir", str(x1 / "skills"),
+        "--universal-skills-dir", str(u1),
+        "--doctor", "--json",
+    ])
+    rep_with_hooks = json.loads(res_with_hooks.stdout)
+    assert [f["code"] for f in rep_with_hooks["findings"]] == ["duplicate_plugin_and_skills"], rep_with_hooks
+
+    # 2. Native Claude plugin + universal ~/.agents/skills emits duplicate_skill_root error.
+    (c1 / "plugins").mkdir(parents=True)
+    (c1 / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 2, "plugins": {"skills-ii@skills-ii": [{"scope": "user", "installPath": "/opt/skills-ii", "version": "1.0.4"}]}}),
+        encoding="utf-8",
+    )
+    assert _run_install(["--providers", "universal", "--universal-skills-dir", str(u1), "--mode", "link"]).returncode == 0
+    res_dup = _run_install([
+        "--providers", "claude,universal",
+        "--claude-skills-dir", str(c1 / "skills"),
+        "--universal-skills-dir", str(u1),
+        "--doctor", "--json",
+    ])
+    assert res_dup.returncode == 1
+    rep_dup = json.loads(res_dup.stdout)
+    assert any(f["severity"] == "error" and f["code"] == "duplicate_skill_root" for f in rep_dup["findings"]), rep_dup
+    assert "inventory" in rep_dup and rep_dup["inventory"]["claude"] == "native-plugin"
+
+    # 3. Text --doctor prints [inventory] line.
+    res_txt = _run_install([
+        "--providers", "claude,universal",
+        "--claude-skills-dir", str(c1 / "skills"),
+        "--universal-skills-dir", str(u1),
+        "--doctor",
+    ])
+    assert "[inventory]" in res_txt.stdout

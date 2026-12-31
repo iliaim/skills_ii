@@ -262,170 +262,171 @@ def test_setup_init_rejects_symlinks_and_preserves_existing_customizations(
     cfg_dir = tmp_path / "user_cfg"
     user_cfg = cfg_dir / "fleet.json"
 
-    # Isolate PATH so detection is deterministic
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
+    # Isolate PATH in a non-tmp dir so hardened detect_providers() accepts the fake launcher.
+    non_tmp_root = Path(__file__).resolve().parents[3] / ".pytest_cache" / f"setup_init_{os.getpid()}_1"
+    fake_bin = non_tmp_root / "bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
     codex_bin = fake_bin / "codex"
     codex_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     codex_bin.chmod(0o755)
     monkeypatch.setenv("PATH", str(fake_bin))
+    import shutil as _shutil
+    try:
+        summary = setup_init.initialize_setup(
+            repo_root=repo_dir,
+            fleet_config_path=user_cfg,
+            extra_bin_dirs=[],
+        )
+        assert summary["status"] == "ok"
+        orch_path = repo_dir / ".agents" / "orchestration.json"
+        assert orch_path.is_file()
+        assert stat.S_IMODE(orch_path.stat().st_mode) == 0o644
+        orch = json.loads(orch_path.read_text(encoding="utf-8"))
+        assert orch["schemaVersion"] == 1
+        assert orch["mode"] == "auto"
+        assert orch["runtime"]["commandPrefix"] == []
+        assert isinstance(orch["runtime"]["commandPrefix"], list)
+        for cmd_val in (
+            orch["tracker"]["readyCommand"],
+            orch["tracker"]["claimCommand"],
+            orch["tracker"]["closeCommand"],
+            orch["review"]["policyCommand"],
+            orch["merge"]["publishCommand"],
+        ):
+            assert cmd_val is None or isinstance(cmd_val, list)
+        assert orch["overlayPath"] == ".agents/orchestration-overlay.md"
+        assert stat.S_IMODE(cfg_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(user_cfg.stat().st_mode) == 0o600
+        fleet = json.loads(user_cfg.read_text(encoding="utf-8"))
+        assert fleet["schemaVersion"] == 1
+        assert fleet["observabilityRemoteSinkCommand"] is None
+        assert set(fleet["providers"]) == {"codex", "claude", "agy"}
+        assert fleet["providers"]["codex"]["enabled"] is True
+        assert fleet["providers"]["codex"]["binary"] == str(codex_bin.absolute())
+        assert isinstance(fleet["providers"]["codex"]["workerCap"], int)
+        assert fleet["providers"]["claude"]["enabled"] is False
+        assert fleet["providers"]["claude"]["binary"] == "claude"
+        assert fleet["providers"]["agy"]["enabled"] is False
+        assert fleet["providers"]["agy"]["binary"] == "agy"
 
-    summary = setup_init.initialize_setup(
-        repo_root=repo_dir,
-        fleet_config_path=user_cfg,
-        extra_bin_dirs=[],
-    )
-    assert summary["status"] == "ok"
+        # Customize fleet.json & loosen permissions, customize orchestration.json, then re-run
+        fleet["providers"]["codex"]["binary"] = str(tmp_path / "custom-provider")
+        fleet["providers"]["codex"]["enabled"] = False
+        fleet["providers"]["codex"]["workerCap"] = 9
+        fleet["observabilityRemoteSinkCommand"] = ["ssh", "desk", "ingest"]
+        user_cfg.write_text(json.dumps(fleet, indent=2) + "\n", encoding="utf-8")
+        os.chmod(user_cfg, 0o644)
 
-    orch_path = repo_dir / ".agents" / "orchestration.json"
-    assert orch_path.is_file()
-    assert stat.S_IMODE(orch_path.stat().st_mode) == 0o644
-    orch = json.loads(orch_path.read_text(encoding="utf-8"))
+        orch["tracker"]["readyCommand"] = ["gh", "issue", "list"]
+        orch_path.write_text(json.dumps(orch, indent=2) + "\n", encoding="utf-8")
 
-    assert orch["schemaVersion"] == 1
-    assert orch["mode"] == "auto"
-    assert orch["runtime"]["commandPrefix"] == []
-    assert isinstance(orch["runtime"]["commandPrefix"], list)
-    for cmd_val in (
-        orch["tracker"]["readyCommand"],
-        orch["tracker"]["claimCommand"],
-        orch["tracker"]["closeCommand"],
-        orch["review"]["policyCommand"],
-        orch["merge"]["publishCommand"],
-    ):
-        assert cmd_val is None or isinstance(cmd_val, list)
-    assert orch["overlayPath"] == ".agents/orchestration-overlay.md"
-
-    assert stat.S_IMODE(cfg_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE(user_cfg.stat().st_mode) == 0o600
-    fleet = json.loads(user_cfg.read_text(encoding="utf-8"))
-    assert fleet["schemaVersion"] == 1
-    assert fleet["observabilityRemoteSinkCommand"] is None
-    assert set(fleet["providers"]) == {"codex", "claude", "agy"}
-    assert fleet["providers"]["codex"]["enabled"] is True
-    assert fleet["providers"]["codex"]["binary"] == str(codex_bin.absolute())
-    assert isinstance(fleet["providers"]["codex"]["workerCap"], int)
-    assert fleet["providers"]["claude"]["enabled"] is False
-    assert fleet["providers"]["claude"]["binary"] == "claude"
-    assert fleet["providers"]["agy"]["enabled"] is False
-    assert fleet["providers"]["agy"]["binary"] == "agy"
-
-    # Customize fleet.json & loosen permissions, customize orchestration.json, then re-run
-    fleet["providers"]["codex"]["binary"] = str(tmp_path / "custom-provider")
-    fleet["providers"]["codex"]["enabled"] = False
-    fleet["providers"]["codex"]["workerCap"] = 9
-    fleet["observabilityRemoteSinkCommand"] = ["ssh", "desk", "ingest"]
-    user_cfg.write_text(json.dumps(fleet, indent=2) + "\n", encoding="utf-8")
-    os.chmod(user_cfg, 0o644)
-
-    orch["tracker"]["readyCommand"] = ["gh", "issue", "list"]
-    orch_path.write_text(json.dumps(orch, indent=2) + "\n", encoding="utf-8")
-
-    setup_init.initialize_setup(
-        repo_root=repo_dir,
-        fleet_config_path=user_cfg,
-        extra_bin_dirs=[],
-    )
-
-    assert stat.S_IMODE(user_cfg.stat().st_mode) == 0o600
-    fleet_after = json.loads(user_cfg.read_text(encoding="utf-8"))
-    assert fleet_after["providers"]["codex"]["binary"] == str(tmp_path / "custom-provider")
-    assert fleet_after["providers"]["codex"]["enabled"] is False
-    assert fleet_after["providers"]["codex"]["workerCap"] == 9
-    assert fleet_after["observabilityRemoteSinkCommand"] == ["ssh", "desk", "ingest"]
-
-    orch_after = json.loads(orch_path.read_text(encoding="utf-8"))
-    assert orch_after["tracker"]["readyCommand"] == ["gh", "issue", "list"]
-
-    # Reject string shell commands, empty *Command [], and non-str/empty argv elements
-    bad_orch = dict(orch_after)
-    bad_orch["tracker"] = dict(orch_after["tracker"], claimCommand="gh issue edit --add-assignee @me")
-    orch_path.write_text(json.dumps(bad_orch) + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="argv"):
-        setup_init.initialize_setup(repo_root=repo_dir, fleet_config_path=user_cfg, extra_bin_dirs=[])
-
-    bad_orch["tracker"] = dict(orch_after["tracker"], readyCommand=[])
-    orch_path.write_text(json.dumps(bad_orch) + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="non-empty list"):
-        setup_init.initialize_setup(repo_root=repo_dir, fleet_config_path=user_cfg, extra_bin_dirs=[])
-
-    bad_orch["tracker"] = dict(orch_after["tracker"], readyCommand=[""])
-    orch_path.write_text(json.dumps(bad_orch) + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="non-empty str"):
-        setup_init.initialize_setup(repo_root=repo_dir, fleet_config_path=user_cfg, extra_bin_dirs=[])
-
-    bad_orch["tracker"] = dict(orch_after["tracker"])
-    bad_orch["runtime"] = {"commandPrefix": [123]}
-    orch_path.write_text(json.dumps(bad_orch) + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="non-empty str"):
-        setup_init.initialize_setup(repo_root=repo_dir, fleet_config_path=user_cfg, extra_bin_dirs=[])
-
-    # Restore valid orchestration.json
-    orch_path.write_text(json.dumps(orch_after) + "\n", encoding="utf-8")
-
-    # Reject symlinks on repo_root (live and dangling), .agents, .agents/orchestration.json, fleet_config_path.parent, fleet_config_path
-    # 0a. live symlinked repo_root
-    sym_repo_live = tmp_path / "sym_repo_live"
-    sym_repo_live.symlink_to(repo_dir)
-    with pytest.raises(ValueError, match="symlink"):
-        setup_init.initialize_setup(repo_root=sym_repo_live, fleet_config_path=user_cfg, extra_bin_dirs=[])
-
-    # 0b. dangling symlinked repo_root
-    sym_repo_dangling = tmp_path / "sym_repo_dangling"
-    sym_repo_dangling.symlink_to(tmp_path / "nonexistent_repo_target")
-    with pytest.raises(ValueError, match="symlink"):
-        setup_init.initialize_setup(repo_root=sym_repo_dangling, fleet_config_path=user_cfg, extra_bin_dirs=[])
-
-    # 1. symlinked .agents (dangling)
-    bad_repo_1 = tmp_path / "bad_repo_1"
-    bad_repo_1.mkdir()
-    (bad_repo_1 / ".agents").symlink_to(tmp_path / "nonexistent_agents")
-    with pytest.raises(ValueError, match="symlink"):
-        setup_init.initialize_setup(repo_root=bad_repo_1, fleet_config_path=user_cfg, extra_bin_dirs=[])
-
-    # 2. symlinked .agents/orchestration.json (dangling)
-    bad_repo_2 = tmp_path / "bad_repo_2"
-    (bad_repo_2 / ".agents").mkdir(parents=True)
-    (bad_repo_2 / ".agents" / "orchestration.json").symlink_to(tmp_path / "nonexistent_orch.json")
-    with pytest.raises(ValueError, match="symlink"):
-        setup_init.initialize_setup(repo_root=bad_repo_2, fleet_config_path=user_cfg, extra_bin_dirs=[])
-
-    # 3. symlinked fleet_config_path.parent
-    sym_cfg_dir = tmp_path / "sym_cfg_dir"
-    sym_cfg_dir.symlink_to(tmp_path / "nonexistent_cfg_dir")
-    with pytest.raises(ValueError, match="symlink"):
         setup_init.initialize_setup(
             repo_root=repo_dir,
-            fleet_config_path=sym_cfg_dir / "fleet.json",
+            fleet_config_path=user_cfg,
             extra_bin_dirs=[],
         )
 
-    # 4. symlinked fleet_config_path (dangling)
-    dangling_fleet = cfg_dir / "dangling_fleet.json"
-    dangling_fleet.symlink_to(tmp_path / "nonexistent_fleet.json")
-    with pytest.raises(ValueError, match="symlink"):
-        setup_init.initialize_setup(
-            repo_root=repo_dir,
-            fleet_config_path=dangling_fleet,
-            extra_bin_dirs=[],
-        )
+        assert stat.S_IMODE(user_cfg.stat().st_mode) == 0o600
+        fleet_after = json.loads(user_cfg.read_text(encoding="utf-8"))
+        assert fleet_after["providers"]["codex"]["binary"] == str(tmp_path / "custom-provider")
+        assert fleet_after["providers"]["codex"]["enabled"] is False
+        assert fleet_after["providers"]["codex"]["workerCap"] == 9
+        assert fleet_after["observabilityRemoteSinkCommand"] == ["ssh", "desk", "ingest"]
 
-    # CLI output publishes detection status without copying private configuration.
-    secret_note = "ghs_" + ("5" * 25)
-    fleet_with_secret = dict(fleet_after, customNote=secret_note)
-    user_cfg.write_text(json.dumps(fleet_with_secret, indent=2) + "\n", encoding="utf-8")
-    capsys.readouterr()
-    rc = setup_init.main(["--repo-root", str(repo_dir), "--fleet-config", str(user_cfg)])
-    assert rc == 0
-    raw_cli_out = capsys.readouterr().out
-    assert secret_note not in raw_cli_out
-    assert str(tmp_path) not in raw_cli_out
-    cli_out = json.loads(raw_cli_out)
-    assert cli_out["status"] == "ok"
-    assert cli_out["providers"]["codex"]["installed"] is True
-    assert cli_out["providers"]["codex"]["configured_binary_found"] is False
-    assert "fleet" not in cli_out
-    assert json.loads(user_cfg.read_text(encoding="utf-8"))["customNote"] == secret_note
+        orch_after = json.loads(orch_path.read_text(encoding="utf-8"))
+        assert orch_after["tracker"]["readyCommand"] == ["gh", "issue", "list"]
+
+        # Reject string shell commands, empty *Command [], and non-str/empty argv elements
+        bad_orch = dict(orch_after)
+        bad_orch["tracker"] = dict(orch_after["tracker"], claimCommand="gh issue edit --add-assignee @me")
+        orch_path.write_text(json.dumps(bad_orch) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="argv"):
+            setup_init.initialize_setup(repo_root=repo_dir, fleet_config_path=user_cfg, extra_bin_dirs=[])
+
+        bad_orch["tracker"] = dict(orch_after["tracker"], readyCommand=[])
+        orch_path.write_text(json.dumps(bad_orch) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="non-empty list"):
+            setup_init.initialize_setup(repo_root=repo_dir, fleet_config_path=user_cfg, extra_bin_dirs=[])
+
+        bad_orch["tracker"] = dict(orch_after["tracker"], readyCommand=[""])
+        orch_path.write_text(json.dumps(bad_orch) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="non-empty str"):
+            setup_init.initialize_setup(repo_root=repo_dir, fleet_config_path=user_cfg, extra_bin_dirs=[])
+
+        bad_orch["tracker"] = dict(orch_after["tracker"])
+        bad_orch["runtime"] = {"commandPrefix": [123]}
+        orch_path.write_text(json.dumps(bad_orch) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="non-empty str"):
+            setup_init.initialize_setup(repo_root=repo_dir, fleet_config_path=user_cfg, extra_bin_dirs=[])
+
+        # Restore valid orchestration.json
+        orch_path.write_text(json.dumps(orch_after) + "\n", encoding="utf-8")
+
+        # Reject symlinks on repo_root (live and dangling), .agents, .agents/orchestration.json, fleet_config_path.parent, fleet_config_path
+        # 0a. live symlinked repo_root
+        sym_repo_live = tmp_path / "sym_repo_live"
+        sym_repo_live.symlink_to(repo_dir)
+        with pytest.raises(ValueError, match="symlink"):
+            setup_init.initialize_setup(repo_root=sym_repo_live, fleet_config_path=user_cfg, extra_bin_dirs=[])
+
+        # 0b. dangling symlinked repo_root
+        sym_repo_dangling = tmp_path / "sym_repo_dangling"
+        sym_repo_dangling.symlink_to(tmp_path / "nonexistent_repo_target")
+        with pytest.raises(ValueError, match="symlink"):
+            setup_init.initialize_setup(repo_root=sym_repo_dangling, fleet_config_path=user_cfg, extra_bin_dirs=[])
+
+        # 1. symlinked .agents (dangling)
+        bad_repo_1 = tmp_path / "bad_repo_1"
+        bad_repo_1.mkdir()
+        (bad_repo_1 / ".agents").symlink_to(tmp_path / "nonexistent_agents")
+        with pytest.raises(ValueError, match="symlink"):
+            setup_init.initialize_setup(repo_root=bad_repo_1, fleet_config_path=user_cfg, extra_bin_dirs=[])
+
+        # 2. symlinked .agents/orchestration.json (dangling)
+        bad_repo_2 = tmp_path / "bad_repo_2"
+        (bad_repo_2 / ".agents").mkdir(parents=True)
+        (bad_repo_2 / ".agents" / "orchestration.json").symlink_to(tmp_path / "nonexistent_orch.json")
+        with pytest.raises(ValueError, match="symlink"):
+            setup_init.initialize_setup(repo_root=bad_repo_2, fleet_config_path=user_cfg, extra_bin_dirs=[])
+
+        # 3. symlinked fleet_config_path.parent
+        sym_cfg_dir = tmp_path / "sym_cfg_dir"
+        sym_cfg_dir.symlink_to(tmp_path / "nonexistent_cfg_dir")
+        with pytest.raises(ValueError, match="symlink"):
+            setup_init.initialize_setup(
+                repo_root=repo_dir,
+                fleet_config_path=sym_cfg_dir / "fleet.json",
+                extra_bin_dirs=[],
+            )
+
+        # 4. symlinked fleet_config_path (dangling)
+        dangling_fleet = cfg_dir / "dangling_fleet.json"
+        dangling_fleet.symlink_to(tmp_path / "nonexistent_fleet.json")
+        with pytest.raises(ValueError, match="symlink"):
+            setup_init.initialize_setup(
+                repo_root=repo_dir,
+                fleet_config_path=dangling_fleet,
+                extra_bin_dirs=[],
+            )
+
+        # CLI output publishes detection status without copying private configuration.
+        secret_note = "ghs_" + ("5" * 25)
+        fleet_with_secret = dict(fleet_after, customNote=secret_note)
+        user_cfg.write_text(json.dumps(fleet_with_secret, indent=2) + "\n", encoding="utf-8")
+        capsys.readouterr()
+        rc = setup_init.main(["--repo-root", str(repo_dir), "--fleet-config", str(user_cfg)])
+        assert rc == 0
+        raw_cli_out = capsys.readouterr().out
+        assert secret_note not in raw_cli_out
+        assert str(tmp_path) not in raw_cli_out
+        cli_out = json.loads(raw_cli_out)
+        assert cli_out["status"] == "ok"
+        assert cli_out["providers"]["codex"]["installed"] is True
+        assert cli_out["providers"]["codex"]["configured_binary_found"] is False
+        assert "fleet" not in cli_out
+        assert json.loads(user_cfg.read_text(encoding="utf-8"))["customNote"] == secret_note
+    finally:
+        _shutil.rmtree(non_tmp_root, ignore_errors=True)
 
 
 def test_setup_extra_path_provider_can_launch_without_path_changes(
@@ -438,68 +439,79 @@ def test_setup_extra_path_provider_can_launch_without_path_changes(
     repo_dir.mkdir()
     ordinary_bin = tmp_path / "ordinary-bin"
     ordinary_bin.mkdir()
-    extra_bin = tmp_path / "private provider tools"
-    extra_bin.mkdir()
-    provider_stub = extra_bin / "codex-real"
-    provider_stub.write_text('#!/bin/sh\nprintf "stub provider %s\\n" "$1"\n', encoding="utf-8")
-    provider_stub.chmod(0o755)
-    provider_entrypoint = extra_bin / "codex"
-    provider_entrypoint.symlink_to(provider_stub)
-    monkeypatch.setenv("PATH", str(ordinary_bin))
-    monkeypatch.setattr(setup_init, "_default_extra_bin_dirs", lambda: [extra_bin])
-    fleet_path = tmp_path / "private-config" / "fleet.json"
+    non_tmp_extra = Path(__file__).resolve().parents[3] / ".pytest_cache" / f"setup_extra_{os.getpid()}"
+    extra_bin = non_tmp_extra / "private provider tools"
+    if non_tmp_extra.exists():
+        import shutil as _shutil
+        _shutil.rmtree(non_tmp_extra)
+    extra_bin.mkdir(parents=True)
+    try:
+        provider_stub = extra_bin / "codex-real"
+        provider_stub.write_text('#!/bin/sh\nprintf "stub provider %s\\n" "$1"\n', encoding="utf-8")
+        provider_stub.chmod(0o755)
+        provider_entrypoint = extra_bin / "codex"
+        provider_entrypoint.symlink_to(provider_stub)
+        monkeypatch.setenv("PATH", str(ordinary_bin))
+        monkeypatch.setattr(setup_init, "_default_extra_bin_dirs", lambda: [extra_bin])
+        fleet_path = tmp_path / "private-config" / "fleet.json"
 
-    assert setup_init.main(["--repo-root", str(repo_dir), "--fleet-config", str(fleet_path)]) == 0
-    output = capsys.readouterr().out
-    fleet = json.loads(fleet_path.read_text(encoding="utf-8"))
-    codex = fleet["providers"]["codex"]
-    assert codex["enabled"] is True
-    assert codex["binary"] == str(provider_entrypoint.absolute())
+        assert setup_init.main(["--repo-root", str(repo_dir), "--fleet-config", str(fleet_path)]) == 0
+        output = capsys.readouterr().out
+        fleet = json.loads(fleet_path.read_text(encoding="utf-8"))
+        codex = fleet["providers"]["codex"]
+        assert codex["enabled"] is True
+        assert codex["binary"] == str(provider_entrypoint.absolute())
 
-    # The stub is absent from PATH. Launch the persisted argv executable exactly
-    # as a dispatcher would, preserving the launcher symlink and spaces.
-    result = subprocess.run(
-        [codex["binary"], "--version"],
-        cwd=repo_dir,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    assert result.stdout == "stub provider --version\n"
+        # The stub is absent from PATH. Launch the persisted argv executable exactly
+        # as a dispatcher would, preserving the launcher symlink and spaces.
+        result = subprocess.run(
+            [codex["binary"], "--version"],
+            cwd=repo_dir,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert result.stdout == "stub provider --version\n"
 
-    # A provider upgrade may repoint its stable launcher and remove the old
-    # executable. The persisted entrypoint must launch the replacement unchanged.
-    replacement_stub = extra_bin / "codex-next"
-    replacement_stub.write_text('#!/bin/sh\nprintf "replacement provider %s\\n" "$1"\n', encoding="utf-8")
-    replacement_stub.chmod(0o755)
-    provider_entrypoint.unlink()
-    provider_entrypoint.symlink_to(replacement_stub)
-    provider_stub.unlink()
-    upgraded = subprocess.run(
-        [codex["binary"], "--version"],
-        cwd=repo_dir,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
-    assert upgraded.stdout == "replacement provider --version\n"
-    assert os.environ["PATH"] == str(ordinary_bin)
-    assert fleet["providers"]["claude"]["enabled"] is False
-    assert fleet["providers"]["agy"]["enabled"] is False
-    assert stat.S_IMODE(fleet_path.stat().st_mode) == 0o600
-    assert str(tmp_path) not in output
-    assert json.loads(output) == {
-        "status": "ok",
-        "providers": {
-            "codex": {"installed": True, "configured_binary_found": True},
-            "claude": {"installed": False, "configured_binary_found": False},
-            "agy": {"installed": False, "configured_binary_found": False},
-        },
-    }
-    orchestration = (repo_dir / ".agents" / "orchestration.json").read_text(encoding="utf-8")
-    assert str(extra_bin) not in orchestration
+        # A provider upgrade may repoint its stable launcher and remove the old
+        # executable. The persisted entrypoint must launch the replacement unchanged.
+        replacement_stub = extra_bin / "codex-next"
+        replacement_stub.write_text('#!/bin/sh\nprintf "replacement provider %s\\n" "$1"\n', encoding="utf-8")
+        replacement_stub.chmod(0o755)
+        provider_entrypoint.unlink()
+        provider_entrypoint.symlink_to(replacement_stub)
+        provider_stub.unlink()
+        upgraded = subprocess.run(
+            [codex["binary"], "--version"],
+            cwd=repo_dir,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert upgraded.stdout == "replacement provider --version\n"
+        assert os.environ["PATH"] == str(ordinary_bin)
+        assert fleet["providers"]["claude"]["enabled"] is False
+        assert fleet["providers"]["agy"]["enabled"] is False
+        assert stat.S_IMODE(fleet_path.stat().st_mode) == 0o600
+        assert str(tmp_path) not in output
+        assert json.loads(output) == {
+            "status": "ok",
+            "trackerKind": "github",
+            "trackWorkInstalled": False,
+            "overlayExists": False,
+            "providers": {
+                "codex": {"installed": True, "configured_binary_found": True},
+                "claude": {"installed": False, "configured_binary_found": False},
+                "agy": {"installed": False, "configured_binary_found": False},
+            },
+        }
+        orchestration = (repo_dir / ".agents" / "orchestration.json").read_text(encoding="utf-8")
+        assert str(extra_bin) not in orchestration
+    finally:
+        import shutil as _shutil
+        _shutil.rmtree(non_tmp_extra, ignore_errors=True)
 
 
 def test_setup_reports_unresolved_legacy_binary_and_preserves_explicit_repair(
@@ -512,38 +524,46 @@ def test_setup_reports_unresolved_legacy_binary_and_preserves_explicit_repair(
     repo.mkdir()
     ordinary_bin = tmp_path / "ordinary-bin"
     ordinary_bin.mkdir()
-    extra_bin = tmp_path / "private-tools"
-    extra_bin.mkdir()
-    for name in ("codex", "chosen-codex"):
-        launcher = extra_bin / name
-        launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        launcher.chmod(0o755)
-    monkeypatch.setenv("PATH", str(ordinary_bin))
-    monkeypatch.setattr(setup_init, "_default_extra_bin_dirs", lambda: [extra_bin])
-    fleet_path = tmp_path / "fleet.json"
-    legacy = {"enabled": False, "binary": "codex", "workerCap": 9}
-    fleet_path.write_text(json.dumps({"providers": {"codex": legacy}}), encoding="utf-8")
-    args = ["--repo-root", str(repo), "--fleet-config", str(fleet_path)]
+    non_tmp_extra = Path(__file__).resolve().parents[3] / ".pytest_cache" / f"setup_upgrade_{os.getpid()}"
+    extra_bin = non_tmp_extra / "private-tools"
+    if non_tmp_extra.exists():
+        import shutil as _shutil
+        _shutil.rmtree(non_tmp_extra)
+    extra_bin.mkdir(parents=True)
+    try:
+        for name in ("codex", "chosen-codex"):
+            launcher = extra_bin / name
+            launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            launcher.chmod(0o755)
+        monkeypatch.setenv("PATH", str(ordinary_bin))
+        monkeypatch.setattr(setup_init, "_default_extra_bin_dirs", lambda: [extra_bin])
+        fleet_path = tmp_path / "fleet.json"
+        legacy = {"enabled": False, "binary": "codex", "workerCap": 9}
+        fleet_path.write_text(json.dumps({"providers": {"codex": legacy}}), encoding="utf-8")
+        args = ["--repo-root", str(repo), "--fleet-config", str(fleet_path)]
 
-    assert setup_init.main(args) == 0
-    output = capsys.readouterr().out
-    assert json.loads(output)["providers"]["codex"] == {
-        "installed": True, "configured_binary_found": False,
-    }
-    fleet = json.loads(fleet_path.read_text(encoding="utf-8"))
-    assert fleet["providers"]["codex"] == legacy
-    assert str(tmp_path) not in output
+        assert setup_init.main(args) == 0
+        output = capsys.readouterr().out
+        assert json.loads(output)["providers"]["codex"] == {
+            "installed": True, "configured_binary_found": False,
+        }
+        fleet = json.loads(fleet_path.read_text(encoding="utf-8"))
+        assert fleet["providers"]["codex"] == legacy
+        assert str(tmp_path) not in output
 
-    # An explicit local repair is retained even when discovery finds another launcher.
-    repaired = dict(legacy, binary=str(extra_bin / "chosen-codex"))
-    fleet["providers"]["codex"] = repaired
-    fleet_path.write_text(json.dumps(fleet), encoding="utf-8")
-    assert setup_init.main(args) == 0
-    output = capsys.readouterr().out
-    assert json.loads(output)["providers"]["codex"]["configured_binary_found"] is True
-    assert json.loads(fleet_path.read_text(encoding="utf-8"))["providers"]["codex"] == repaired
-    assert stat.S_IMODE(fleet_path.stat().st_mode) == 0o600
-    assert str(tmp_path) not in output
+        # An explicit local repair is retained even when discovery finds another launcher.
+        repaired = dict(legacy, binary=str(extra_bin / "chosen-codex"))
+        fleet["providers"]["codex"] = repaired
+        fleet_path.write_text(json.dumps(fleet), encoding="utf-8")
+        assert setup_init.main(args) == 0
+        output = capsys.readouterr().out
+        assert json.loads(output)["providers"]["codex"]["configured_binary_found"] is True
+        assert json.loads(fleet_path.read_text(encoding="utf-8"))["providers"]["codex"] == repaired
+        assert stat.S_IMODE(fleet_path.stat().st_mode) == 0o600
+        assert str(tmp_path) not in output
+    finally:
+        import shutil as _shutil
+        _shutil.rmtree(non_tmp_extra, ignore_errors=True)
 
 
 @pytest.mark.parametrize("providers", [None, {"codex": None}, {"codex": {"binary": []}}, {"codex": {"binary": ""}}])
@@ -971,3 +991,31 @@ def test_setup_init_detect_track_work_ancestor_symlink(
 
     with pytest.raises(ValueError, match="ancestor directory"):
         setup_init._read_existing_json_object(sym_ancestor_repo / ".agents" / "orchestration.json", "orch")
+
+
+def test_v104_redact_patterns_and_setup_path_filtering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    redact = _load_module("chief_redact_v104", "redact.py")
+    setup_init = _load_module("chief_setup_v104", "setup_init.py")
+
+    # Dynamically construct synthetic secrets so test_public_hygiene stays clean.
+    xai = "xai-" + ("A" * 24)
+    asia = "ASIA" + ("B" * 16)
+    xoxb = "xoxb-" + ("1" * 12) + "-" + ("2" * 12)
+    url = "https://example.com/api?token=" + ("C" * 20)
+    raw = f'k1={xai} k2={asia} k3={xoxb} u={url} {{"privateKey":"supersecretvalue123"}}'
+    scrubbed = redact.scrub_secrets(raw)
+    for tok in (xai, asia, xoxb, "C" * 20, "supersecretvalue123"):
+        assert tok not in scrubbed, f"Leaked {tok!r} in {scrubbed!r}"
+
+    unclosed = '{"apiKey": "truncated_secret_value_999'
+    assert "truncated_secret_value_999" not in redact.scrub_secrets(unclosed, redact_unclosed=True)
+
+    # detect_providers filters relative and /tmp PATH entries.
+    tmp_bin = tmp_path / "tmp_bin"
+    tmp_bin.mkdir()
+    fake_codex = tmp_bin / "codex"
+    fake_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_codex.chmod(0o755)
+    monkeypatch.setenv("PATH", f".:{tmp_bin}")
+    det = setup_init.detect_providers(extra_bin_dirs=[])
+    assert det["codex"]["installed"] is False

@@ -214,6 +214,18 @@ section.card h2 {
     </section>
   </div>
 
+  <div class="grid">
+    <section class="card" aria-labelledby="blocked-heading">
+      <h2 id="blocked-heading">Blocked / Red</h2>
+      <div id="blocked"></div>
+    </section>
+
+    <section class="card" aria-labelledby="inflight-heading">
+      <h2 id="inflight-heading">In Flight</h2>
+      <div id="in-flight"></div>
+    </section>
+  </div>
+
   <section class="card" aria-labelledby="tree-heading">
     <h2 id="tree-heading">Fleet Hierarchy (Chief &rarr; Orchestrator &rarr; Worker)</h2>
     <div id="tree"></div>
@@ -442,10 +454,68 @@ section.card h2 {
     badgesEl.replaceChildren.apply(badgesEl, children);
   }
 
+  function renderSimpleList(containerId, items, emptyText) {
+    var container = document.getElementById(containerId);
+    if (!container) {
+      return;
+    }
+    var arr = Array.isArray(items) ? items : [];
+    if (arr.length === 0) {
+      container.replaceChildren(el("p", "muted", emptyText));
+      return;
+    }
+    var list = el("ul", "list");
+    for (var i = 0; i < arr.length; i += 1) {
+      var item = arr[i];
+      var li = el("li", "item-box");
+      var head = el("div", "item-head");
+      var titleText = typeof item === "string"
+        ? item
+        : (item && (item.title || item.summary || item.id)) || "Item";
+      var prefix = "";
+      if (item && typeof item === "object") {
+        if (item.repo) {
+          prefix += "[" + String(item.repo) + "] ";
+        }
+        if (item.pr !== undefined && item.pr !== null) {
+          prefix += "PR #" + String(item.pr) + " ";
+        } else if (item.issue !== undefined && item.issue !== null) {
+          prefix += "#" + String(item.issue) + " ";
+        }
+      }
+      head.appendChild(el("span", "item-title", prefix + String(titleText)));
+      if (item && typeof item === "object") {
+        if (item.draft) {
+          var draftBadge = el("span", "badge", "[draft]");
+          draftBadge.setAttribute("data-tone", "accent");
+          head.appendChild(draftBadge);
+        }
+        if (item.stale) {
+          var staleBadge = el("span", "badge", "[stale]");
+          staleBadge.setAttribute("data-tone", "warn");
+          head.appendChild(staleBadge);
+        }
+        if (item.partialCoverage) {
+          var partialBadge = el("span", "badge", "[partial coverage]");
+          partialBadge.setAttribute("data-tone", "warn");
+          head.appendChild(partialBadge);
+        }
+      }
+      li.appendChild(head);
+      if (item && typeof item === "object" && item.identity) {
+        li.appendChild(el("p", "item-detail", String(item.identity)));
+      }
+      list.appendChild(li);
+    }
+    container.replaceChildren(list);
+  }
+
   function renderState(state) {
     renderStatusBadges(state);
     renderGoal(state);
     renderAttention(state);
+    renderSimpleList("blocked", state ? state.blocked : [], "No blocked or red items.");
+    renderSimpleList("in-flight", state ? state.inFlight : [], "No items currently in flight.");
     renderTree(state);
     renderQuotas(state);
   }

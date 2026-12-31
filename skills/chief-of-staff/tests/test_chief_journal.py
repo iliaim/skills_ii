@@ -253,3 +253,13 @@ def test_journal_inactive_status_compaction_corrupt_lines_and_symlink_data_file(
         assert journal._validate_journal_path(Path("~/j.jsonl")) == fake_home.resolve() / "j.jsonl"
         with pytest.raises(ValueError, match="tilde"):
             journal._validate_journal_path(Path("~nobody/j.jsonl"))
+
+
+def test_v104_compact_journal_handles_unhashable_keys(tmp_path: Path) -> None:
+    journal = _load_journal()
+    jpath = tmp_path / "unhash.jsonl"
+    journal.append_event("session_pointer", {"repo": ["o/r"], "host": {"h": 1}, "provider": "claude", "session_id": "s1"}, journal_path=jpath)
+    journal.append_event("wait", {"repo": "o/r", "issue": {"n": 2}, "who": ["owner"]}, journal_path=jpath)
+    res = journal.compact_journal(jpath)
+    assert res["after"] == 2
+    assert len(journal.read_events(jpath)) == 2

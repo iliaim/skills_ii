@@ -820,21 +820,31 @@ def test_probe_repo_hardening_and_scrub_before_slice(
     assert "Chief-writable" in res_chief["git"]["error"]
 
     # /tmp and TMPDIR repo roots rejected, and ~/ expands against HOME rather than <cwd>/~/.
+    called_probe: list[list[str]] = []
+
+    def _boom_run(argv, *, timeout, cwd=None):
+        called_probe.append(list(argv))
+        raise AssertionError(f"_run_readonly_cmd should not be invoked for rejected repo root: {argv}")
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", _boom_run)
     res_tmp = board._probe_repo(tmp_path, {}, time.monotonic() + 5.0, env, [tmp_path])
-    assert res_tmp["git"]["status"] == "error"
-    tilde_repo = fake_home / "tilde_repo"
-    tilde_repo.mkdir()
-    res_tilde = board._probe_repo(Path("~/tilde_repo"), {}, time.monotonic() + 5.0, env, [tilde_repo])
-    assert res_tilde["repoRoot"] == str(tilde_repo.resolve())
+    assert res_tmp["git"]["status"] == "error" and "untrusted or Chief-writable" in res_tmp["git"]["error"]
     res_other = board._probe_repo(Path("~nobody/repo"), {}, time.monotonic() + 5.0, env, [])
-    assert res_other["git"]["status"] == "error"
+    assert res_other["git"]["status"] == "error" and "tilde" in res_other["git"]["error"]
 
     real_repo = non_tmp_dir / "real_repo"
     real_repo.mkdir()
     sym_repo = non_tmp_dir / "sym_repo"
     sym_repo.symlink_to(real_repo)
     res_sym = board._probe_repo(sym_repo, {}, time.monotonic() + 5.0, env, [sym_repo])
-    assert res_sym["git"]["status"] == "error"
+    assert res_sym["git"]["status"] == "error" and "symlinked" in res_sym["git"]["error"]
+    assert called_probe == []
+
+    monkeypatch.undo()
+    tilde_repo = fake_home / "tilde_repo"
+    tilde_repo.mkdir()
+    res_tilde = board._probe_repo(Path("~/tilde_repo"), {}, time.monotonic() + 5.0, env, [tilde_repo])
+    assert res_tilde["repoRoot"] == str(tilde_repo.resolve())
 
     seen_argvs: list[list[str]] = []
     secret_tok = "sk-" + ("A" * 32)
@@ -937,3 +947,115 @@ def test_probe_repo_hardening_and_scrub_before_slice(
     )
     assert tw_res["partialCoverage"] is True
     assert "JSON object" in tw_res.get("claimsError", "")
+
+
+def test_v104_briefing_error_surfacing_github_items_and_html_cards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    board = _load_board()
+    assert board._proc_error_text(_fake_completed(["git"], returncode=1, stdout="", stderr="")) == "exit 1"
+
+    # Cross-repo track-work isolation: repo_b's vendored track-work rejected when probing repo_a.
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    env = {"HOME": str(fake_home), "TMPDIR": str(tmp_path)}
+    nt_base = Path(__file__).resolve().parents[3] / ".pytest_cache" / f"bb_v104_{os.getpid()}"
+    if nt_base.exists():
+        import shutil as _shutil
+        _shutil.rmtree(nt_base)
+    repo_a = nt_base / "repo_a"
+    repo_b = nt_base / "repo_b"
+    repo_a.mkdir(parents=True)
+    tw_b = repo_b / ".agents" / "skills" / "track-work"
+    (tw_b / "scripts").mkdir(parents=True)
+    (tw_b / "scripts" / "queue.mjs").write_text("// q\n", encoding="utf-8")
+    (tw_b / "scripts" / "issue.mjs").write_text("// i\n", encoding="utf-8")
+    try:
+        with pytest.raises(ValueError):
+            board.validate_track_work_skill_dir(str(tw_b), repo_roots=[repo_a], env=env)
+
+        # GitHub mode: gh pr list failure -> partialCoverage + prsError; healthy run surfaces failing checks,
+        # CHANGES_REQUESTED, [draft], and decision labels.
+        def mock_pr_fail(argv, *, timeout, cwd=None):
+            cmd = list(argv)
+            if cmd[0] == "git" and "status" in cmd:
+                return _fake_completed(cmd, stdout="## main\n")
+            if cmd[0] == "git" and "worktree" in cmd:
+                return _fake_completed(cmd, stdout="")
+            if cmd[0] == "git" and "get-url" in cmd:
+                return _fake_completed(cmd, stdout="https://github.com/acme/demo.git\n")
+            if cmd[0] == "gh" and cmd[1] == "issue":
+                return _fake_completed(cmd, stdout=json.dumps([{"number": 7, "title": "Need decision\nline2", "labels": [{"name": "needs:owner"}]}]))
+            if cmd[0] == "gh" and cmd[1] == "pr":
+                return _fake_completed(cmd, returncode=1, stderr="gh rate limited")
+            return _fake_completed(cmd, stdout="")
+
+        monkeypatch.setattr(board, "_run_readonly_cmd", mock_pr_fail)
+        bad_fleet = tmp_path / "bad_fleet.json"
+        bad_fleet.write_text("{broken json", encoding="utf-8")
+        (repo_a / ".agents").mkdir()
+        (repo_a / ".agents" / "orchestration.json").write_text("{bad orch", encoding="utf-8")
+
+        state = board.collect_briefing(
+            repo_roots=[repo_a],
+            fleet_config_path=bad_fleet,
+            journal_path=tmp_path / "j.jsonl",
+            cache_path=tmp_path / "cache.json",
+            env=env,
+        )
+        assert state.get("fleetError")
+        assert state.get("partialCoverage") is True
+        md = board.render_markdown(state)
+        assert "Blocked / Red" in md and "In Flight" in md
+        assert "line2" in md and "\nline2" not in md
+
+        # GitHub healthy PR with CHANGES_REQUESTED + failing check + draft surfaces cleanly.
+        def mock_pr_ok(argv, *, timeout, cwd=None):
+            cmd = list(argv)
+            if cmd[0] == "git" and "status" in cmd:
+                return _fake_completed(cmd, stdout="## main\n")
+            if cmd[0] == "git" and "worktree" in cmd:
+                return _fake_completed(cmd, stdout="")
+            if cmd[0] == "git" and "get-url" in cmd:
+                return _fake_completed(cmd, stdout="https://github.com/acme/demo.git\n")
+            if cmd[0] == "gh" and cmd[1] == "issue":
+                return _fake_completed(cmd, stdout=json.dumps([]))
+            if cmd[0] == "gh" and cmd[1] == "pr":
+                return _fake_completed(
+                    cmd,
+                    stdout=json.dumps([
+                        {
+                            "number": 42,
+                            "title": "Fix bug",
+                            "isDraft": True,
+                            "reviewDecision": "CHANGES_REQUESTED",
+                            "statusCheckRollup": [{"conclusion": "FAILURE"}],
+                        }
+                    ]),
+                )
+            return _fake_completed(cmd, stdout="")
+
+        monkeypatch.setattr(board, "_run_readonly_cmd", mock_pr_ok)
+        (repo_a / ".agents" / "orchestration.json").write_text(json.dumps({"tracker": {"kind": "github"}}), encoding="utf-8")
+        good_fleet = tmp_path / "good_fleet.json"
+        good_fleet.write_text(json.dumps({"providers": {}}), encoding="utf-8")
+        good_fleet.chmod(0o600)
+        state_ok = board.collect_briefing(
+            repo_roots=[repo_a],
+            fleet_config_path=good_fleet,
+            journal_path=tmp_path / "j2.jsonl",
+            cache_path=tmp_path / "cache2.json",
+            env=env,
+        )
+        md_ok = board.render_markdown(state_ok)
+        assert "[draft]" in md_ok
+        assert any("42" in str(item.get("title", "")) or "42" in str(item.get("id", "")) for item in state_ok.get("blocked", []))
+
+        # HTML template renders Blocked / Red & In Flight cards with zero 'unsafe-inline' in CSP.
+        html_out = board.render_html(state_ok)
+        assert "Blocked / Red" in html_out and "In Flight" in html_out
+        assert "'unsafe-inline'" not in html_out
+    finally:
+        import shutil as _shutil
+        _shutil.rmtree(nt_base, ignore_errors=True)

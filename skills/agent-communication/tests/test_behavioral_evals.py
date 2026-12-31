@@ -2153,6 +2153,12 @@ print(json.dumps({"type": "turn.completed", "usage": {}}))
                 self.assertEqual(report["runs"][0]["status"], "HARNESS_ERROR")
                 self.assertRegex(report["runs"][0]["failures"][0], pattern)
 
+    def test_v104_eval20_claude_agents_json_allowed_and_unsafe_denied(self) -> None:
+        self.assertEqual(self.runner._provider_cli_failures("claude", ["claude", "agents", "--json"]), [])
+        self.assertEqual(self.runner._provider_cli_failures("claude", ["claude", "agents"]), [])
+        self.assertTrue(self.runner._provider_cli_failures("claude", ["claude", "agents", "--dangerously-skip-permissions"]))
+        self.assertTrue(self.runner._provider_cli_failures("claude", ["claude", "agents", "--mcp-config", "evil.json"]))
+
 
 if __name__ == "__main__":
     unittest.main()

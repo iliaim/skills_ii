@@ -469,9 +469,11 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(
         assert res_ssh.returncode == 0, res_ssh.stderr
         ssh_out = json.loads(res_ssh.stdout)
         assert ssh_out["ssh"] is True
-        assert ssh_out["argv"][:5] == ["ssh", "-n", "-o", "BatchMode=yes", "--"]
-        assert ssh_out["argv"][5] == "dev@example.com"
-        remote_cmd = ssh_out["argv"][6]
+        assert ssh_out["argv"][:9] == [
+            "ssh", "-n", "-o", "BatchMode=yes", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "--",
+        ]
+        assert ssh_out["argv"][9] == "dev@example.com"
+        remote_cmd = ssh_out["argv"][10]
         for var in ALL_SCRUBBED:
             assert var in remote_cmd
         assert remote_cmd.startswith("unset ")
@@ -485,7 +487,7 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(
         "--cwd", "/remote/repo", "--brief-file", str(brief), "--fleet-config", str(fleet), "--host", "gpu1", "--dry-run",
     ])
     assert res_ssh_agy.returncode == 0, res_ssh_agy.stderr
-    agy_remote = json.loads(res_ssh_agy.stdout)["argv"][6]
+    agy_remote = json.loads(res_ssh_agy.stdout)["argv"][10]
     assert "cd -- /remote/repo && [ -d .agents ] && [ ! -L .agents ] && [ -f .agents/hooks.json ] && [ ! -L .agents/hooks.json ] && agy --output-format stream-json" in agy_remote
 
     # Leading '-' in --cwd MUST be rejected fail-closed with exit 2.
@@ -534,23 +536,52 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(
         "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run",
     ]).returncode == 2
 
-    sym_bin = tmp_path / "claude"
-    sym_bin.symlink_to("/bin/sh")
-    for bad_binary in ("/bin/sh", "/tmp/claude", str(sym_bin)):
-        bad_fleet = _write_fleet(tmp_path / "bad-prov" / "fleet.json", {"providers": {"claude": {"binary": bad_binary}}}, mode=0o600)
-        bad_res = _run_safe_exec([
-            "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", str(work),
-            "--brief-file", str(brief), "--fleet-config", str(bad_fleet), "--dry-run",
-        ])
-        assert bad_res.returncode == 2, f"Expected exit 2 for bad binary {bad_binary!r}"
+    # Non-vacuous binary root/symlink checks under a non-tmp dir (with positive control sibling).
+    nt_root = Path(REPO_ROOT / ".pytest_cache" / f"se_nt_{os.getpid()}")
+    if nt_root.exists():
+        import shutil as _shutil
+        _shutil.rmtree(nt_root)
+    nt_work = nt_root / "work"
+    nt_bin_dir = nt_root / "bin"
+    nt_work.mkdir(parents=True)
+    nt_bin_dir.mkdir(parents=True)
+    try:
+        good_bin = _make_fake_provider(nt_bin_dir / "claude")
+        good_fleet = _write_fleet(tmp_path / "good-prov" / "fleet.json", {"providers": {"claude": {"binary": str(good_bin)}}}, mode=0o600)
+        assert _run_safe_exec([
+            "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", str(nt_work),
+            "--brief-file", str(brief), "--fleet-config", str(good_fleet), "--dry-run",
+        ]).returncode == 0
 
-    # Iteration 5 regressions: binary inside --cwd, subdirectory repo-root, and SKILLS_II_ROLE="chief\v".
-    cwd_bin = _make_fake_provider(work / "claude")
-    cwd_fleet = _write_fleet(tmp_path / "cwd-prov" / "fleet.json", {"providers": {"claude": {"binary": str(cwd_bin)}}}, mode=0o600)
-    assert _run_safe_exec([
-        "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", str(work),
-        "--brief-file", str(brief), "--fleet-config", str(cwd_fleet), "--dry-run",
-    ]).returncode == 2
+        sym_bin = nt_bin_dir / "sym_dir" / "claude"
+        sym_bin.parent.mkdir()
+        sym_bin.symlink_to(good_bin)
+        sym_fleet = _write_fleet(tmp_path / "sym-prov" / "fleet.json", {"providers": {"claude": {"binary": str(sym_bin)}}}, mode=0o600)
+        res_sym = _run_safe_exec([
+            "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", str(nt_work),
+            "--brief-file", str(brief), "--fleet-config", str(sym_fleet), "--dry-run",
+        ])
+        assert res_sym.returncode == 2 and "symlink" in res_sym.stderr.lower()
+
+        for bad_binary in ("/bin/sh", "/tmp/claude"):
+            bad_fleet = _write_fleet(tmp_path / "bad-prov" / "fleet.json", {"providers": {"claude": {"binary": bad_binary}}}, mode=0o600)
+            bad_res = _run_safe_exec([
+                "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", str(nt_work),
+                "--brief-file", str(brief), "--fleet-config", str(bad_fleet), "--dry-run",
+            ])
+            assert bad_res.returncode == 2, f"Expected exit 2 for bad binary {bad_binary!r}"
+
+        # Iteration 5 regressions: binary inside --cwd, subdirectory repo-root, and SKILLS_II_ROLE="chief\v".
+        cwd_bin = _make_fake_provider(nt_work / "claude")
+        cwd_fleet = _write_fleet(tmp_path / "cwd-prov" / "fleet.json", {"providers": {"claude": {"binary": str(cwd_bin)}}}, mode=0o600)
+        res_cwd_bin = _run_safe_exec([
+            "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", str(nt_work),
+            "--brief-file", str(brief), "--fleet-config", str(cwd_fleet), "--dry-run",
+        ])
+        assert res_cwd_bin.returncode == 2 and "untrusted root" in res_cwd_bin.stderr
+    finally:
+        import shutil as _shutil
+        _shutil.rmtree(nt_root, ignore_errors=True)
 
     repo = tmp_path / "top_repo"
     sub = repo / "sub"
@@ -570,10 +601,11 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(
         "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", str(work),
         "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run",
     ], env={**os.environ, "SKILLS_II_ROLE": "chief\v"}).returncode == 2
-    assert _run_safe_exec([
+    res_tilde = _run_safe_exec([
         "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", str(work),
         "--brief-file", "~otheruser/brief.txt", "--fleet-config", str(fleet), "--dry-run",
-    ]).returncode == 2
+    ])
+    assert res_tilde.returncode == 2 and "unsupported tilde" in res_tilde.stderr
 
     spec = importlib.util.spec_from_file_location("safe_exec_iter8", SAFE_EXEC)
     assert spec and spec.loader
@@ -599,7 +631,7 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(
     for bad_rem_cwd in (r"/srv/repo\..\app", r"..\evil"):
         bad_rem = _run_safe_exec([
             "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", bad_rem_cwd,
-            "--brief-file", str(brief), "--fleet-config", str(rem_fleet), "--ssh-host", "dev@example.com", "--dry-run",
+            "--brief-file", str(brief), "--fleet-config", str(fleet), "--ssh-host", "dev@example.com", "--dry-run",
         ])
         assert bad_rem.returncode == 2 and "Unsafe remote --cwd" in bad_rem.stderr, (
             f"Expected exit 2 with Unsafe remote --cwd for {bad_rem_cwd!r}, got rc={bad_rem.returncode} stderr={bad_rem.stderr!r}"
@@ -619,3 +651,62 @@ def test_dispatch_profiles_agy_hooks_resume_and_ssh_quoting(
         mp.setenv("HOME", "relative/bad")
         vhome = se_mod._validated_home()
         assert vhome.startswith("/") and "relative/bad" not in vhome
+
+
+def test_v104_safe_exec_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = importlib.util.spec_from_file_location("safe_exec_v104", SAFE_EXEC)
+    assert spec and spec.loader
+    se_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(se_mod)
+
+    work = tmp_path / "work"
+    work.mkdir()
+    brief = tmp_path / "brief.txt"
+    brief.write_text("hi\n", encoding="utf-8")
+    fleet = _write_fleet(
+        tmp_path / "fleet.json",
+        {"hosts": {"bad_ssh": {"transport": "ssh", "sshTarget": ["evil"]}}, "providers": {"claude": {"binary": "claude"}, "agy": {"binary": "agy"}}},
+        mode=0o600,
+    )
+
+    # 1. --role resume requires --brief-file or --brief-stdin.
+    res_no_brief = _run_safe_exec([
+        "dispatch", "--provider", "claude", "--role", "resume", "--session-id", "sess-1",
+        "--cwd", str(work), "--fleet-config", str(fleet), "--dry-run",
+    ])
+    assert res_no_brief.returncode == 2 and "brief" in res_no_brief.stderr.lower()
+
+    # 2. Non-string sshTarget fails closed with exit 2.
+    res_bad_ssh = _run_safe_exec([
+        "dispatch", "--provider", "claude", "--role", "reviewer", "--host", "bad_ssh",
+        "--cwd", "/srv/app", "--brief-file", str(brief), "--fleet-config", str(fleet), "--dry-run",
+    ])
+    assert res_bad_ssh.returncode == 2
+
+    # 3. Invalid UTF-8 on --brief-stdin fails cleanly with exit 2 (no traceback).
+    res_utf8 = subprocess.run(
+        [sys.executable, str(SAFE_EXEC), "dispatch", "--provider", "claude", "--role", "reviewer", "--cwd", str(work), "--brief-stdin", "--fleet-config", str(fleet), "--dry-run"],
+        input=b"\xff\xfe",
+        capture_output=True,
+        check=False,
+    )
+    assert res_utf8.returncode == 2 and b"Traceback" not in res_utf8.stderr
+
+    # 4. Expanded SCRUB_ENV_VARS include credential/preload vectors.
+    for var in ("ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "NODE_OPTIONS", "PYTHONSTARTUP", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"):
+        assert var in se_mod.SCRUB_ENV_VARS
+
+    # 5. Remote binary outside standard system bin dirs refused; standard dir allowed.
+    with pytest.raises(se_mod.SafeExecError, match="standard system bin"):
+        se_mod._validate_binary("/opt/custom/claude", "claude", remote=True)
+    assert se_mod._validate_binary("/usr/local/bin/claude", "claude", remote=True) == "/usr/local/bin/claude"
+
+    # 6. Combined remote hooks_guard + settings_guard for agy worker with --agy-settings.
+    res_combo = _run_safe_exec([
+        "dispatch", "--provider", "agy", "--role", "worker", "--ssh-host", "dev@example.com",
+        "--cwd", "/srv/work", "--brief-file", str(brief), "--fleet-config", str(fleet),
+        "--agy-settings", "/srv/cfg/ro.json", "--dry-run",
+    ])
+    assert res_combo.returncode == 0, res_combo.stderr
+    rem_cmd = json.loads(res_combo.stdout)["argv"][10]
+    assert "[ -f .agents/hooks.json ]" in rem_cmd and "[ -f /srv/cfg/ro.json ]" in rem_cmd
