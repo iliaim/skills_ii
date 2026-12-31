@@ -615,28 +615,30 @@ def _has_claude_settings_hook(claude_home: Path) -> bool:
 
 
 def _iter_plugin_cache_candidates(cache_dir: Path) -> list[Path]:
-    """Yield plugin candidate directories under cache/, including one version subdirectory level."""
+    """Yield non-symlink plugin candidate directories under cache/, including one version subdirectory level."""
     candidates: list[Path] = []
+    if cache_dir.is_symlink():
+        return candidates
     direct = cache_dir / PLUGIN_NAME
-    if direct.is_dir():
+    if direct.is_dir() and not direct.is_symlink():
         candidates.append(direct)
         try:
             for ver_dir in sorted(direct.iterdir()):
-                if ver_dir.is_dir():
+                if ver_dir.is_dir() and not ver_dir.is_symlink():
                     candidates.append(ver_dir)
         except OSError:
             pass
     if cache_dir.is_dir():
         try:
             for marketplace_dir in sorted(cache_dir.iterdir()):
-                if not marketplace_dir.is_dir():
+                if not marketplace_dir.is_dir() or marketplace_dir.is_symlink():
                     continue
                 mp_plugin = marketplace_dir / PLUGIN_NAME
-                if mp_plugin.is_dir():
+                if mp_plugin.is_dir() and not mp_plugin.is_symlink():
                     candidates.append(mp_plugin)
                     try:
                         for ver_dir in sorted(mp_plugin.iterdir()):
-                            if ver_dir.is_dir():
+                            if ver_dir.is_dir() and not ver_dir.is_symlink():
                                 candidates.append(ver_dir)
                     except OSError:
                         pass
@@ -646,18 +648,40 @@ def _iter_plugin_cache_candidates(cache_dir: Path) -> list[Path]:
 
 
 def _plugin_dir_has_guard(candidate: Path, *, provider: str) -> bool:
-    """Verify plugin dir has both a valid PreToolUse hooks manifest and regular non-symlink hook wrapper."""
-    hook_script = candidate / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh"
+    """Verify plugin dir has no symlink components, valid hooks manifest, +x hook wrapper, and regular chief_guard.py."""
+    if not candidate.is_dir() or candidate.is_symlink():
+        return False
+    scripts_parts = ("skills", "chief-of-staff", "scripts")
+    cur = candidate
+    for part in scripts_parts:
+        cur = cur / part
+        if cur.is_symlink() or not cur.is_dir():
+            return False
+    hook_script = cur / "chief_guard_hook.sh"
+    guard_py = cur / "chief_guard.py"
     if not hook_script.is_file() or hook_script.is_symlink():
         return False
-    return (
-        _has_pre_tool_use_guard(candidate / f".{provider}-plugin" / "hooks.json", provider=provider)
-        or _has_pre_tool_use_guard(candidate / "hooks.json", provider=provider)
+    if not guard_py.is_file() or guard_py.is_symlink():
+        return False
+    try:
+        if not (hook_script.stat().st_mode & stat.S_IXUSR):
+            return False
+    except OSError:
+        return False
+    plugin_meta = candidate / f".{provider}-plugin"
+    meta_hooks = plugin_meta / "hooks.json"
+    root_hooks = candidate / "hooks.json"
+    meta_ok = (
+        not plugin_meta.is_symlink()
+        and not meta_hooks.is_symlink()
+        and _has_pre_tool_use_guard(meta_hooks, provider=provider)
     )
+    root_ok = not root_hooks.is_symlink() and _has_pre_tool_use_guard(root_hooks, provider=provider)
+    return meta_ok or root_ok
 
 
 def _claude_enabled_install_paths(plugins_dir: Path, enabled_map: Mapping[str, bool]) -> list[Path]:
-    """Extract installPath dirs for enabled skills-ii entries in Claude installed_plugins.json."""
+    """Extract absolute installPath dirs for enabled skills-ii entries in Claude installed_plugins.json."""
     data = _load_json_safe(plugins_dir / "installed_plugins.json")
     paths: list[Path] = []
     if not isinstance(data, dict):
@@ -669,8 +693,13 @@ def _claude_enabled_install_paths(plugins_dir: Path, enabled_map: Mapping[str, b
                 continue
             entries = val if isinstance(val, list) else [val]
             for entry in entries:
-                if isinstance(entry, dict) and isinstance(entry.get("installPath"), str) and entry["installPath"].strip():
-                    paths.append(Path(entry["installPath"].strip()))
+                if not isinstance(entry, dict) or entry.get("enabled") is False:
+                    continue
+                ip = entry.get("installPath")
+                if isinstance(ip, str) and ip.strip():
+                    cand = Path(ip.strip())
+                    if cand.is_absolute():
+                        paths.append(cand)
     elif isinstance(plugins, list):
         for item in plugins:
             if not isinstance(item, dict) or item.get("enabled") is False:
@@ -684,7 +713,9 @@ def _claude_enabled_install_paths(plugins_dir: Path, enabled_map: Mapping[str, b
             if matched_id and enabled_map.get(matched_id, True) is not False:
                 ip = item.get("installPath")
                 if isinstance(ip, str) and ip.strip():
-                    paths.append(Path(ip.strip()))
+                    cand = Path(ip.strip())
+                    if cand.is_absolute():
+                        paths.append(cand)
     return paths
 
 
@@ -713,9 +744,11 @@ def _has_claude_native_plugin(claude_home: Path) -> bool:
     enabled_map = _claude_enabled_plugins_map(claude_home)
     skills_ii_states = [v for k, v in enabled_map.items() if _is_skills_ii_plugin_id(k)]
 
-    for install_path in _claude_enabled_install_paths(plugins_dir, enabled_map):
-        if install_path.is_dir() and _plugin_dir_has_guard(install_path, provider="claude"):
-            return True
+    installed_ids = _extract_skills_ii_plugin_ids(_load_json_safe(plugins_dir / "installed_plugins.json"))
+    install_paths = _claude_enabled_install_paths(plugins_dir, enabled_map)
+    if installed_ids and any(enabled_map.get(pid, True) is not False for pid in installed_ids):
+        if install_paths:
+            return any(p.is_dir() and _plugin_dir_has_guard(p, provider="claude") for p in install_paths)
 
     if not skills_ii_states or any(skills_ii_states):
         if (plugins_dir / PLUGIN_NAME).is_dir() and _plugin_dir_has_guard(plugins_dir / PLUGIN_NAME, provider="claude"):
@@ -725,11 +758,6 @@ def _has_claude_native_plugin(claude_home: Path) -> bool:
                 return True
 
     return False
-
-
-def _has_claude_hook_wiring(claude_skills_dir: Path) -> bool:
-    claude_home = claude_skills_dir.parent
-    return _has_claude_settings_hook(claude_home) or _has_claude_native_plugin(claude_home)
 
 
 def _has_codex_hooks_json(codex_home: Path) -> bool:
@@ -788,15 +816,15 @@ def _has_codex_native_plugin(codex_home: Path) -> bool:
                     config_enabled = True
                 elif value is False or (isinstance(value, dict) and value.get("enabled") is False):
                     config_disabled = True
-            if saw_match and config_disabled:
+            if saw_match and config_disabled and not config_enabled:
                 return False
 
     if config_enabled:
         if _has_codex_hooks_json(codex_home):
             return True
         mp_dir = codex_home / ".tmp" / "marketplaces" / PLUGIN_NAME
-        if mp_dir.is_dir() and _plugin_dir_has_guard(mp_dir, provider="codex"):
-            return True
+        if mp_dir.is_dir():
+            return _plugin_dir_has_guard(mp_dir, provider="codex")
 
     plugins_dir = codex_home / "plugins"
     if (plugins_dir / PLUGIN_NAME).is_dir() and _plugin_dir_has_guard(plugins_dir / PLUGIN_NAME, provider="codex"):
@@ -815,11 +843,6 @@ def _has_codex_native_plugin(codex_home: Path) -> bool:
             pass
 
     return False
-
-
-def _has_codex_hook_wiring(codex_skills_dir: Path) -> bool:
-    codex_home = codex_skills_dir.parent
-    return _has_codex_hooks_json(codex_home) or _has_codex_native_plugin(codex_home)
 
 
 def _run_manifest_sync_check(repo_root: Path) -> tuple[str, DoctorFinding | None]:
@@ -1113,18 +1136,24 @@ def _doctor_check_guard_hooks(
                     ),
                 )
             )
-        if "chief-of-staff" in claude_skills_present and not (claude_native_plugin or claude_settings_hook):
+        if ("chief-of-staff" in claude_skills_present or claude_native_installed) and not (claude_native_plugin or claude_settings_hook):
+            claude_msg = (
+                "Claude has a native skills-ii plugin install without verified active chief_guard hook wiring; "
+                "ensure .claude-plugin/hooks.json and regular executable chief_guard_hook.sh / chief_guard.py are present."
+                if claude_native_installed and "chief-of-staff" not in claude_skills_present
+                else (
+                    "Claude has a skill-only install without active chief_guard hook wiring; "
+                    "install the native plugin, run Claude with `--plugin-dir .`, or wire chief_guard_hook.sh in settings.json "
+                    "(see skills/chief-of-staff/references/wake-hooks.md)."
+                )
+            )
             findings.append(
                 DoctorFinding(
                     severity="warning",
                     code="inactive_chief_guard_hook",
                     provider="claude",
-                    path=str(dirs["claude"]),
-                    message=(
-                        "Claude has a skill-only install without active chief_guard hook wiring; "
-                        "install the native plugin, run Claude with `--plugin-dir .`, or wire chief_guard_hook.sh in settings.json "
-                        "(see skills/chief-of-staff/references/wake-hooks.md)."
-                    ),
+                    path=str(dirs["claude"].parent / "plugins" if claude_native_installed and "chief-of-staff" not in claude_skills_present else dirs["claude"]),
+                    message=claude_msg,
                 )
             )
 
@@ -1149,18 +1178,24 @@ def _doctor_check_guard_hooks(
                     ),
                 )
             )
-        if "chief-of-staff" in codex_skills_present and not (codex_native_plugin or codex_hooks_json):
+        if ("chief-of-staff" in codex_skills_present or codex_native_installed) and not (codex_native_plugin or codex_hooks_json):
+            codex_msg = (
+                "Codex has a native skills-ii plugin install without verified active chief_guard hook wiring; "
+                "ensure .codex-plugin/hooks.json and regular executable chief_guard_hook.sh / chief_guard.py are present."
+                if codex_native_installed and "chief-of-staff" not in codex_skills_present
+                else (
+                    "Codex has a skill-only install without active chief_guard hook wiring; "
+                    "enable the Codex plugin or wire chief_guard_hook.sh in $CODEX_HOME/hooks.json "
+                    "(see skills/chief-of-staff/references/wake-hooks.md)."
+                )
+            )
             findings.append(
                 DoctorFinding(
                     severity="warning",
                     code="inactive_chief_guard_hook",
                     provider="codex",
-                    path=str(dirs["codex"]),
-                    message=(
-                        "Codex has a skill-only install without active chief_guard hook wiring; "
-                        "enable the Codex plugin or wire chief_guard_hook.sh in $CODEX_HOME/hooks.json "
-                        "(see skills/chief-of-staff/references/wake-hooks.md)."
-                    ),
+                    path=str(dirs["codex"].parent / "plugins" if codex_native_installed and "chief-of-staff" not in codex_skills_present else dirs["codex"]),
+                    message=codex_msg,
                 )
             )
 

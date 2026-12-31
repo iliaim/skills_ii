@@ -98,7 +98,7 @@ _RO_SHELL = frozenset(
 _SAFE_FILE_FLAGS = frozenset({"-b", "-i", "-I", "-L", "-h", "--brief", "--mime", "--mime-type", "--mime-encoding"})
 _BAD_JQ_FLAGS = ("-f", "--from-file", "--argfile", "--slurpfile", "--rawfile")
 _JQ_ENV_RE = re.compile(r"(?<![A-Za-z0-9_])(?:env|\$ENV)(?![A-Za-z0-9_])")
-_JQ_MOD_RE = re.compile(r"\b(?:import|include)\b")
+_JQ_MOD_RE = re.compile(r'\b(?:import|include)\s*"')
 
 _PATH_KEYS = ("file_path", "path", "Path", "TargetFile", "target_file", "notebook_path", "destination", "filename")
 _CMD_KEYS = ("command", "CommandLine", "cmd", "script")
@@ -627,16 +627,16 @@ def _check_node(args: list[str], cwd: str | None, env: Mapping[str, str] | None)
 def _check_cli_or_util(exe: str, args: list[str]) -> bool:
     if exe == "claude":
         bad = {
-            "-p", "--print", "-r", "--resume", "-c", "--continue", "--add-dir", "--no-sandbox",
+            "-p", "--print", "-r", "--resume", "-c", "--continue", "-w", "--worktree", "--fork-session", "--setting-sources", "--add-dir", "--no-sandbox",
             "--dangerously-skip-permissions", "--dangerously-bypass-permissions", "--debug-file",
             "install", "uninstall", "enable", "disable", "configure", "stop", "kill", "rm", "purge",
         }
         bad_pfx = (
-            "-p", "-r", "-c", "--print=", "--resume=", "--continue=", "--add-dir=", "--no-sandbox=",
+            "-p", "-r", "-c", "-w", "--print=", "--resume=", "--continue=", "--worktree=", "--setting-sources=", "--add-dir=", "--no-sandbox=",
             "--permission-mode", "--plugin-dir", "--mcp-config", "--settings",
             "--debug-file=", "--dangerously-", "--allow-dangerously-",
         )
-        if not args or any(a in bad or a.startswith(bad_pfx) for a in args):
+        if not args or any(a in bad or a.startswith(bad_pfx) or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "prcw")) for a in args):
             return False
         return (
             args in (["--version"], ["-v"], ["--help"], ["-h"])
@@ -646,17 +646,17 @@ def _check_cli_or_util(exe: str, args: list[str]) -> bool:
     if exe == "agy":
         bad = {
             "-p", "--print", "--prompt", "-i", "--prompt-interactive", "--conversation",
-            "-r", "--resume", "-c", "--continue", "--settings", "--yolo",
+            "-r", "--resume", "-c", "--continue", "--settings", "--yolo", "--debug-file",
             "--mcp-config", "--plugin-dir", "--workspace", "--sandbox", "--mode", "--add-dir", "--no-sandbox",
             "install", "uninstall", "enable", "disable", "import", "link", "clean", "compact",
             "delete", "rm", "create", "remove", "stop", "kill", "reset", "set", "update",
         }
         bad_pfx = (
-            "-p", "-r", "-c", "-i", "--print=", "--prompt=", "--prompt-interactive=",
+            "-p", "-r", "-c", "-i", "--print=", "--prompt=", "--prompt-interactive=", "--debug-file=",
             "--conversation=", "--resume=", "--continue=", "--settings=", "--permission-mode", "--mode=",
             "--add-dir=", "--no-sandbox=", "--dangerously-", "--yolo=", "--mcp-config=", "--plugin-dir=", "--workspace=", "--sandbox=",
         )
-        if not args or any(a in bad or a.startswith(bad_pfx) for a in args):
+        if not args or any(a in bad or a.startswith(bad_pfx) or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "prci")) for a in args):
             return False
         return (
             args in (["--version"], ["-v"], ["--help"], ["-h"])

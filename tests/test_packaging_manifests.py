@@ -1007,6 +1007,7 @@ def test_install_doctor_claude_and_codex_hooks_plugins_overlap_and_malformed_con
         hook_script.parent.mkdir(parents=True, exist_ok=True)
         hook_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         hook_script.chmod(0o755)
+        hook_script.with_name("chief_guard.py").write_text("# stub\n", encoding="utf-8")
         return plugin_dir
 
     # 2. Claude installed_plugins.json native plugin (dict-keyed real schema & list schema).
@@ -1444,6 +1445,7 @@ def test_v104_doctor_codex_hooks_native_universal_dup_and_inventory(tmp_path: Pa
     hook_file.parent.mkdir(parents=True, exist_ok=True)
     hook_file.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     hook_file.chmod(0o755)
+    hook_file.with_name("chief_guard.py").write_text("# stub\n", encoding="utf-8")
     res_with_hooks = _run_install([
         "--providers", "codex",
         "--codex-skills-dir", str(x1 / "skills"),
@@ -1498,10 +1500,12 @@ def test_v105_claude_guard_parity_versioned_cache_and_symlinked_hook_file(tmp_pa
         if symlink_hook:
             target = tmp_path / f"real_{provider}_hook.sh"
             target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            target.chmod(0o755)
             hook_script.symlink_to(target)
         else:
             hook_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             hook_script.chmod(0o755)
+        hook_script.with_name("chief_guard.py").write_text("# stub\n", encoding="utf-8")
         return plugin_dir
 
     # 1. Hookless Claude plugin dir + bare skills emits BOTH duplicate_plugin_and_skills AND inactive_chief_guard_hook.
@@ -1535,3 +1539,46 @@ def test_v105_claude_guard_parity_versioned_cache_and_symlinked_hook_file(tmp_pa
     rep_ver = json.loads(res_ver.stdout)
     assert rep_ver["error_count"] == 0 and rep_ver["warning_count"] == 0, rep_ver
     assert rep_ver["inventory"]["codex"] == "native-plugin", rep_ver
+
+    # 4. Hookless native-plugin-only installs STILL emit inactive_chief_guard_hook (and are NOT masked by stale cache).
+    c_only = tmp_path / "claude_only_hookless"
+    stale_cache = _make_plugin(c_only / "plugins" / "cache" / "mp" / "skills-ii" / "0.9.0", "claude")
+    assert stale_cache.is_dir()
+    hookless_active = tmp_path / "claude_active_hookless"
+    hookless_active.mkdir()
+    (c_only / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 2, "plugins": {"skills-ii@mp": [{"installPath": str(hookless_active)}]}}),
+        encoding="utf-8",
+    )
+    res_c_only = _run_install(["--providers", "claude", "--claude-skills-dir", str(c_only / "skills"), "--doctor", "--json"])
+    assert res_c_only.returncode == 0
+    assert [f["code"] for f in json.loads(res_c_only.stdout)["findings"]] == ["inactive_chief_guard_hook"]
+
+    # Relative installPath '.' must NOT be accepted.
+    assert install._claude_enabled_install_paths(c_only / "plugins", {}) == [hookless_active]
+    (c_only / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 2, "plugins": {"skills-ii@mp": [{"installPath": "."}]}}),
+        encoding="utf-8",
+    )
+    assert install._claude_enabled_install_paths(c_only / "plugins", {}) == []
+
+    # Hookless Codex plugin-only install emits inactive_chief_guard_hook.
+    x_only = tmp_path / "codex_only_hookless"
+    (x_only / "plugins" / "cache" / "mp" / "skills-ii").mkdir(parents=True)
+    res_x_only = _run_install(["--providers", "codex", "--codex-skills-dir", str(x_only / "skills"), "--doctor", "--json"])
+    assert res_x_only.returncode == 0
+    assert [f["code"] for f in json.loads(res_x_only.stdout)["findings"]] == ["inactive_chief_guard_hook"]
+
+    # Symlinked cache dir skipped; missing chief_guard.py or non-+x hook fails _plugin_dir_has_guard.
+    sym_cache_root = tmp_path / "sym_cache_root" / "cache"
+    sym_cache_root.mkdir(parents=True)
+    (sym_cache_root / "skills-ii").symlink_to(tmp_path / "ok_claude_plug")
+    assert install._iter_plugin_cache_candidates(sym_cache_root) == []
+
+    no_py = _make_plugin(tmp_path / "no_py_plug", "claude")
+    (no_py / "skills" / "chief-of-staff" / "scripts" / "chief_guard.py").unlink()
+    assert install._plugin_dir_has_guard(no_py, provider="claude") is False
+
+    no_exec = _make_plugin(tmp_path / "no_exec_plug", "claude")
+    (no_exec / "skills" / "chief-of-staff" / "scripts" / "chief_guard_hook.sh").chmod(0o644)
+    assert install._plugin_dir_has_guard(no_exec, provider="claude") is False

@@ -1587,8 +1587,12 @@ def test_v104_script_flags_non_vacuous_and_adversarial_bypasses(tmp_path: Path) 
             "agy usage --mode plan",
             "agy usage --add-dir /tmp",
             "agy usage --no-sandbox",
+            "agy usage -dp 'evil'",
+            "agy usage --debug-file=/tmp/out.log",
             "claude agents --add-dir /tmp",
             "claude agents --no-sandbox",
+            "claude agents -dp 'evil'",
+            "claude agents --setting-sources=/tmp/evil",
         ):
             rc, reason = guard.evaluate(
                 json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"command": bad_cmd}}),
@@ -1600,6 +1604,8 @@ def test_v104_script_flags_non_vacuous_and_adversarial_bypasses(tmp_path: Path) 
         for ok_cmd in (
             "file -b README.md",
             "jq '.a | .b' data.json",
+            "jq '.items' docs/import-plan.json",
+            "jq '.include' config.json",
             "gh api -Xget repos/a/b",
             "git remote show -n origin",
         ):

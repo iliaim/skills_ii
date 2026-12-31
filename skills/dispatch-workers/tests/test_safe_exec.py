@@ -738,6 +738,16 @@ def test_v104_safe_exec_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         with pytest.raises(se_mod.SafeExecError, match="symlink"):
             se_mod._validate_binary("/usr/local/bin/claude", "claude", remote=False)
 
+    # 9. _run_git_safe scrubs GIT_* redirect/exec-path/object overrides and sets GIT_NO_REPLACE_OBJECTS=1.
+    with pytest.MonkeyPatch.context() as mp:
+        for gv in se_mod._GIT_SCRUB_ENV_VARS:
+            mp.setenv(gv, "/poison")
+        res_env = se_mod._run_git_safe([sys.executable, "-c", "import json,os; print(json.dumps(dict(os.environ)))"])
+        child_env = json.loads(res_env.stdout)
+        for gv in se_mod._GIT_SCRUB_ENV_VARS:
+            assert gv not in child_env, f"_run_git_safe leaked {gv}"
+        assert child_env.get("GIT_NO_REPLACE_OBJECTS") == "1"
+
     # 5. Remote binary outside standard system bin dirs refused; standard dir allowed.
     with pytest.raises(se_mod.SafeExecError, match="standard system bin"):
         se_mod._validate_binary("/opt/custom/claude", "claude", remote=True)

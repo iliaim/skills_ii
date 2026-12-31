@@ -150,12 +150,24 @@ def _read_regular_nofollow(path: Path, label: str, *, require_0600: bool = False
             os.close(fd)
 
 
+_GIT_SCRUB_ENV_VARS: tuple[str, ...] = (
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_EXTERNAL_DIFF",
+    "GIT_EXEC_PATH", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE",
+)
+
+
 def _run_git_safe(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    env = _scrubbed_env()
+    for key in _GIT_SCRUB_ENV_VARS:
+        env.pop(key, None)
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     try:
         return subprocess.run(
             argv,
             shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            env=_scrubbed_env(), timeout=_GIT_TIMEOUT_SECONDS, check=False,
+            env=env, timeout=_GIT_TIMEOUT_SECONDS, check=False,
         )
     except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
         raise SafeExecError(f"git command failed: {exc}") from exc

@@ -948,6 +948,30 @@ def test_probe_repo_hardening_and_scrub_before_slice(
     assert tw_res["partialCoverage"] is True
     assert "JSON object" in tw_res.get("claimsError", "")
 
+    # Empty queue.mjs stdout on exit 0 marks partialCoverage=True with queueError="empty queue output".
+    def mock_empty_queue(argv, *, timeout, cwd=None):
+        cmd = list(argv)
+        if cmd[1].endswith("queue.mjs"):
+            return _fake_completed(cmd, stdout="   \n")
+        return _fake_completed(cmd, stdout=json.dumps({"claims": []}))
+
+    monkeypatch.setattr(board, "_run_readonly_cmd", mock_empty_queue)
+    tw_empty = board._probe_track_work_tracker(
+        real_repo, "acme/demo", {"nodeBinary": "node"},
+        (tw_real, tw_real / "scripts" / "queue.mjs", tw_real / "scripts" / "issue.mjs"),
+        time.monotonic() + 5.0, time.monotonic() + 8.0, env, [real_repo], 2.0,
+    )
+    assert tw_empty["partialCoverage"] is True and tw_empty.get("queueError") == "empty queue output"
+
+    # _scrubbed_probe_env scrubs GIT_*/shell/preload vars and disables replace objects.
+    with pytest.MonkeyPatch.context() as mp:
+        for k in ("GIT_DIR", "GIT_EXEC_PATH", "PYTHONPATH", "BASH_ENV"):
+            mp.setenv(k, "poison")
+        penv = board._scrubbed_probe_env()
+        for k in ("GIT_DIR", "GIT_EXEC_PATH", "PYTHONPATH", "BASH_ENV"):
+            assert k not in penv
+        assert penv.get("GIT_NO_REPLACE_OBJECTS") == "1"
+
 
 def test_v104_briefing_error_surfacing_github_items_and_html_cards(
     tmp_path: Path,

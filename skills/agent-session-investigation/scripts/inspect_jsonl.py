@@ -69,7 +69,7 @@ _FALLBACK_SENSITIVE_KEYS = (
     *_FALLBACK_HEADER_KEYS,
     "refresh_token", "client_secret", "clientsecret", "access_token", "refreshtoken",
     "accesstoken", "private_key", "privatekey", "auth_token", "authtoken",
-    "id_token", "password", "api_key", "apikey", "secret", "token",
+    "id_token", "idtoken", "password", "api_key", "apikey", "secret", "token",
 )
 _FALLBACK_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED_GH_TOKEN]"),
@@ -77,7 +77,7 @@ _FALLBACK_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bA[KS]IA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
     (re.compile(r"\bxai-[A-Za-z0-9_-]{20,}\b"), "[REDACTED_XAI_KEY]"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED_SLACK_TOKEN]"),
-    (re.compile(r"(?i)([?&](?:token|api_key|apikey|access_token|accesstoken|auth_token|authtoken|client_secret|clientsecret|refresh_token|refreshtoken|privatekey|id_token|secret|password)=)[^&\s\"'<>]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)([?&](?:token|api_key|apikey|access_token|accesstoken|auth_token|authtoken|client_secret|clientsecret|refresh_token|refreshtoken|private_key|privatekey|id_token|idtoken|secret|password)=)[^&\s\"'<>]+"), r"\1[REDACTED]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "[REDACTED_GOOGLE_KEY]"),
     (re.compile(r"\bya29\.[0-9A-Za-z_.-]{16,}\b"), "[REDACTED_OAUTH_TOKEN]"),
     (re.compile(rf"(?i)\b({'|'.join(re.escape(k) for k in _FALLBACK_HEADER_KEYS)})[ \t]*:[ \t]*[^\r\n]+"), r"\1: [REDACTED]"),

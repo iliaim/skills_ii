@@ -36,6 +36,7 @@ SENSITIVE_KEYS: frozenset[str] = HTTP_HEADER_KEYS | frozenset(
         "refreshtoken",
         "refresh_token",
         "id_token",
+        "idtoken",
         "api_key",
         "apikey",
         "client_secret",
@@ -82,12 +83,12 @@ RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
     (
         (
             "token=", "api_key=", "apikey=", "access_token=", "accesstoken=", "auth_token=", "authtoken=",
-            "client_secret=", "clientsecret=", "refresh_token=", "refreshtoken=", "privatekey=", "id_token=",
-            "secret=", "password=",
+            "client_secret=", "clientsecret=", "refresh_token=", "refreshtoken=", "private_key=", "privatekey=",
+            "id_token=", "idtoken=", "secret=", "password=",
         ),
         re.compile(
             r"(?i)([?&](?:token|api_key|apikey|access_token|accesstoken|auth_token|authtoken|"
-            r"client_secret|clientsecret|refresh_token|refreshtoken|privatekey|id_token|secret|password)=)[^&\s\"'<>]+"
+            r"client_secret|clientsecret|refresh_token|refreshtoken|private_key|privatekey|id_token|idtoken|secret|password)=)[^&\s\"'<>]+"
         ),
         r"\1[REDACTED]",
     ),

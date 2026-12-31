@@ -747,8 +747,8 @@ def test_v104_inspect_slice_utf8_secret_truncation_and_rotation(tmp_path: Path) 
     assert "supersecret_tail_999" not in unclosed_scrub and unclosed_scrub.endswith("[REDACTED]")
 
     # Compact no-underscore query-param names synced into _fallback_scrub_secrets.
-    compact_fb = inspector._fallback_scrub_secrets("https://ex.test/?accesstoken=ZZ11&clientsecret=YY22&privatekey=XX33")
-    for tok in ("ZZ11", "YY22", "XX33"):
+    compact_fb = inspector._fallback_scrub_secrets("https://ex.test/?accesstoken=ZZ11&clientsecret=YY22&privatekey=XX33&private_key=WW44&idtoken=VV55")
+    for tok in ("ZZ11", "YY22", "XX33", "WW44", "VV55"):
         assert tok not in compact_fb
 
     # Sequential replacement between calls produces consistent line_range and stable provenance.

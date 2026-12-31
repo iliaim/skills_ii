@@ -1013,9 +1013,9 @@ def test_v104_redact_patterns_and_setup_path_filtering(tmp_path: Path, monkeypat
     assert scrubbed_unclosed.endswith("[REDACTED]") and not scrubbed_unclosed.endswith('"')
 
     # Compact no-underscore query-param secret names redacted cleanly.
-    compact_url = "https://example.com/cb?accesstoken=AAA111&clientsecret=BBB222&privatekey=CCC333"
+    compact_url = "https://example.com/cb?accesstoken=AAA111&clientsecret=BBB222&privatekey=CCC333&private_key=DDD444&idtoken=EEE555"
     scrubbed_compact = redact.scrub_secrets(compact_url)
-    for tok in ("AAA111", "BBB222", "CCC333"):
+    for tok in ("AAA111", "BBB222", "CCC333", "DDD444", "EEE555"):
         assert tok not in scrubbed_compact
 
     # detect_providers filters relative and /tmp PATH entries.
