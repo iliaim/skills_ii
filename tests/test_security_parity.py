@@ -23,6 +23,13 @@ CANONICAL_RUNTIME_SCRUB_VARS: frozenset[str] = frozenset({
     "BASH_ENV",
     "ENV",
     "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_ASKPASS",
+    "GIT_PROXY_COMMAND",
+    "GIT_TEMPLATE_DIR",
+    "GIT_PAGER",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_PARAMETERS",
     "GIT_EXTERNAL_DIFF",
@@ -84,10 +91,11 @@ def test_dynamic_env_scrubbing_across_all_three_scripts(
     gate = _load_module("parity_gate_check", REPO_ROOT / "skills/orchestrate-agents/scripts/gate_check.py")
 
     # Never spawn a live Python child with DYLD_INSERT_LIBRARIES on macOS; capture env via mocked subprocess.run.
-    for key in ALL_CANONICAL_SCRUB_VARS:
+    kv_poison_keys = ("GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")
+    for key in (*ALL_CANONICAL_SCRUB_VARS, *kv_poison_keys):
         monkeypatch.setenv(key, "poison")
 
-    # 1. gate_check._run_git strips all 25 vars, sets GIT_NO_REPLACE_OBJECTS=1, disables fsmonitor/hooks.
+    # 1. gate_check._run_git strips all 32 vars + GIT_CONFIG_KEY/VALUE_n, sets GIT_NO_REPLACE_OBJECTS=1, disables fsmonitor/hooks.
     gate_captured: dict[str, Any] = {}
 
     def fake_gate_run(argv, **kwargs):
@@ -97,15 +105,15 @@ def test_dynamic_env_scrubbing_across_all_three_scripts(
 
     monkeypatch.setattr(gate.subprocess, "run", fake_gate_run)
     gate._run_git(tmp_path, ["status"])
-    for key in ALL_CANONICAL_SCRUB_VARS:
+    for key in (*ALL_CANONICAL_SCRUB_VARS, *kv_poison_keys):
         assert key not in gate_captured["env"], f"gate_check._run_git leaked {key}"
     assert gate_captured["env"].get("GIT_NO_REPLACE_OBJECTS") == "1"
     assert "core.fsmonitor=false" in gate_captured["argv"]
     assert "core.hooksPath=/dev/null" in gate_captured["argv"]
 
-    # 2. safe_exec._scrubbed_env() strips all 17 runtime/git-injection vars; _run_git_safe strips all 25 + disables replace objects.
+    # 2. safe_exec._scrubbed_env() strips all 24 runtime/git-injection vars + GIT_CONFIG_KEY/VALUE_n; _run_git_safe strips all 32+.
     se_env = safe_exec._scrubbed_env()
-    for key in CANONICAL_RUNTIME_SCRUB_VARS:
+    for key in (*CANONICAL_RUNTIME_SCRUB_VARS, *kv_poison_keys):
         assert key not in se_env, f"safe_exec._scrubbed_env leaked {key}"
 
     se_captured: dict[str, Any] = {}
@@ -116,11 +124,11 @@ def test_dynamic_env_scrubbing_across_all_three_scripts(
 
     monkeypatch.setattr(safe_exec.subprocess, "run", fake_se_run)
     safe_exec._run_git_safe(["git", "status"])
-    for key in ALL_CANONICAL_SCRUB_VARS:
+    for key in (*ALL_CANONICAL_SCRUB_VARS, *kv_poison_keys):
         assert key not in se_captured["env"], f"safe_exec._run_git_safe leaked {key}"
     assert se_captured["env"].get("GIT_NO_REPLACE_OBJECTS") == "1"
 
-    # 3. briefing_board._run_readonly_cmd strips all 25 vars + disables replace objects.
+    # 3. briefing_board._run_readonly_cmd strips all 32 vars + GIT_CONFIG_KEY/VALUE_n + disables replace objects.
     bb_captured: dict[str, Any] = {}
 
     def fake_bb_run(argv, **kwargs):
@@ -129,6 +137,6 @@ def test_dynamic_env_scrubbing_across_all_three_scripts(
 
     monkeypatch.setattr(briefing.subprocess, "run", fake_bb_run)
     briefing._run_readonly_cmd(["git", "status"], timeout=5.0, cwd=tmp_path)
-    for key in ALL_CANONICAL_SCRUB_VARS:
+    for key in (*ALL_CANONICAL_SCRUB_VARS, *kv_poison_keys):
         assert key not in bb_captured["env"], f"briefing_board._run_readonly_cmd leaked {key}"
     assert bb_captured["env"].get("GIT_NO_REPLACE_OBJECTS") == "1"

@@ -166,15 +166,22 @@ def _validate_repo_root(repo_root: Path) -> Path:
 _GIT_SCRUB_ENV_VARS: tuple[str, ...] = (
     "NODE_OPTIONS", "NODE_PATH", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE",
     "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "BASH_ENV", "ENV", "GIT_SSH_COMMAND",
+    "GIT_SSH", "GIT_ASKPASS", "GIT_PROXY_COMMAND", "GIT_TEMPLATE_DIR",
+    "GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR",
     "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_EXTERNAL_DIFF",
     "GIT_EXEC_PATH", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_REPLACE_REF_BASE", "GIT_GRAFT_FILE",
 )
+_GIT_CONFIG_KV_RE = re.compile(r"^GIT_CONFIG_(?:KEY|VALUE)_\d+$")
 
 
 def _run_git(repo_root: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]:
-    env = {k: v for k, v in os.environ.items() if k not in _GIT_SCRUB_ENV_VARS}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in _GIT_SCRUB_ENV_VARS and not _GIT_CONFIG_KV_RE.fullmatch(k)
+    }
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
     try:
         return subprocess.run(
