@@ -35,9 +35,9 @@ and [transport selection matrix](skills/agent-communication/references/message-c
 On live-task surfaces that expose them, `send_message` does not start an idle subagent;
 `followup_task` can trigger its next turn. Persisted tasks use their own provider route and authority.
 
-## Core v2 Primitives & Native `track-work` Integration
+## Core Primitives & Native `track-work` Integration
 
-Skills II v2 runs entirely on Python 3 stdlib scripts with zero localhost HTTP servers and zero third-party runtime dependencies:
+Skills II runs entirely on Python 3 stdlib scripts with zero localhost HTTP servers and zero third-party runtime dependencies:
 
 1. **Two-tier `/setup` ([setup_init.py](skills/chief-of-staff/scripts/setup_init.py))**:
 
@@ -56,7 +56,7 @@ Skills II v2 runs entirely on Python 3 stdlib scripts with zero localhost HTTP s
 
 3. **Trusted Config, Convergence & Non-Chief Execution ([gate_check.py](skills/orchestrate-agents/scripts/gate_check.py), [safe_exec.py](skills/dispatch-workers/scripts/safe_exec.py))**:
    - `gate_check.py config` reads `.agents/orchestration.json` from the base-ref git blob (rejecting `120000` symlinks and uncommitted executable commands) and verifies exact HEAD SHA parity plus protected owner-reserved PR paths; `gate_check.py convergence` evaluates monotonic maker-checker convergence mechanically.
-   - `safe_exec.py` (strictly non-Chief: exits `2` when `SKILLS_II_ROLE=chief` and never allowlisted in [chief_guard.py](skills/chief-of-staff/scripts/chief_guard.py)) exposes `repo-cmd` and `dispatch`, scrubbing all 8 metered/role env vars, delivering briefs with `shell=False` and zero shell expansion, and enforcing verified `R0` / `R0+split` (Tier-2 empty-dir lookup) / `R0-runtime` cold-reviewer flags while refusing headless `R1-curated`.
+   - `safe_exec.py` (strictly non-Chief: exits `2` when `SKILLS_II_ROLE=chief` and never allowlisted in [chief_guard.py](skills/chief-of-staff/scripts/chief_guard.py)) exposes `repo-cmd` and `dispatch`, scrubbing all 15 metered/preload/role env vars, delivering briefs with `shell=False` and zero shell expansion, and enforcing verified `R0` / `R0+split` (Tier-2 empty-dir lookup) / `R0-runtime` cold-reviewer flags while refusing headless `R1-curated`.
 
 4. **Manifest Sync & Install Diagnostics ([sync_manifests.py](scripts/sync_manifests.py), [install.py](scripts/install.py))**:
    - `python3 scripts/sync_manifests.py --check` verifies root [plugin.json](plugin.json) stays synchronized across Claude, Codex, and universal marketplace manifests.
@@ -130,7 +130,7 @@ To select the installed skill explicitly, start the request with `/agent-skills-
 
 ## Offline validation
 
-Run from the repository root with Python 3.14 (the version used by CI):
+Run from the repository root with Python 3.11+ (CI tests on 3.14):
 
 ```sh
 python3 -m venv .venv

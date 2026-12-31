@@ -497,6 +497,31 @@ def _validate_binary_token(
     return norm
 
 
+_SCRUBBED_PROBE_ENV_VARS: tuple[str, ...] = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "AGY_ADC_AUTH",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "XAI_API_KEY",
+    "NODE_OPTIONS",
+    "PYTHONSTARTUP",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+)
+
+
+def _scrubbed_probe_env() -> dict[str, str]:
+    env = dict(os.environ)
+    for key in _SCRUBBED_PROBE_ENV_VARS:
+        env.pop(key, None)
+    return env
+
+
 def _run_readonly_cmd(
     argv: Sequence[str],
     *,
@@ -509,10 +534,20 @@ def _run_readonly_cmd(
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        env=_scrubbed_probe_env(),
         shell=False,
         timeout=max(0.05, timeout),
         check=False,
     )
+
+
+def _flat_text(value: Any) -> str:
+    return " ".join(str(value).splitlines()).strip()
+
+
+def _proc_error_text(proc: subprocess.CompletedProcess[str]) -> str:
+    raw = proc.stderr.strip() or proc.stdout.strip()
+    return _REDACT.scrub_secrets(raw)[:400] or f"exit {proc.returncode}"
 
 
 def _remaining(deadline: float, cap: float) -> float:
@@ -601,22 +636,22 @@ def _probe_repo_git(repo_path: Path, deadline: float) -> tuple[dict[str, Any], s
     git_info["worktreeCount"] = _parse_worktrees(wt_proc.stdout) if wt_proc.returncode == 0 else 0
     git_info["status"] = "ok" if st_proc.returncode == 0 else "error"
     if st_proc.returncode != 0:
-        git_info["error"] = _REDACT.scrub_secrets((st_proc.stderr or st_proc.stdout).strip())[:400] or f"exit {st_proc.returncode}"
+        git_info["error"] = _proc_error_text(st_proc)
     origin_url = rem_proc.stdout.strip() if rem_proc.returncode == 0 else None
     return git_info, origin_url
 
 
-def _detect_repo_tracker_kind(repo_path: Path, env: Mapping[str, str]) -> str:
+def _detect_repo_tracker_kind(repo_path: Path, env: Mapping[str, str]) -> tuple[str, str | None]:
     try:
         orch_cfg = _load_json_regular(repo_path / ".agents" / "orchestration.json", "orchestration.json", missing_ok=True, env=env)
-    except (ValueError, OSError, json.JSONDecodeError):
-        return "github"
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        return "github", _REDACT.scrub_secrets(str(exc))[:300]
     if not isinstance(orch_cfg, dict):
-        return "github"
+        return "github", None
     tracker_block = orch_cfg.get("tracker")
     if isinstance(tracker_block, dict) and isinstance(tracker_block.get("kind"), str):
-        return tracker_block["kind"].strip().lower()
-    return "github"
+        return tracker_block["kind"].strip().lower(), None
+    return "github", None
 
 
 def _probe_track_work_claims(
@@ -639,8 +674,7 @@ def _probe_track_work_claims(
     except subprocess.TimeoutExpired:
         return {}, None, True, True
     if c_proc.returncode not in (0, 6):
-        err = _REDACT.scrub_secrets((c_proc.stderr or c_proc.stdout).strip())[:400] or f"exit {c_proc.returncode}"
-        return {}, err, False, True
+        return {}, _proc_error_text(c_proc), False, True
     if not c_proc.stdout.strip():
         return {}, "empty claims output", False, True
     try:
@@ -675,7 +709,7 @@ def _probe_track_work_claims_report(
     if r_proc.returncode not in (0, 6):
         return None, True
     if not r_proc.stdout.strip():
-        return None, False
+        return None, (r_proc.returncode == 6)
     try:
         claims_report = json.loads(r_proc.stdout)
     except json.JSONDecodeError:
@@ -713,12 +747,20 @@ def _probe_track_work_tracker(
                 "status": "error",
                 "mode": "track-work",
                 "exitCode": q_proc.returncode,
-                "error": _REDACT.scrub_secrets((q_proc.stderr or q_proc.stdout).strip())[:400],
+                "error": _proc_error_text(q_proc),
             }
 
-        queue_data = json.loads(q_proc.stdout) if q_proc.stdout.strip() else {}
-        coverage = queue_data.get("coverage") if isinstance(queue_data, dict) else None
-        partial_coverage = (q_proc.returncode == 6) or (coverage not in (None, "complete"))
+        raw_queue = json.loads(q_proc.stdout) if q_proc.stdout.strip() else {}
+        queue_error: str | None = None
+        if not isinstance(raw_queue, dict):
+            queue_data: dict[str, Any] = {}
+            queue_error = "queue output must be a JSON object"
+            partial_coverage = True
+            coverage = None
+        else:
+            queue_data = raw_queue
+            coverage = queue_data.get("coverage")
+            partial_coverage = (q_proc.returncode == 6) or (coverage not in (None, "complete"))
 
         claims_data, claims_error, claims_timed_out, claims_partial = _probe_track_work_claims(
             node_bin, issue_script, repo_slug, repo_path, tracker_deadline
@@ -746,6 +788,8 @@ def _probe_track_work_tracker(
         }
         if claims_error is not None:
             tracker_result["claimsError"] = claims_error
+        if queue_error is not None:
+            tracker_result["queueError"] = queue_error
         if claims_timed_out:
             tracker_result["claimsTimedOut"] = True
         return tracker_result
@@ -776,7 +820,7 @@ def _probe_github_tracker(
             err_entry: dict[str, Any] = {
                 "status": "error",
                 "mode": "github",
-                "error": _REDACT.scrub_secrets((issues_proc.stderr or issues_proc.stdout).strip())[:400],
+                "error": _proc_error_text(issues_proc),
             }
             if tw_validation_error:
                 err_entry["trackWorkWarning"] = tw_validation_error
@@ -794,18 +838,46 @@ def _probe_github_tracker(
             if p_timeout > 0
             else None
         )
-        issues = json.loads(issues_proc.stdout) if issues_proc.stdout.strip() else []
-        prs = (
-            json.loads(prs_proc.stdout)
-            if prs_proc is not None and prs_proc.returncode == 0 and prs_proc.stdout.strip()
-            else []
-        )
+        issues_error: str | None = None
+        issues: list[Any] = []
+        if issues_proc.stdout.strip():
+            try:
+                parsed_issues = json.loads(issues_proc.stdout)
+                if isinstance(parsed_issues, list):
+                    issues = parsed_issues
+                else:
+                    issues_error = "Issue list output must be a JSON array"
+            except json.JSONDecodeError as exc:
+                issues_error = f"invalid issue JSON: {exc}"
+        prs_error: str | None = None
+        prs: list[Any] = []
+        if prs_proc is None:
+            prs_error = "PR list probe timed out"
+        elif prs_proc.returncode != 0:
+            prs_error = _proc_error_text(prs_proc)
+        elif prs_proc.stdout.strip():
+            try:
+                parsed_prs = json.loads(prs_proc.stdout)
+                if isinstance(parsed_prs, list):
+                    prs = parsed_prs
+                else:
+                    prs_error = "PR list output must be a JSON array"
+            except json.JSONDecodeError as exc:
+                prs_error = f"invalid PR JSON: {exc}"
+        partial = (prs_error is not None) or (issues_error is not None)
         tracker_entry: dict[str, Any] = {
-            "status": "ok",
+            "status": "partial" if partial else "ok",
             "mode": "github",
-            "issues": issues if isinstance(issues, list) else [],
-            "prs": prs if isinstance(prs, list) else [],
+            "issues": issues,
+            "prs": prs,
         }
+        if partial:
+            tracker_entry["partialCoverage"] = True
+            tracker_entry["coverage"] = "partial"
+            if issues_error:
+                tracker_entry["issuesError"] = issues_error
+            if prs_error:
+                tracker_entry["prsError"] = prs_error
         if tw_validation_error:
             tracker_entry["trackWorkWarning"] = tw_validation_error
         return tracker_entry
@@ -863,13 +935,13 @@ def _probe_repo(
         result["tracker"] = {"status": "no-github-remote", "mode": "none"}
         return result
 
-    orch_kind = _detect_repo_tracker_kind(repo_path, env)
+    orch_kind, orch_warning = _detect_repo_tracker_kind(repo_path, env)
     tw_cfg = fleet_cfg.get("trackWork") if isinstance(fleet_cfg.get("trackWork"), dict) else {}
     tw_scripts: tuple[Path, Path, Path] | None = None
     tw_validation_error: str | None = None
     if orch_kind == "track-work" and tw_cfg.get("installed") is True and tw_cfg.get("skillDir"):
         try:
-            tw_scripts = validate_track_work_skill_dir(tw_cfg["skillDir"], env=env, repo_roots=repo_roots)
+            tw_scripts = validate_track_work_skill_dir(tw_cfg["skillDir"], env=env, repo_roots=[repo_root])
         except ValueError as exc:
             tw_validation_error = str(exc)
 
@@ -883,11 +955,13 @@ def _probe_repo(
             tracker_deadline,
             deadline,
             env,
-            repo_roots,
+            [repo_root],
             min_stale_report_budget,
         )
     else:
         result["tracker"] = _probe_github_tracker(repo_slug, tracker_deadline, tw_validation_error)
+    if orch_warning:
+        result["tracker"]["orchestrationWarning"] = orch_warning
     return result
 
 
@@ -958,6 +1032,12 @@ def _probe_native_provider(
     return entry
 
 
+def _journal_key(values: tuple[Any, ...], idx: int) -> tuple[Any, ...]:
+    if any(isinstance(v, (dict, list, set)) for v in values):
+        return ("__unique__", idx)
+    return values if any(v is not None for v in values) else ("__unique__", idx)
+
+
 def _apply_journal_event(
     summary: dict[str, Any],
     sessions: dict[tuple[Any, ...], dict[str, Any]],
@@ -986,16 +1066,14 @@ def _apply_journal_event(
         summary["relaunches"].append({"ts": ts, **data})
         return
     if kind == "wait":
-        raw_key = (data.get("repo"), data.get("issue"), data.get("who"))
-        key = raw_key if any(v is not None for v in raw_key) else ("__unique__", idx)
+        key = _journal_key((data.get("repo"), data.get("issue"), data.get("who")), idx)
         if data.get("resolved") is True or data.get("active") is False or status in inactive:
             waits.pop(key, None)
         else:
             waits[key] = {"ts": ts, **data}
         return
     if kind == "session_pointer":
-        raw_key = (data.get("repo"), data.get("host"), data.get("provider"), data.get("session_id"))
-        key = raw_key if any(v is not None for v in raw_key) else ("__unique__", idx)
+        key = _journal_key((data.get("repo"), data.get("host"), data.get("provider"), data.get("session_id")), idx)
         if data.get("active") is False or status in inactive:
             sessions.pop(key, None)
         else:
@@ -1101,6 +1179,8 @@ def _merge_cached_results(
                 cached_p["stale"] = True
                 cached_p["displayOnly"] = True
                 cached_p["timed_out"] = bool(pinfo.get("timed_out"))
+                if pinfo.get("error"):
+                    cached_p["lastError"] = pinfo["error"]
                 providers_out[name] = cached_p
                 any_stale = True
         elif pinfo.get("status") == "ok":
@@ -1120,15 +1200,18 @@ def _collect_track_work_items(
     in_flight: list[dict[str, Any]],
 ) -> None:
     queue_obj = tracker.get("queue")
-    queue_rows = (queue_obj.get("rows") if isinstance(queue_obj, dict) else None) or []
+    raw_rows = queue_obj.get("rows") if isinstance(queue_obj, dict) else None
+    queue_rows = raw_rows if isinstance(raw_rows, list) else []
     for row in queue_rows:
         if not isinstance(row, dict):
             continue
         num = row.get("number")
         title = str(row.get("title", ""))
-        labels = [str(lb).strip().lower() for lb in (row.get("labels") or [])]
+        raw_labels = row.get("labels")
+        labels = [str(lb).strip().lower() for lb in raw_labels] if isinstance(raw_labels, list) else []
         elig = row.get("eligibility") if isinstance(row.get("eligibility"), dict) else {}
-        reasons = elig.get("reasons") or []
+        raw_reasons = elig.get("reasons")
+        reasons = raw_reasons if isinstance(raw_reasons, list) else []
         reason_strs = [str(r).strip().lower() for r in reasons]
         if (
             title.lower().startswith("decide:")
@@ -1146,13 +1229,15 @@ def _collect_track_work_items(
 
     surfaced_stale_issues: set[Any] = set()
     claims_obj = tracker.get("claims")
-    claims_list = (claims_obj.get("claims") if isinstance(claims_obj, dict) else None) or []
+    raw_claims = claims_obj.get("claims") if isinstance(claims_obj, dict) else None
+    claims_list = raw_claims if isinstance(raw_claims, list) else []
     for cl in claims_list:
         if not isinstance(cl, dict):
             continue
         c_num = cl.get("number")
         c_title = str(cl.get("title", ""))
         c_state = str(cl.get("state", "live")).strip().lower()
+        cl_fields = cl.get("fields") if isinstance(cl.get("fields"), dict) else {}
         in_flight.append(
             {
                 "repo": label,
@@ -1168,7 +1253,7 @@ def _collect_track_work_items(
                 "name": f"#{c_num} ({cl.get('identity', 'claimed')})",
                 "role": "worker",
                 "status": "running" if c_state in ("live", "active") else "waiting",
-                "provider": (cl.get("fields") or {}).get("provider", ""),
+                "provider": cl_fields.get("provider", ""),
             }
         )
         if _is_claim_stale(cl):
@@ -1181,7 +1266,9 @@ def _collect_track_work_items(
     claims_report = tracker.get("claimsReport")
     if not isinstance(claims_report, dict):
         return
-    for quiet_item in claims_report.get("claimedButQuiet") or []:
+    raw_quiet = claims_report.get("claimedButQuiet")
+    quiet_items = raw_quiet if isinstance(raw_quiet, list) else []
+    for quiet_item in quiet_items:
         if not isinstance(quiet_item, dict):
             continue
         q_num = quiet_item.get("number")
@@ -1194,6 +1281,84 @@ def _collect_track_work_items(
         blocked_items.append({"repo": label, "issue": q_num, "title": summary, "stale": is_stale_repo})
 
 
+def _pr_has_failing_check(pr: dict[str, Any]) -> bool:
+    rollup = pr.get("statusCheckRollup")
+    if not isinstance(rollup, list):
+        return False
+    for chk in rollup:
+        if not isinstance(chk, dict):
+            continue
+        conclusion = str(chk.get("conclusion", "")).upper()
+        state = str(chk.get("state", "")).upper()
+        if conclusion in ("FAILURE", "ERROR", "TIMED_OUT", "CANCELLED") or state in ("FAILURE", "ERROR"):
+            return True
+    return False
+
+
+def _collect_github_items(
+    label: str,
+    is_stale_repo: bool,
+    tracker: dict[str, Any],
+    repo_node: dict[str, Any],
+    attention: list[dict[str, Any]],
+    decisions_needed: list[dict[str, Any]],
+    blocked_items: list[dict[str, Any]],
+    in_flight: list[dict[str, Any]],
+) -> None:
+    issues = tracker.get("issues") if isinstance(tracker.get("issues"), list) else []
+    for iss in issues:
+        if not isinstance(iss, dict):
+            continue
+        num = iss.get("number")
+        title = str(iss.get("title", ""))
+        raw_labels = iss.get("labels")
+        labels = [
+            str(lb.get("name", lb) if isinstance(lb, dict) else lb).strip().lower()
+            for lb in (raw_labels if isinstance(raw_labels, list) else [])
+        ]
+        if (
+            title.lower().startswith("decide:")
+            or "needs:owner" in labels
+            or "decide" in labels
+            or "type:decision" in labels
+        ):
+            decisions_needed.append({"repo": label, "issue": num, "title": title, "stale": is_stale_repo})
+            attention.append({"title": f"[{label}#{num}] {title}", "severity": "high", "stale": is_stale_repo})
+
+    prs = tracker.get("prs") if isinstance(tracker.get("prs"), list) else []
+    for pr in prs:
+        if not isinstance(pr, dict):
+            continue
+        pr_num = pr.get("number")
+        pr_title = str(pr.get("title", ""))
+        is_draft = bool(pr.get("isDraft", False))
+        changes_req = str(pr.get("reviewDecision", "")).upper() == "CHANGES_REQUESTED"
+        failing_ci = _pr_has_failing_check(pr)
+        in_flight.append(
+            {
+                "repo": label,
+                "pr": pr_num,
+                "title": pr_title,
+                "draft": is_draft,
+                "stale": is_stale_repo,
+            }
+        )
+        repo_node["children"].append(
+            {
+                "name": f"PR #{pr_num}: {pr_title}",
+                "role": "pr",
+                "status": "error" if failing_ci else ("warn" if changes_req else ("draft" if is_draft else "open")),
+            }
+        )
+        if failing_ci or changes_req:
+            why = "failing CI" if failing_ci else "changes requested"
+            if failing_ci and changes_req:
+                why = "failing CI, changes requested"
+            summary = f"PR #{pr_num} ({why}): {pr_title}"
+            attention.append({"title": f"[{label}] {summary}", "severity": "warn", "stale": is_stale_repo})
+            blocked_items.append({"repo": label, "title": summary, "stale": is_stale_repo})
+
+
 def _collect_repo_briefing_items(
     repo_entry: dict[str, Any],
     attention: list[dict[str, Any]],
@@ -1203,34 +1368,52 @@ def _collect_repo_briefing_items(
 ) -> dict[str, Any]:
     label = repo_entry.get("repoSlug") or repo_entry.get("name") or "repo"
     is_stale_repo = repo_entry.get("stale") is True
+    git_info = repo_entry.get("git") if isinstance(repo_entry.get("git"), dict) else {}
     tracker = repo_entry.get("tracker") if isinstance(repo_entry.get("tracker"), dict) else {}
     t_mode = tracker.get("mode", "none")
 
     if is_stale_repo:
+        last_err = str(repo_entry.get("lastError", "")).strip()
+        detail = "Live probe timed out or errored; cached data is display-only and never authoritative."
+        title_suffix = f" ({last_err})" if last_err else ""
+        if last_err:
+            detail = f"{detail} Last error: {last_err}"
         attention.append(
             {
                 "title": f"[{label}] [stale] Cached display-only briefing snapshot",
                 "severity": "warn",
                 "stale": True,
-                "detail": "Live probe timed out or errored; cached data is display-only and never authoritative.",
+                "detail": detail,
             }
         )
         blocked_items.append(
-            {"repo": label, "title": "[stale] Live probe timed out or errored (display-only cache)", "stale": True}
+            {"repo": label, "title": f"[stale] Live probe timed out or errored (display-only cache){title_suffix}", "stale": True}
         )
+    elif git_info.get("status") in ("timed_out", "error"):
+        g_detail = str(git_info.get("error") or f"Git probe {git_info.get('status')}")
+        attention.append({"title": f"[{label}] Git probe {git_info.get('status')}", "severity": "danger", "detail": g_detail})
+        blocked_items.append({"repo": label, "title": f"Git probe {git_info.get('status')}: {g_detail}"})
     elif tracker.get("status") in ("timed_out", "error"):
-        detail = tracker.get("error") or "Tracker probe timed out"
+        detail = str(tracker.get("error") or f"Tracker probe {tracker.get('status')}")
         attention.append({"title": f"[{label}] Tracker probe {tracker.get('status')}", "severity": "danger", "detail": detail})
         blocked_items.append({"repo": label, "title": f"Tracker probe {tracker.get('status')}: {detail}"})
 
     if tracker.get("partialCoverage") is True:
         cov_label = tracker.get("coverage", "partial")
+        detail_parts = [
+            str(tracker[k])
+            for k in ("issuesError", "prsError", "queueError", "claimsError")
+            if tracker.get(k)
+        ]
+        if tracker.get("claimsTimedOut") is True:
+            detail_parts.append("claims probe timed out")
+        p_detail = "; ".join(detail_parts) or "Incomplete tracker coverage; verify before admission/close."
         attention.append(
             {
                 "title": f"[{label}] Tracker queue [partial coverage] ({cov_label})",
                 "severity": "warn",
                 "partialCoverage": True,
-                "detail": "track-work exited 6 or reported incomplete coverage; verify before admission/close.",
+                "detail": str(p_detail),
             }
         )
         blocked_items.append(
@@ -1241,6 +1424,14 @@ def _collect_repo_briefing_items(
             }
         )
 
+    if tracker.get("orchestrationWarning"):
+        attention.append(
+            {
+                "title": f"[{label}] .agents/orchestration.json invalid; fell back to github",
+                "severity": "warn",
+                "detail": str(tracker["orchestrationWarning"]),
+            }
+        )
     if tracker.get("trackWorkWarning"):
         attention.append(
             {
@@ -1250,36 +1441,22 @@ def _collect_repo_briefing_items(
             }
         )
 
+    has_git_err = git_info.get("status") in ("timed_out", "error")
+    repo_status = (
+        "warn" if (is_stale_repo or tracker.get("partialCoverage"))
+        else ("error" if has_git_err or tracker.get("status") not in ("ok", "no-github-remote") else "ok")
+    )
     repo_node: dict[str, Any] = {
         "name": label,
         "role": "repo",
-        "status": "warn" if (is_stale_repo or tracker.get("partialCoverage")) else ("ok" if tracker.get("status") in ("ok", "no-github-remote") else "error"),
-        "branch": repo_entry.get("git", {}).get("branch", ""),
+        "status": repo_status,
+        "branch": git_info.get("branch", ""),
         "children": [],
     }
     if t_mode == "track-work":
         _collect_track_work_items(label, is_stale_repo, tracker, repo_node, attention, decisions_needed, blocked_items, in_flight)
     elif t_mode == "github":
-        for iss in tracker.get("issues") or []:
-            if not isinstance(iss, dict):
-                continue
-            num = iss.get("number")
-            title = str(iss.get("title", ""))
-            if title.lower().startswith("decide:"):
-                decisions_needed.append({"repo": label, "issue": num, "title": title, "stale": is_stale_repo})
-                attention.append({"title": f"[{label}#{num}] {title}", "severity": "high", "stale": is_stale_repo})
-        for pr in tracker.get("prs") or []:
-            if not isinstance(pr, dict):
-                continue
-            in_flight.append(
-                {
-                    "repo": label,
-                    "pr": pr.get("number"),
-                    "title": pr.get("title", ""),
-                    "draft": bool(pr.get("isDraft", False)),
-                    "stale": is_stale_repo,
-                }
-            )
+        _collect_github_items(label, is_stale_repo, tracker, repo_node, attention, decisions_needed, blocked_items, in_flight)
     return repo_node
 
 
@@ -1301,12 +1478,14 @@ def collect_briefing(
     cpath = _expand_path_checked(default_cache_path(source_env) if cache_path is None else cache_path, "cache", env=source_env)
 
     fleet_cfg: dict[str, Any] = {}
+    fleet_error: str | None = None
     try:
         loaded_fleet = _load_json_regular(fleet_path, "fleet.json", missing_ok=True, env=source_env)
         if isinstance(loaded_fleet, dict):
             fleet_cfg = loaded_fleet
-    except (ValueError, OSError, json.JSONDecodeError):
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
         fleet_cfg = {}
+        fleet_error = _REDACT.scrub_secrets(str(exc))[:300]
 
     prior_cache = _load_prior_cache(cpath, env=source_env)
     prior_repos = prior_cache.get("repos") if isinstance(prior_cache.get("repos"), dict) else {}
@@ -1416,6 +1595,9 @@ def collect_briefing(
     blocked_items: list[dict[str, Any]] = []
     in_flight: list[dict[str, Any]] = []
     shipped: list[dict[str, Any]] = []
+    if fleet_error:
+        attention.append({"title": "fleet.json failed to load", "severity": "danger", "detail": fleet_error})
+        blocked_items.append({"repo": "", "title": f"fleet.json error: {fleet_error}"})
     tree_children = [
         _collect_repo_briefing_items(repo_entry, attention, decisions_needed, blocked_items, in_flight)
         for repo_entry in repos_list
@@ -1429,14 +1611,20 @@ def collect_briefing(
                 "title": f"Waiting on {wait.get('who', 'external')}: {wait.get('ends_when', '')}",
             }
         )
+    sp_nodes: list[dict[str, Any]] = []
     for sp in journal_info.get("sessionPointers", []) or []:
-        in_flight.append(
+        sp_title = f"{sp.get('role', 'worker')} {sp.get('provider', '')}:{sp.get('session_id', '')} ({sp.get('host', 'local')})"
+        in_flight.append({"repo": sp.get("repo", ""), "issue": sp.get("issue"), "title": sp_title})
+        sp_nodes.append(
             {
-                "repo": sp.get("repo", ""),
-                "issue": sp.get("issue"),
-                "title": f"{sp.get('role', 'worker')} {sp.get('provider', '')}:{sp.get('session_id', '')} ({sp.get('host', 'local')})",
+                "name": sp_title,
+                "role": str(sp.get("role", "worker")),
+                "status": str(sp.get("status", "running")),
+                "provider": str(sp.get("provider", "")),
             }
         )
+    if sp_nodes:
+        tree_children.append({"name": "Session Pointers", "role": "sessions", "status": "active", "children": sp_nodes})
     rate_limits: list[dict[str, Any]] = []
     for rl in journal_info.get("rateLimits", []) or []:
         rate_limits.append(
@@ -1453,7 +1641,7 @@ def collect_briefing(
             "status": pinfo.get("status", "unknown"),
             "cap": pinfo.get("cap"),
             "summary": pinfo.get("summary") or pinfo.get("status", "unknown"),
-            "detail": pinfo.get("error", ""),
+            "detail": pinfo.get("error") or pinfo.get("lastError") or "",
             "stale": bool(pinfo.get("stale", False)),
         }
 
@@ -1476,6 +1664,8 @@ def collect_briefing(
         "journal": journal_info,
         "tree": {"name": "Chief", "role": "chief", "status": "active", "children": tree_children},
     }
+    if fleet_error:
+        state["fleetError"] = fleet_error
     return _REDACT.scrub_data(state)
 
 
@@ -1500,8 +1690,8 @@ def render_markdown(state: dict[str, Any]) -> str:
         for item in decisions:
             tag = " [stale]" if item.get("stale") else ""
             ref = f"#{item['issue']} " if item.get("issue") is not None else ""
-            repo_pfx = f"[{item['repo']}] " if item.get("repo") else ""
-            lines.append(f"- {repo_pfx}{ref}{item.get('title', '')}{tag}")
+            repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
+            lines.append(f"- {repo_pfx}{ref}{_flat_text(item.get('title', ''))}{tag}")
     else:
         lines.append("- None.")
 
@@ -1509,14 +1699,15 @@ def render_markdown(state: dict[str, Any]) -> str:
     blocked = scrubbed.get("blocked") or []
     if blocked:
         for item in blocked:
+            title = _flat_text(item.get("title", ""))
             tags = ""
-            if item.get("stale") and "[stale]" not in str(item.get("title", "")):
+            if item.get("stale") and "[stale]" not in title:
                 tags += " [stale]"
-            if item.get("partialCoverage") and "[partial coverage]" not in str(item.get("title", "")):
+            if item.get("partialCoverage") and "[partial coverage]" not in title:
                 tags += " [partial coverage]"
             ref = f"#{item['issue']} " if item.get("issue") is not None else ""
-            repo_pfx = f"[{item['repo']}] " if item.get("repo") else ""
-            lines.append(f"- {repo_pfx}{ref}{item.get('title', '')}{tags}")
+            repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
+            lines.append(f"- {repo_pfx}{ref}{title}{tags}")
     else:
         lines.append("- None.")
 
@@ -1525,8 +1716,8 @@ def render_markdown(state: dict[str, Any]) -> str:
     if shipped:
         for item in shipped:
             ref = f"#{item['issue']} " if item.get("issue") is not None else ""
-            repo_pfx = f"[{item['repo']}] " if item.get("repo") else ""
-            lines.append(f"- {repo_pfx}{ref}{item.get('title', '')}")
+            repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
+            lines.append(f"- {repo_pfx}{ref}{_flat_text(item.get('title', ''))}")
     else:
         lines.append("- None.")
 
@@ -1534,16 +1725,17 @@ def render_markdown(state: dict[str, Any]) -> str:
     in_flight = scrubbed.get("inFlight") or []
     if in_flight:
         for item in in_flight:
+            draft_tag = " [draft]" if item.get("draft") else ""
             tag = " [stale]" if item.get("stale") else ""
-            repo_pfx = f"[{item['repo']}] " if item.get("repo") else ""
+            repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
             if item.get("pr") is not None:
                 ref = f"PR #{item['pr']} "
             elif item.get("issue") is not None:
                 ref = f"#{item['issue']} "
             else:
                 ref = ""
-            ident = f" ({item['identity']})" if item.get("identity") else ""
-            lines.append(f"- {repo_pfx}{ref}{item.get('title', '')}{ident}{tag}")
+            ident = f" ({_flat_text(item['identity'])})" if item.get("identity") else ""
+            lines.append(f"- {repo_pfx}{ref}{_flat_text(item.get('title', ''))}{draft_tag}{ident}{tag}")
     else:
         lines.append("- None.")
 
@@ -1557,14 +1749,17 @@ def render_markdown(state: dict[str, Any]) -> str:
                 continue
             tag = " [stale]" if info.get("stale") else ""
             cap_str = f" (cap {info['cap']})" if info.get("cap") is not None else ""
-            lines.append(f"- **{name}**{cap_str}: {info.get('summary', info.get('status', 'unknown'))}{tag}")
+            summary = _flat_text(info.get("summary", info.get("status", "unknown")))
+            detail = _flat_text(info.get("detail", ""))
+            detail_suffix = f" — {detail}" if detail else ""
+            lines.append(f"- **{_flat_text(name)}**{cap_str}: {summary}{detail_suffix}{tag}")
             wrote_headroom = True
     for rl in rate_limits:
         if not isinstance(rl, dict):
             continue
         lines.append(
-            f"- Rate limit {rl.get('statusCode', 429)} on {rl.get('provider', 'provider')} "
-            f"(backoff until {rl.get('backoffUntil', 'n/a')})"
+            f"- Rate limit {_flat_text(rl.get('statusCode', 429))} on {_flat_text(rl.get('provider', 'provider'))} "
+            f"(backoff until {_flat_text(rl.get('backoffUntil', 'n/a'))})"
         )
         wrote_headroom = True
     if not wrote_headroom:

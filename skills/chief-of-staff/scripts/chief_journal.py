@@ -143,6 +143,12 @@ def _read_raw_records_unlocked(journal_path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def _scalar_key(values: tuple[Any, ...], idx: int) -> tuple[Any, ...]:
+    if any(isinstance(v, (dict, list, set)) for v in values):
+        return ("__unique__", idx)
+    return values if any(v is not None for v in values) else ("__unique__", idx)
+
+
 def _select_compacted_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     latest_mode_idx: int | None = None
     latest_cursor_idx: int | None = None
@@ -158,16 +164,14 @@ def _select_compacted_records(records: list[dict[str, Any]]) -> list[dict[str, A
         elif kind == "briefing_cursor":
             latest_cursor_idx = idx
         elif kind == "session_pointer":
-            raw_key = (data.get("repo"), data.get("host"), data.get("provider"), data.get("session_id"))
-            key = raw_key if any(v is not None for v in raw_key) else ("__unique__", idx)
+            key = _scalar_key((data.get("repo"), data.get("host"), data.get("provider"), data.get("session_id")), idx)
             status = str(data.get("status", "")).strip().lower()
             if data.get("active") is False or status in _INACTIVE_STATUSES:
                 session_latest.pop(key, None)
             else:
                 session_latest[key] = idx
         elif kind == "wait":
-            raw_key = (data.get("repo"), data.get("issue"), data.get("who"))
-            key = raw_key if any(v is not None for v in raw_key) else ("__unique__", idx)
+            key = _scalar_key((data.get("repo"), data.get("issue"), data.get("who")), idx)
             status = str(data.get("status", "")).strip().lower()
             if data.get("resolved") is True or data.get("active") is False or status in _INACTIVE_STATUSES:
                 wait_indices.pop(key, None)

@@ -22,24 +22,31 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
 PLUGIN_NAME = "skills-ii"
 GUARD_HOOK_NEEDLES = ("chief_guard_hook.sh", "chief_guard.py")
 _PROVIDER_GUARD_PROBES: dict[str, tuple[str, ...]] = {
-    "claude": ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash"),
+    "claude": ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "mcp__filesystem__write_file"),
     "codex": (
         "Edit",
         "Write",
         "MultiEdit",
         "NotebookEdit",
         "apply_patch",
+        "write_file",
+        "edit_file",
+        "create_file",
         "Bash",
         "bash",
         "Shell",
         "shell",
         "exec_command",
         "shell_command",
+        "run_command",
+        "send_command_input",
+        "local_shell",
         "write_stdin",
         "delete_file",
         "remove_file",
         "move_file",
         "rename_file",
+        "mcp__filesystem__write_file",
     ),
     "antigravity": (
         "write_to_file",
@@ -55,6 +62,11 @@ _PROVIDER_GUARD_PROBES: dict[str, tuple[str, ...]] = {
         "apply_patch",
         "run_command",
         "send_command_input",
+        "write_stdin",
+        "exec_command",
+        "shell_command",
+        "call_mcp_tool",
+        "mcp_github_merge",
     ),
 }
 DEFAULT_PROVIDERS = ("antigravity", "claude", "codex")
@@ -628,14 +640,13 @@ def _has_codex_hooks_json(codex_home: Path) -> bool:
     return _has_pre_tool_use_guard(codex_home / "hooks.json", provider="codex")
 
 
-def _has_codex_native_plugin(codex_home: Path) -> bool:
+def _has_codex_native_plugin_installed(codex_home: Path) -> bool:
+    """Return True if a Codex skills-ii plugin installation exists (regardless of hook health)."""
     config = _load_toml_safe(codex_home / "config.toml")
-    config_enabled = False
-    config_disabled = False
     if isinstance(config, dict):
         plugins_cfg = config.get("plugins")
         if isinstance(plugins_cfg, dict):
-            saw_match = False
+            saw_match = config_enabled = config_disabled = False
             for key, value in plugins_cfg.items():
                 if not _is_skills_ii_plugin_id(key):
                     continue
@@ -652,7 +663,6 @@ def _has_codex_native_plugin(codex_home: Path) -> bool:
     plugins_dir = codex_home / "plugins"
     if (plugins_dir / PLUGIN_NAME).is_dir():
         return True
-
     cache_dir = plugins_dir / "cache"
     if (cache_dir / PLUGIN_NAME).is_dir():
         return True
@@ -663,11 +673,69 @@ def _has_codex_native_plugin(codex_home: Path) -> bool:
                     return True
         except OSError:
             pass
-
     if plugins_dir.is_dir():
         try:
             for manifest in sorted(plugins_dir.glob("*.json")):
                 if _extract_skills_ii_plugin_ids(_load_json_safe(manifest)):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def _has_codex_native_plugin(codex_home: Path) -> bool:
+    """Return True only if a Codex skills-ii native plugin is enabled AND has verified PreToolUse hook wiring."""
+    config = _load_toml_safe(codex_home / "config.toml")
+    config_enabled = False
+    config_disabled = False
+    if isinstance(config, dict):
+        plugins_cfg = config.get("plugins")
+        if isinstance(plugins_cfg, dict):
+            saw_match = False
+            for key, value in plugins_cfg.items():
+                if not _is_skills_ii_plugin_id(key):
+                    continue
+                saw_match = True
+                if value is True or (isinstance(value, dict) and value.get("enabled") is True):
+                    config_enabled = True
+                elif value is False or (isinstance(value, dict) and value.get("enabled") is False):
+                    config_disabled = True
+            if saw_match and config_disabled:
+                return False
+
+    def _plugin_dir_has_codex_guard(candidate: Path) -> bool:
+        return (
+            _has_pre_tool_use_guard(candidate / ".codex-plugin" / "hooks.json", provider="codex")
+            or _has_pre_tool_use_guard(candidate / "hooks.json", provider="codex")
+        )
+
+    if config_enabled:
+        if _has_codex_hooks_json(codex_home):
+            return True
+        mp_dir = codex_home / ".tmp" / "marketplaces" / PLUGIN_NAME
+        if mp_dir.is_dir() and _plugin_dir_has_codex_guard(mp_dir):
+            return True
+
+    plugins_dir = codex_home / "plugins"
+    if (plugins_dir / PLUGIN_NAME).is_dir() and _plugin_dir_has_codex_guard(plugins_dir / PLUGIN_NAME):
+        return True
+
+    cache_dir = plugins_dir / "cache"
+    if (cache_dir / PLUGIN_NAME).is_dir() and _plugin_dir_has_codex_guard(cache_dir / PLUGIN_NAME):
+        return True
+    if cache_dir.is_dir():
+        try:
+            for marketplace_dir in sorted(cache_dir.iterdir()):
+                cand = marketplace_dir / PLUGIN_NAME
+                if marketplace_dir.is_dir() and cand.is_dir() and _plugin_dir_has_codex_guard(cand):
+                    return True
+        except OSError:
+            pass
+
+    if plugins_dir.is_dir():
+        try:
+            for manifest in sorted(plugins_dir.glob("*.json")):
+                if _extract_skills_ii_plugin_ids(_load_json_safe(manifest)) and _has_codex_hooks_json(codex_home):
                     return True
         except OSError:
             pass
@@ -820,6 +888,27 @@ def _doctor_check_duplicates_and_legacy(
             )
         )
 
+    # Native plugin + ~/.agents/skills duplicate check for Claude and Codex.
+    univ_skills = sorted(installed_by_root.get("universal", {}))
+    if univ_skills:
+        for prov, has_plugin in (
+            ("claude", "claude" in providers and _has_claude_native_plugin(dirs["claude"].parent)),
+            ("codex", "codex" in providers and _has_codex_native_plugin_installed(dirs["codex"].parent)),
+        ):
+            if has_plugin and not installed_by_root.get(prov):
+                findings.append(
+                    DoctorFinding(
+                        severity="error",
+                        code="duplicate_skill_root",
+                        provider=f"{prov}+universal",
+                        path=f"{dirs[prov].parent}/plugins | {dirs['universal']}",
+                        message=(
+                            f"Duplicate skills ({', '.join(univ_skills)}) across native {prov} plugin "
+                            f"and universal ({dirs['universal']}); remove one install root to avoid duplicate loading."
+                        ),
+                    )
+                )
+
     legacy_scan_dirs: list[tuple[str, Path]] = []
     seen_scan_dirs: set[Path] = set()
     for provider in providers:
@@ -968,8 +1057,9 @@ def _doctor_check_guard_hooks(
         codex_home = dirs["codex"].parent
         codex_skills_present = installed_by_root.get("codex", {})
         codex_native_plugin = _has_codex_native_plugin(codex_home)
+        codex_native_installed = _has_codex_native_plugin_installed(codex_home)
         codex_hooks_json = _has_codex_hooks_json(codex_home)
-        if codex_native_plugin and codex_skills_present:
+        if codex_native_installed and codex_skills_present:
             findings.append(
                 DoctorFinding(
                     severity="warning",
@@ -1031,6 +1121,30 @@ def run_doctor(
         "warning_count": warning_count,
         "manifest_sync": manifest_sync_status,
         "checked_providers": list(providers),
+        "inventory": {
+            p: (
+                "plugin" if (p == "antigravity" and (dirs[p] / PLUGIN_NAME).is_dir())
+                else (
+                    f"native-plugin+skills ({len(installed_by_root.get(p, {}))}/{len(canonical_names)})"
+                    if (
+                        (p == "claude" and _has_claude_native_plugin(dirs[p].parent) and installed_by_root.get(p))
+                        or (p == "codex" and _has_codex_native_plugin_installed(dirs[p].parent) and installed_by_root.get(p))
+                    )
+                    else (
+                        "native-plugin" if (
+                            (p == "claude" and _has_claude_native_plugin(dirs[p].parent))
+                            or (p == "codex" and _has_codex_native_plugin_installed(dirs[p].parent))
+                        )
+                        else (
+                            f"skills ({len(installed_by_root.get(p, {}))}/{len(canonical_names)})"
+                            if installed_by_root.get(p)
+                            else "none"
+                        )
+                    )
+                )
+            )
+            for p in providers
+        },
         "findings": [item.to_dict() for item in findings],
     }
     return (0 if error_count == 0 else 1), report
@@ -1134,6 +1248,9 @@ def main(argv: list[str] | None = None) -> int:
                 prov = f" ({item['provider']})" if "provider" in item else ""
                 print(f"[{tag}] {item['code']}{prov}: {item['message']}")
             status = "OK" if report["healthy"] else "FAILED"
+            inv = ", ".join(f"{k}: {v}" for k, v in report.get("inventory", {}).items())
+            if inv:
+                print(f"[inventory] {inv}")
             print(
                 f"[doctor] {status} "
                 f"({report['error_count']} error(s), {report['warning_count']} warning(s); "

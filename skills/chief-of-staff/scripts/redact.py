@@ -19,10 +19,13 @@ from typing import Any, Mapping, Sequence
 HTTP_HEADER_KEYS: frozenset[str] = frozenset(
     {
         "authorization",
+        "proxy-authorization",
         "cookie",
         "set-cookie",
         "cf-access-jwt-assertion",
         "x-api-key",
+        "x-auth-token",
+        "x-github-token",
     }
 )
 
@@ -36,6 +39,11 @@ SENSITIVE_KEYS: frozenset[str] = HTTP_HEADER_KEYS | frozenset(
         "api_key",
         "apikey",
         "client_secret",
+        "clientsecret",
+        "private_key",
+        "privatekey",
+        "auth_token",
+        "authtoken",
         "password",
         "secret",
         "token",
@@ -57,9 +65,24 @@ RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
         "[REDACTED_API_KEY]",
     ),
     (
-        ("akia",),
-        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        ("akia", "asia"),
+        re.compile(r"\bA[KS]IA[0-9A-Z]{16}\b"),
         "[REDACTED_AWS_KEY]",
+    ),
+    (
+        ("xai-",),
+        re.compile(r"\bxai-[A-Za-z0-9_-]{20,}\b"),
+        "[REDACTED_XAI_KEY]",
+    ),
+    (
+        ("xox",),
+        re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+        "[REDACTED_SLACK_TOKEN]",
+    ),
+    (
+        ("token=", "api_key=", "apikey=", "access_token=", "auth_token=", "client_secret=", "refresh_token=", "id_token=", "secret=", "password="),
+        re.compile(r"(?i)([?&](?:token|api_key|apikey|access_token|auth_token|client_secret|refresh_token|id_token|secret|password)=)[^&\s\"'<>]+"),
+        r"\1[REDACTED]",
     ),
     (
         ("aiza",),
@@ -88,10 +111,6 @@ RULES: tuple[tuple[tuple[str, ...], re.Pattern[str], str], ...] = (
         ),
         r"\1[REDACTED]\2",
     ),
-)
-
-PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
-    (pattern, replacement) for _, pattern, replacement in RULES
 )
 
 _DARWIN_SYSTEM_SYMLINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})  # nosec B108
@@ -284,7 +303,7 @@ def _scrub_pem_blocks(text: str) -> str:
     return "".join(parts)
 
 
-def _scrub_inline_json(text: str) -> str:
+def _scrub_inline_json(text: str, *, redact_unclosed: bool = False) -> str:
     """Redact bounded inline JSON string secret values in linear time without regex backtracking."""
     if '"' not in text:
         return text
@@ -318,12 +337,15 @@ def _scrub_inline_json(text: str) -> str:
         if close_idx != -1:
             parts.append(f"[REDACTED]{opener}")
             pos = close_idx + 1
+        elif redact_unclosed:
+            parts.append(f"[REDACTED]{opener}")
+            pos = length
         else:
             pos = match.end()
     return "".join(parts)
 
 
-def scrub_secrets(text: str) -> str:
+def scrub_secrets(text: str, *, redact_unclosed: bool = False) -> str:
     """Redact known credential patterns from plain text in bounded time."""
     if not text:
         return text
@@ -334,7 +356,7 @@ def scrub_secrets(text: str) -> str:
             result, count = pattern.subn(replacement, result)
             if count:
                 lowered = result.lower()
-    return _scrub_inline_json(result)
+    return _scrub_inline_json(result, redact_unclosed=redact_unclosed)
 
 
 def scrub_data(value: Any) -> Any:

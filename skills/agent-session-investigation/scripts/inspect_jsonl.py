@@ -61,16 +61,23 @@ CATEGORY_FIELDS = {
 }
 
 # Self-contained fallback redaction patterns so agent-session-investigation works 100% standalone.
-_FALLBACK_HEADER_KEYS = ("cf-access-jwt-assertion", "authorization", "set-cookie", "x-api-key", "cookie")
+_FALLBACK_HEADER_KEYS = (
+    "cf-access-jwt-assertion", "proxy-authorization", "authorization",
+    "x-github-token", "x-auth-token", "set-cookie", "x-api-key", "cookie",
+)
 _FALLBACK_SENSITIVE_KEYS = (
-    "cf-access-jwt-assertion", "authorization", "refresh_token", "client_secret",
-    "access_token", "refreshtoken", "accesstoken", "set-cookie", "x-api-key",
-    "id_token", "password", "api_key", "apikey", "cookie", "secret", "token",
+    *_FALLBACK_HEADER_KEYS,
+    "refresh_token", "client_secret", "clientsecret", "access_token", "refreshtoken",
+    "accesstoken", "private_key", "privatekey", "auth_token", "authtoken",
+    "id_token", "password", "api_key", "apikey", "secret", "token",
 )
 _FALLBACK_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED_GH_TOKEN]"),
     (re.compile(r"\bsk-(?:(?:proj|svcacct|admin|ant-[a-z0-9]+)-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})\b"), "[REDACTED_API_KEY]"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"\bA[KS]IA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"\bxai-[A-Za-z0-9_-]{20,}\b"), "[REDACTED_XAI_KEY]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED_SLACK_TOKEN]"),
+    (re.compile(r"(?i)([?&](?:token|api_key|apikey|access_token|auth_token|client_secret|refresh_token|id_token|secret|password)=)[^&\s\"'<>]+"), r"\1[REDACTED]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "[REDACTED_GOOGLE_KEY]"),
     (re.compile(r"\bya29\.[0-9A-Za-z_.-]{16,}\b"), "[REDACTED_OAUTH_TOKEN]"),
     (re.compile(rf"(?i)\b({'|'.join(re.escape(k) for k in _FALLBACK_HEADER_KEYS)})[ \t]*:[ \t]*[^\r\n]+"), r"\1: [REDACTED]"),
@@ -231,14 +238,15 @@ def _load_sibling_scrubber() -> Callable[[str], str] | None:
 
 
 def _scrub_text(text: str, *, redact_unclosed: bool = False) -> str:
-    if redact_unclosed:
-        scrubbed = _load_sibling_scrubber()
-        pre = scrubbed(text) if scrubbed is not None else text
-        return _fallback_scrub_secrets(pre, redact_unclosed=True)
     scrubber = _load_sibling_scrubber()
     if scrubber is not None:
+        if redact_unclosed:
+            try:
+                return scrubber(text, redact_unclosed=True)  # type: ignore[call-arg]
+            except TypeError:
+                return _fallback_scrub_secrets(scrubber(text), redact_unclosed=True)
         return scrubber(text)
-    return _fallback_scrub_secrets(text)
+    return _fallback_scrub_secrets(text, redact_unclosed=redact_unclosed)
 
 
 def parse_slice_range(spec: str) -> tuple[int, int]:

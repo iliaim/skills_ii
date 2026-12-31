@@ -22,10 +22,13 @@ PROTECTED_DIR_PREFIXES: tuple[str, ...] = (
     ".codex-plugin/",
     ".agents/plugins/",
     ".github/workflows/",
+    ".github/actions/",
     ".claude/",
     ".codex/",
+    ".gemini/",
     "skills/chief-of-staff/scripts/",
     ".agents/skills/chief-of-staff/scripts/",
+    "skills/track-work/",
     ".agents/skills/track-work/",
 )
 PROTECTED_PATH_PREFIXES: tuple[str, ...] = (
@@ -38,8 +41,11 @@ PROTECTED_EXACT_PATHS: frozenset[str] = frozenset(
         "hooks.json",
         "plugin.json",
         ".mcp.json",
+        ".github/CODEOWNERS",
         ".gitattributes",
         ".gitmodules",
+        "skills/agent-communication/scripts/run_behavioral_evals.py",
+        ".agents/skills/agent-communication/scripts/run_behavioral_evals.py",
         "skills/agent-session-investigation/scripts/inspect_jsonl.py",
         ".agents/skills/agent-session-investigation/scripts/inspect_jsonl.py",
         "skills/chief-of-staff/assets/briefing-template.html",
@@ -265,6 +271,19 @@ def _read_uncommitted_declarative_config(repo_root: Path) -> dict[str, Any] | No
     if not isinstance(parsed, dict):
         raise GateCheckError("Uncommitted .agents/orchestration.json must contain a JSON object")
     _validate_command_fields(parsed, "orchestration", require_declarative=True)
+    review_cfg = parsed.get("review")
+    if review_cfg is not None and not isinstance(review_cfg, dict):
+        raise GateCheckError("Uncommitted config review section must be a JSON object")
+    if isinstance(review_cfg, dict) and "makerChecker" in review_cfg and review_cfg.get("makerChecker") is not True:
+        raise GateCheckError("Uncommitted config cannot disable review.makerChecker")
+    merge_cfg = parsed.get("merge")
+    if merge_cfg is not None and not isinstance(merge_cfg, dict):
+        raise GateCheckError("Uncommitted config merge section must be a JSON object")
+    if isinstance(merge_cfg, dict):
+        if "matchHeadCommit" in merge_cfg and merge_cfg.get("matchHeadCommit") is not True:
+            raise GateCheckError("Uncommitted config cannot disable merge.matchHeadCommit")
+        if merge_cfg.get("autoMergeEnvFlag") is not None:
+            raise GateCheckError("Uncommitted config cannot set merge.autoMergeEnvFlag")
     return parsed
 
 
@@ -279,6 +298,8 @@ def is_protected_path(rel_path: str) -> bool:
     if norm in ("", "."):
         return False
     norm_lower = norm.lower()
+    if norm_lower == ".gitattributes" or norm_lower.endswith("/.gitattributes"):
+        return True
     if any(norm_lower == p.rstrip("/") or norm_lower.startswith(p) or p.startswith(norm_lower + "/") for p in _PROTECTED_DIR_LOWER):
         return True
     if any(norm_lower.startswith(p) or p.rstrip("/").startswith(norm_lower + "/") for p in _PROTECTED_PATH_LOWER):

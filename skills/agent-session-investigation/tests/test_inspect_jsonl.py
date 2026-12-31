@@ -725,3 +725,35 @@ def test_iter5_double_escaped_pem_long_unclosed_and_non_ascii_budget(tmp_path: P
     assert len(big_sliced["lines"]) == 1
     assert big_sliced["provenance"]["truncated"] is True
     assert len(json.dumps(big_sliced["lines"], sort_keys=True).encode("utf-8")) - 2 <= 4096
+
+
+def test_v104_inspect_slice_utf8_secret_truncation_and_rotation(tmp_path: Path) -> None:
+    secret_tok = "sk-" + ("Z" * 32)
+    f = tmp_path / "mix.jsonl"
+    f.write_text('{"msg": "' + ("é" * 20) + " " + secret_tok + '"}\n', encoding="utf-8")
+    res = inspector.inspect_slice(f, 1, 1, max_output_bytes=80)
+    assert len(res["lines"]) == 1 and res["provenance"]["truncated"] is True
+    assert len(json.dumps(res["lines"], sort_keys=True).encode("utf-8")) - 2 <= 80
+
+    # Non-vacuous secret redaction check: budget fits redacted token before truncation.
+    f_vis = tmp_path / "vis.jsonl"
+    f_vis.write_text('{"msg": "éé ' + secret_tok + '"}\n', encoding="utf-8")
+    res_vis = inspector.inspect_slice(f_vis, 1, 1, max_output_bytes=160)
+    vis_dump = json.dumps(res_vis["lines"])
+    assert secret_tok not in vis_dump and "[REDACTED_API_KEY]" in vis_dump
+
+    # Unclosed v1.0.4 sensitive key (privateKey) redacted even when sibling redact.py is loaded.
+    unclosed_scrub = inspector._scrub_text('{"privateKey": "supersecret_tail_999', redact_unclosed=True)
+    assert "supersecret_tail_999" not in unclosed_scrub and "[REDACTED]" in unclosed_scrub
+
+    # Sequential replacement between calls produces consistent line_range and stable provenance.
+    rotated = tmp_path / "rot.jsonl"
+    rotated.write_text('{"a": 1}\n{"a": 2}\n', encoding="utf-8")
+    res1 = inspector.inspect_slice(rotated, 1, 2)
+    assert res1["provenance"]["line_range"] == [1, 2]
+    assert res1["provenance"]["stable"] is True
+    rotated.write_text('{"a": 99}\n', encoding="utf-8")
+    res2 = inspector.inspect_slice(rotated, 1, 2)
+    assert res2["provenance"]["line_range"] == [1, 1]
+    assert res2["provenance"]["stable"] is True
+    assert len(res2["lines"]) == 1 and res2["lines"][0]["text"] == '{"a": 99}'
