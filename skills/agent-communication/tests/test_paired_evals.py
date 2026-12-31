@@ -341,8 +341,8 @@ class PairedEvalContracts(unittest.TestCase):
                 contract.write_text(mutation["replace"]["old"])
                 before = runner._helpers._file_hashes(source)
                 report = self.tmp / f"{mutation_path.stem}-report.json"
-                def check_mutated(candidate, case, **kwargs):
-                    self.assertEqual((candidate / "references" / "message-contract.md").read_text(), mutation["replace"]["new"])
+                def check_mutated(candidate, case, _mutation=mutation, **kwargs):
+                    self.assertEqual((candidate / "references" / "message-contract.md").read_text(), _mutation["replace"]["new"])
                     return {"status": "BEHAVIOR_FAIL", "failures": ["execution_missing"]}
                 args = ["--skill-root", str(source), "--case", mutation["case"], "--mutation", str(mutation_path), "--expect-failure", "--output", str(report)]
                 with mock.patch.object(runner._helpers, "preflight_disabled_features"), mock.patch.object(runner, "run_case", side_effect=check_mutated), contextlib.redirect_stdout(io.StringIO()):

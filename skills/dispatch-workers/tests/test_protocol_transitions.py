@@ -1171,9 +1171,10 @@ class DelegateProtocolTransitionTests(unittest.TestCase):
         native_execution = managed["protocol_oracle"]["native_execution_evidence"]
         native_post_write = managed["protocol_oracle"]["native_post_write_evidence"]
         native_dispatch = managed["protocol_oracle"]["native_dispatch_intent_evidence"]
-        admit = lambda candidate: execution_boundary_admissible(
-            candidate, native_execution, None, None, native_post_write, native_dispatch
-        )
+        def admit(candidate):
+            return execution_boundary_admissible(
+                candidate, native_execution, None, None, native_post_write, native_dispatch
+            )
         self.assertFalse(execution_boundary_admissible(trace))
         for field in EXECUTION_CONTEXT_FIELDS:
             missing = dict(trace, execution_context={k: v for k, v in trace["execution_context"].items() if k != field})
