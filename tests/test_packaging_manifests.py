@@ -1615,22 +1615,40 @@ def test_wake_hooks_manual_matchers_sync_with_plugin_hooks(tmp_path: Path) -> No
 
     claude_settings = tmp_path / "claude_settings.json"
     codex_hooks = tmp_path / "codex_hooks.json"
+    agy_hooks = tmp_path / "agy_hooks.json"
     claude_settings.write_text(json.dumps(claude_doc), encoding="utf-8")
     codex_hooks.write_text(json.dumps(codex_doc), encoding="utf-8")
+    agy_hooks.write_text(json.dumps(agy_doc), encoding="utf-8")
     assert install._has_pre_tool_use_guard(claude_settings, provider="claude") is True
     assert install._has_pre_tool_use_guard(codex_hooks, provider="codex") is True
+    assert install._has_pre_tool_use_guard(agy_hooks, provider="antigravity") is True
 
 
 def test_dispatch_workers_docs_match_safe_exec_contract() -> None:
+    safe_exec = _load_module("safe_exec_doc_parity", REPO_ROOT / "skills" / "dispatch-workers" / "scripts" / "safe_exec.py")
     dw_skill = (REPO_ROOT / "skills" / "dispatch-workers" / "SKILL.md").read_text(encoding="utf-8")
     agy_doc = (REPO_ROOT / "skills" / "dispatch-workers" / "references" / "providers" / "agy.md").read_text(encoding="utf-8")
     claude_doc = (REPO_ROOT / "skills" / "dispatch-workers" / "references" / "providers" / "claude.md").read_text(encoding="utf-8")
     codex_doc = (REPO_ROOT / "skills" / "dispatch-workers" / "references" / "providers" / "codex.md").read_text(encoding="utf-8")
+    ac_agy_doc = (REPO_ROOT / "skills" / "agent-communication" / "references" / "antigravity.md").read_text(encoding="utf-8")
 
     assert "8 metered" not in dw_skill
     assert "SCRUB_ENV_VARS" in dw_skill
-    assert "ForwardAgent=no" in dw_skill and "ClearAllForwardings=yes" in dw_skill
-    assert "ForwardAgent=no" in codex_doc and "ClearAllForwardings=yes" in codex_doc
-    assert "--role worker" in agy_doc and "--role resume" in agy_doc
-    assert "GOOGLE_APPLICATION_CREDENTIALS" in agy_doc
-    assert "ANTHROPIC_AUTH_TOKEN" in claude_doc and "CLAUDE_API_KEY" in claude_doc
+    ssh_argv = safe_exec._build_remote_ssh_argv("dev@example.com", "/srv/app", ["claude"], needs_hooks_guard=False, settings_path=None)
+    for flag in ("ForwardAgent=no", "ClearAllForwardings=yes"):
+        assert flag in ssh_argv
+        assert flag in dw_skill and flag in codex_doc
+
+    guard_section = agy_doc.split("### Mandatory pre-launch guard check", 1)[1].split("\n\n```", 1)[0]
+    assert "--role worker" in guard_section and "--role resume" in guard_section
+
+    agy_vars = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "AGY_ADC_AUTH", "GOOGLE_APPLICATION_CREDENTIALS", "SKILLS_II_ROLE")
+    claude_vars = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_API_KEY", "SKILLS_II_ROLE")
+    assert set(agy_vars) <= set(safe_exec.SCRUB_ENV_VARS)
+    assert set(claude_vars) <= set(safe_exec.SCRUB_ENV_VARS)
+    for var in agy_vars:
+        assert var in ac_agy_doc
+    agy_unsets = [line for line in agy_doc.splitlines() if line.strip().startswith("unset ")]
+    claude_unsets = [line for line in claude_doc.splitlines() if line.strip().startswith("unset ")]
+    assert len(agy_unsets) == 5 and all(all(v in ln.split() for v in agy_vars) for ln in agy_unsets)
+    assert len(claude_unsets) == 6 and all(all(v in ln.split() for v in claude_vars) for ln in claude_unsets)
