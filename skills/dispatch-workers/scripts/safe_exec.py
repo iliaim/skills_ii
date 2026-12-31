@@ -498,6 +498,48 @@ def _validate_agy_settings(args: argparse.Namespace, ssh_target: str | None) -> 
     return str(settings_abs)
 
 
+def _read_dispatch_brief(args: argparse.Namespace) -> str:
+    """Read and validate dispatch brief text from --brief-file or strict UTF-8 --brief-stdin."""
+    if args.brief_file is not None:
+        brief = _read_regular_nofollow(args.brief_file, "--brief-file")
+    elif args.brief_stdin:
+        try:
+            buf = getattr(sys.stdin, "buffer", None)
+            brief = buf.read().decode("utf-8", errors="strict") if buf is not None else sys.stdin.read()
+        except UnicodeDecodeError as exc:
+            raise SafeExecError(f"Invalid UTF-8 on --brief-stdin: {exc}") from exc
+    else:
+        raise SafeExecError(f"--role {args.role} requires --brief-file or --brief-stdin.")
+    if "\x00" in brief:
+        raise SafeExecError("Refusing NUL byte in brief payload.")
+    return brief
+
+
+def _build_remote_ssh_argv(
+    ssh_target: str,
+    run_cwd: str,
+    inner: list[str],
+    *,
+    needs_hooks_guard: bool,
+    settings_path: str | None,
+) -> list[str]:
+    """Build hardened non-interactive SSH argv with remote env scrubbing and path guards."""
+    unset_cmd = "unset " + " ".join(SCRUB_ENV_VARS)
+    quoted = " ".join(shlex.quote(tok) for tok in inner)
+    hooks_guard = (
+        "[ -d .agents ] && [ ! -L .agents ] && [ -f .agents/hooks.json ] && [ ! -L .agents/hooks.json ] && "
+        if needs_hooks_guard
+        else ""
+    )
+    settings_guard = (
+        f"[ -f {shlex.quote(settings_path)} ] && [ ! -L {shlex.quote(settings_path)} ] && "
+        if settings_path is not None
+        else ""
+    )
+    remote = f"{unset_cmd} && cd -- {shlex.quote(run_cwd)} && {hooks_guard}{settings_guard}{quoted}"
+    return ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "--", ssh_target, remote]
+
+
 def _run_dispatch(args: argparse.Namespace) -> int:
     _assert_not_chief()
     if args.profile == "R1-curated":
@@ -523,22 +565,11 @@ def _run_dispatch(args: argparse.Namespace) -> int:
         remote=(ssh_target is not None),
     )
     settings_path = _validate_agy_settings(args, ssh_target)
-    if args.brief_file is not None:
-        brief = _read_regular_nofollow(args.brief_file, "--brief-file")
-    elif args.brief_stdin:
-        try:
-            buf = getattr(sys.stdin, "buffer", None)
-            brief = buf.read().decode("utf-8", errors="strict") if buf is not None else sys.stdin.read()
-        except UnicodeDecodeError as exc:
-            raise SafeExecError(f"Invalid UTF-8 on --brief-stdin: {exc}") from exc
-    else:
-        raise SafeExecError(f"--role {args.role} requires --brief-file or --brief-stdin.")
-
-    if "\x00" in brief:
-        raise SafeExecError("Refusing NUL byte in brief payload.")
+    brief = _read_dispatch_brief(args)
+    needs_hooks_guard = args.provider == "agy" and args.role in ("worker", "resume")
 
     def _exec_with_cwd(run_cwd: str) -> int:
-        if ssh_target is None and args.provider == "agy" and args.role in ("worker", "resume"):
+        if ssh_target is None and needs_hooks_guard:
             hooks_raw = _read_regular_nofollow(Path(run_cwd) / ".agents" / "hooks.json", ".agents/hooks.json")
             try:
                 if not isinstance(json.loads(hooks_raw), dict):
@@ -552,20 +583,9 @@ def _run_dispatch(args: argparse.Namespace) -> int:
         if settings_path is not None:
             inner = [inner[0], "--settings", settings_path, *inner[1:]]
         if ssh_target is not None:
-            unset_cmd = "unset " + " ".join(SCRUB_ENV_VARS)
-            quoted = " ".join(shlex.quote(tok) for tok in inner)
-            hooks_guard = (
-                "[ -d .agents ] && [ ! -L .agents ] && [ -f .agents/hooks.json ] && [ ! -L .agents/hooks.json ] && "
-                if (args.provider == "agy" and args.role in ("worker", "resume"))
-                else ""
+            argv = _build_remote_ssh_argv(
+                ssh_target, run_cwd, inner, needs_hooks_guard=needs_hooks_guard, settings_path=settings_path
             )
-            settings_guard = (
-                f"[ -f {shlex.quote(settings_path)} ] && [ ! -L {shlex.quote(settings_path)} ] && "
-                if settings_path is not None
-                else ""
-            )
-            remote = f"{unset_cmd} && cd -- {shlex.quote(run_cwd)} && {hooks_guard}{settings_guard}{quoted}"
-            argv = ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "--", ssh_target, remote]
             proc_cwd = None
         else:
             argv, proc_cwd = inner, run_cwd

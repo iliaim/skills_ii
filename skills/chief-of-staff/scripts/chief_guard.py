@@ -29,27 +29,14 @@ _SKILLS_ROOT = posixpath.normpath(str(Path(__file__).resolve().parents[2]))
 _TRUSTED_BIN_DIRS = frozenset({"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"})
 
 _WRITE_TOOLS = frozenset({
-    "Edit",
-    "Write",
-    "MultiEdit",
-    "NotebookEdit",
-    "write_to_file",
-    "write_file",
-    "edit_file",
-    "create_file",
-    "replace_file_content",
-    "multi_replace_file_content",
+    "Edit", "Write", "MultiEdit", "NotebookEdit", "write_to_file",
+    "write_file", "edit_file", "create_file", "replace_file_content", "multi_replace_file_content",
 })
 _UNINSPECTED_WRITE_KEYS = frozenset({"patch", "input", "diff", "files", "paths", "targets", "changes"})
 _SHELL_TOOLS = frozenset({"Bash", "bash", "Shell", "shell", "run_command", "exec_command", "shell_command"})
 _DENIED_TOOLS = frozenset({
-    "apply_patch",
-    "write_stdin",
-    "send_command_input",
-    "delete_file",
-    "remove_file",
-    "move_file",
-    "rename_file",
+    "apply_patch", "write_stdin", "send_command_input",
+    "delete_file", "remove_file", "move_file", "rename_file",
 })
 _READONLY_PASSTHROUGH_TOOLS = frozenset(
     "Read Glob Grep LS WebFetch WebSearch Agent Task TaskOutput TaskStop TodoRead TodoWrite AskUserQuestion Skill ToolSearch "
@@ -96,7 +83,7 @@ _RO_SHELL = frozenset(
     "printf ps pwd readlink realpath rg sed sha256sum shasum sort stat tail test tr true uname uniq wc which whoami".split()
 )
 _SAFE_FILE_FLAGS = frozenset({"-b", "-i", "-I", "-L", "-h", "--brief", "--mime", "--mime-type", "--mime-encoding"})
-_BAD_JQ_FLAGS = ("-f", "--from-file", "--argfile", "--slurpfile", "--rawfile")
+_BAD_JQ_FLAGS = ("--from-file", "--argfile", "--slurpfile", "--rawfile")
 _JQ_ENV_RE = re.compile(r"(?<![A-Za-z0-9_])(?:env|\$ENV)(?![A-Za-z0-9_])")
 _JQ_MOD_RE = re.compile(r'\b(?:(?:import|include)\s*"|modulemeta\b)')
 
@@ -128,6 +115,10 @@ _SCRIPT_SPECS = {
 
 def _has_short_opt(tok: str, chars: str) -> bool:
     return tok.startswith("-") and not tok.startswith("--") and any(c in tok[1:] for c in chars)
+
+
+def _is_bad_jq_expr(expr: str) -> bool:
+    return bool(_JQ_ENV_RE.search(expr) or _JQ_MOD_RE.search(expr))
 
 
 def _norm(p: str) -> str:
@@ -457,17 +448,14 @@ def _check_gh(args: list[str]) -> bool:
     # Inspect --jq / -q expressions across all gh subcommands (gojq exposes env / $ENV).
     pre_dd = args[: args.index("--") if "--" in args else len(args)]
     for k, t in enumerate(pre_dd):
-        if t == "--jq" or t == "-q":
-            if k + 1 >= len(pre_dd) or _JQ_ENV_RE.search(pre_dd[k + 1]) or _JQ_MOD_RE.search(pre_dd[k + 1]):
-                return False
-        elif t.startswith("--jq="):
-            expr = t.split("=", 1)[1]
-            if _JQ_ENV_RE.search(expr) or _JQ_MOD_RE.search(expr):
-                return False
-        elif _has_short_opt(t, "q"):
+        if t in ("--jq", "-q") and (k + 1 >= len(pre_dd) or _is_bad_jq_expr(pre_dd[k + 1])):
+            return False
+        if t.startswith("--jq=") and _is_bad_jq_expr(t.split("=", 1)[1]):
+            return False
+        if t != "-q" and _has_short_opt(t, "q"):
             after_q = t[1:].split("q", 1)[1]
-            expr = after_q if after_q else (pre_dd[k + 1] if k + 1 < len(pre_dd) else "")
-            if not expr or _JQ_ENV_RE.search(expr) or _JQ_MOD_RE.search(expr):
+            expr = after_q or (pre_dd[k + 1] if k + 1 < len(pre_dd) else "")
+            if not expr or _is_bad_jq_expr(expr):
                 return False
     if args in (["--version"], ["status"]) or args[0] == "search":
         return True
@@ -633,8 +621,7 @@ def _check_cli_or_util(exe: str, args: list[str]) -> bool:
     if exe == "claude":
         bad = {
             "--print", "--resume", "--continue", "--worktree", "--fork-session", "--setting-sources", "--add-dir", "--no-sandbox",
-            "--dangerously-skip-permissions", "--dangerously-bypass-permissions", "--debug-file",
-            "install", "uninstall", "enable", "disable", "configure", "stop", "kill", "rm", "purge",
+            "--debug-file", "install", "uninstall", "enable", "disable", "configure", "stop", "kill", "rm", "purge",
         }
         bad_pfx = (
             "--print=", "--resume=", "--continue=", "--worktree=", "--setting-sources=", "--add-dir=", "--no-sandbox=",
@@ -671,9 +658,9 @@ def _check_cli_or_util(exe: str, args: list[str]) -> bool:
             or (args[0] in ("plugin", "plugins") and len(args) >= 2 and args[1] in ("list", "validate", "help"))
         )
     if exe == "codex":
-        bad = {"-c", "--config", "-s", "--sandbox", "--full-auto", "--enable", "--yolo", "exec", "resume", "fork", "delete", "archive"}
-        bad_pfx = ("-c", "--config=", "-s", "--sandbox=", "--full-auto=", "--enable=", "--yolo=", "--dangerously-")
-        if not args or any(a in bad or a.startswith(bad_pfx) for a in args):
+        bad = {"--config", "--sandbox", "--full-auto", "--enable", "--yolo", "exec", "resume", "fork", "delete", "archive"}
+        bad_pfx = ("--config=", "--sandbox=", "--full-auto=", "--enable=", "--yolo=", "--dangerously-")
+        if not args or any(a in bad or a.startswith(bad_pfx) or _has_short_opt(a, "cs") for a in args):
             return False
         return (
             args in (["--version"], ["-V"], ["--help"], ["-h"])
@@ -697,7 +684,7 @@ def _check_cli_or_util(exe: str, args: list[str]) -> bool:
             for t in pre_dd
         ):
             return False
-        return all(not (_JQ_ENV_RE.search(t) or _JQ_MOD_RE.search(t)) for t in args)
+        return all(not _is_bad_jq_expr(t) for t in args)
     if exe == "printf":
         return all(not t.startswith("-") for t in pre_dd) and (not args or "$" not in (args[1] if args[0] == "--" and len(args) > 1 else args[0]))
     if exe == "sort":

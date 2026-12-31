@@ -1482,40 +1482,16 @@ def _collect_repo_briefing_items(
     return repo_node
 
 
-def collect_briefing(
-    repo_roots: Sequence[Path] | None = None,
+def _run_parallel_probes(
+    roots: Sequence[Path],
+    fleet_cfg: Mapping[str, Any],
+    jpath: Path,
+    deadline: float,
+    source_env: Mapping[str, str],
     *,
-    fleet_config_path: Path | None = None,
-    journal_path: Path | None = None,
-    cache_path: Path | None = None,
-    env: Mapping[str, str] | None = None,
-    global_timeout: float = GLOBAL_TIMEOUT_SECONDS,
-    min_stale_report_budget: float = STALE_REPORT_MIN_REMAINING_SECONDS,
-) -> dict[str, Any]:
-    """Collect parallel bounded git, tracker, native CLI, and journal briefing state."""
-    source_env = os.environ if env is None else env
-    roots = [Path.cwd()] if not repo_roots else [Path(r) for r in repo_roots]
-    fleet_path = _expand_path_checked(default_fleet_config_path(source_env) if fleet_config_path is None else fleet_config_path, "fleet.json", env=source_env)
-    jpath = _expand_path_checked(default_journal_path(source_env) if journal_path is None else journal_path, "journal", env=source_env)
-    cpath = _expand_path_checked(default_cache_path(source_env) if cache_path is None else cache_path, "cache", env=source_env)
-
-    fleet_cfg: dict[str, Any] = {}
-    fleet_error: str | None = None
-    try:
-        loaded_fleet = _load_json_regular(fleet_path, "fleet.json", missing_ok=True, env=source_env)
-        if isinstance(loaded_fleet, dict):
-            fleet_cfg = loaded_fleet
-    except (ValueError, OSError, json.JSONDecodeError) as exc:
-        fleet_cfg = {}
-        fleet_error = _REDACT.scrub_secrets(str(exc))[:300]
-
-    prior_cache = _load_prior_cache(cpath, env=source_env)
-    prior_repos = prior_cache.get("repos") if isinstance(prior_cache.get("repos"), dict) else {}
-    prior_providers = prior_cache.get("providers") if isinstance(prior_cache.get("providers"), dict) else {}
-
-    t0 = time.monotonic()
-    deadline = t0 + max(0.05, global_timeout)
-
+    min_stale_report_budget: float,
+) -> tuple[dict[str, Any], dict[int, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Run bounded parallel journal, repo, and native provider probes until deadline."""
     providers_cfg = fleet_cfg.get("providers") if isinstance(fleet_cfg.get("providers"), dict) else {}
     max_workers = max(4, len(roots) + len(providers_cfg) + 2)
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
@@ -1600,6 +1576,90 @@ def collect_briefing(
                 val["provider"] = ident
             providers_out[ident] = val
 
+    return journal_info, repos_by_idx, providers_out
+
+
+def _collect_journal_briefing_items(
+    journal_info: Mapping[str, Any],
+    blocked_items: list[dict[str, Any]],
+    in_flight: list[dict[str, Any]],
+    tree_children: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Populate blocked waits, session-pointer nodes, and rate-limit records from journal state."""
+    for wait in journal_info.get("waits", []) or []:
+        blocked_items.append(
+            {
+                "repo": wait.get("repo", ""),
+                "issue": wait.get("issue"),
+                "title": f"Waiting on {wait.get('who', 'external')}: {wait.get('ends_when', '')}",
+            }
+        )
+    sp_nodes: list[dict[str, Any]] = []
+    for sp in journal_info.get("sessionPointers", []) or []:
+        sp_title = f"{sp.get('role', 'worker')} {sp.get('provider', '')}:{sp.get('session_id', '')} ({sp.get('host', 'local')})"
+        in_flight.append({"repo": sp.get("repo", ""), "issue": sp.get("issue"), "title": sp_title})
+        sp_nodes.append(
+            {
+                "name": sp_title,
+                "role": str(sp.get("role", "worker")),
+                "status": str(sp.get("status", "running")),
+                "provider": str(sp.get("provider", "")),
+            }
+        )
+    if sp_nodes:
+        tree_children.append({"name": "Session Pointers", "role": "sessions", "status": "active", "children": sp_nodes})
+    return [
+        {
+            "provider": rl.get("provider", "provider"),
+            "statusCode": rl.get("status_code", 429),
+            "backoffUntil": rl.get("backoff_until", "n/a"),
+        }
+        for rl in (journal_info.get("rateLimits", []) or [])
+    ]
+
+
+def collect_briefing(
+    repo_roots: Sequence[Path] | None = None,
+    *,
+    fleet_config_path: Path | None = None,
+    journal_path: Path | None = None,
+    cache_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    global_timeout: float = GLOBAL_TIMEOUT_SECONDS,
+    min_stale_report_budget: float = STALE_REPORT_MIN_REMAINING_SECONDS,
+) -> dict[str, Any]:
+    """Collect parallel bounded git, tracker, native CLI, and journal briefing state."""
+    source_env = os.environ if env is None else env
+    roots = [Path.cwd()] if not repo_roots else [Path(r) for r in repo_roots]
+    fleet_path = _expand_path_checked(default_fleet_config_path(source_env) if fleet_config_path is None else fleet_config_path, "fleet.json", env=source_env)
+    jpath = _expand_path_checked(default_journal_path(source_env) if journal_path is None else journal_path, "journal", env=source_env)
+    cpath = _expand_path_checked(default_cache_path(source_env) if cache_path is None else cache_path, "cache", env=source_env)
+
+    fleet_cfg: dict[str, Any] = {}
+    fleet_error: str | None = None
+    try:
+        loaded_fleet = _load_json_regular(fleet_path, "fleet.json", missing_ok=True, env=source_env)
+        if isinstance(loaded_fleet, dict):
+            fleet_cfg = loaded_fleet
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        fleet_cfg = {}
+        fleet_error = _REDACT.scrub_secrets(str(exc))[:300]
+
+    prior_cache = _load_prior_cache(cpath, env=source_env)
+    prior_repos = prior_cache.get("repos") if isinstance(prior_cache.get("repos"), dict) else {}
+    prior_providers = prior_cache.get("providers") if isinstance(prior_cache.get("providers"), dict) else {}
+
+    t0 = time.monotonic()
+    deadline = t0 + max(0.05, global_timeout)
+    journal_info, repos_by_idx, providers_out = _run_parallel_probes(
+        roots,
+        fleet_cfg,
+        jpath,
+        deadline,
+        source_env,
+        min_stale_report_budget=min_stale_report_budget,
+    )
+
     repos_list, new_cache_repos, new_cache_providers, any_stale, any_partial = _merge_cached_results(
         repos_by_idx, providers_out, prior_repos, prior_providers
     )
@@ -1624,48 +1684,18 @@ def collect_briefing(
         _collect_repo_briefing_items(repo_entry, attention, decisions_needed, blocked_items, in_flight)
         for repo_entry in repos_list
     ]
+    rate_limits = _collect_journal_briefing_items(journal_info, blocked_items, in_flight, tree_children)
 
-    for wait in journal_info.get("waits", []) or []:
-        blocked_items.append(
-            {
-                "repo": wait.get("repo", ""),
-                "issue": wait.get("issue"),
-                "title": f"Waiting on {wait.get('who', 'external')}: {wait.get('ends_when', '')}",
-            }
-        )
-    sp_nodes: list[dict[str, Any]] = []
-    for sp in journal_info.get("sessionPointers", []) or []:
-        sp_title = f"{sp.get('role', 'worker')} {sp.get('provider', '')}:{sp.get('session_id', '')} ({sp.get('host', 'local')})"
-        in_flight.append({"repo": sp.get("repo", ""), "issue": sp.get("issue"), "title": sp_title})
-        sp_nodes.append(
-            {
-                "name": sp_title,
-                "role": str(sp.get("role", "worker")),
-                "status": str(sp.get("status", "running")),
-                "provider": str(sp.get("provider", "")),
-            }
-        )
-    if sp_nodes:
-        tree_children.append({"name": "Session Pointers", "role": "sessions", "status": "active", "children": sp_nodes})
-    rate_limits: list[dict[str, Any]] = []
-    for rl in journal_info.get("rateLimits", []) or []:
-        rate_limits.append(
-            {
-                "provider": rl.get("provider", "provider"),
-                "statusCode": rl.get("status_code", 429),
-                "backoffUntil": rl.get("backoff_until", "n/a"),
-            }
-        )
-
-    quotas: dict[str, dict[str, Any]] = {}
-    for pname, pinfo in providers_out.items():
-        quotas[pname] = {
+    quotas: dict[str, dict[str, Any]] = {
+        pname: {
             "status": pinfo.get("status", "unknown"),
             "cap": pinfo.get("cap"),
             "summary": pinfo.get("summary") or pinfo.get("status", "unknown"),
             "detail": pinfo.get("error") or pinfo.get("lastError") or "",
             "stale": bool(pinfo.get("stale", False)),
         }
+        for pname, pinfo in providers_out.items()
+    }
 
     state: dict[str, Any] = {
         "generatedAt": _utc_now(),
