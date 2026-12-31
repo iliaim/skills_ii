@@ -1135,6 +1135,21 @@ def test_v104_briefing_error_surfacing_github_items_and_html_cards(
         html_out = board.render_html(state_ok)
         assert "Blocked / Red" in html_out and "In Flight" in html_out
         assert "'unsafe-inline'" not in html_out
+
+        # Journal timeout preserves default schema keys alongside status/timed_out.
+        def slow_journal(_jpath):
+            time.sleep(0.5)
+            return {"status": "ok", "mode": "unattended"}
+
+        monkeypatch.setattr(board, "_probe_journal", slow_journal)
+        monkeypatch.setattr(board, "_probe_repo", lambda *_a, **_kw: {"repoRoot": str(repo_a), "name": "repo_a", "git": {"status": "ok"}, "tracker": {"status": "ok", "mode": "none"}})
+        j_info, _, _ = board._run_parallel_probes(
+            [repo_a], {}, tmp_path / "journal.jsonl", time.monotonic() + 0.05, env, min_stale_report_budget=0.01
+        )
+        assert j_info["status"] == "timed_out" and j_info["timed_out"] is True
+        assert j_info["mode"] == "attended"
+        for key in ("decisions", "waits", "sessionPointers", "rateLimits", "relaunches"):
+            assert j_info[key] == []
     finally:
         import shutil as _shutil
         _shutil.rmtree(nt_base, ignore_errors=True)

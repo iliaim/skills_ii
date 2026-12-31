@@ -584,9 +584,12 @@ def main(argv: list[str] | None = None) -> int:
             fleet_config_path=args.fleet_config,
         )
         # Publish local status flags without invoking binaries or exposing configuration.
-        orch_cfg = summary.get("orchestration") if isinstance(summary.get("orchestration"), dict) else {}
-        tracker_cfg = orch_cfg.get("tracker") if isinstance(orch_cfg.get("tracker"), dict) else {}
-        tw_cfg = summary["fleet"].get("trackWork") if isinstance(summary["fleet"].get("trackWork"), dict) else {}
+        raw_orch = summary.get("orchestration")
+        orch_cfg = raw_orch if isinstance(raw_orch, dict) else {}
+        raw_tracker = orch_cfg.get("tracker")
+        tracker_cfg = raw_tracker if isinstance(raw_tracker, dict) else {}
+        raw_tw = summary["fleet"].get("trackWork")
+        tw_cfg = raw_tw if isinstance(raw_tw, dict) else {}
         overlay_path = Path(summary["repoConfigPath"]).parent / "orchestration-overlay.md"
         public_summary: dict[str, Any] = {
             "status": summary["status"],

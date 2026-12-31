@@ -958,7 +958,8 @@ def _probe_repo(
         return result
 
     orch_kind, orch_warning = _detect_repo_tracker_kind(repo_path, env)
-    tw_cfg = fleet_cfg.get("trackWork") if isinstance(fleet_cfg.get("trackWork"), dict) else {}
+    raw_tw = fleet_cfg.get("trackWork")
+    tw_cfg = raw_tw if isinstance(raw_tw, dict) else {}
     tw_scripts: tuple[Path, Path, Path] | None = None
     tw_validation_error: str | None = None
     if orch_kind == "track-work" and tw_cfg.get("installed") is True and tw_cfg.get("skillDir"):
@@ -1231,7 +1232,8 @@ def _collect_track_work_items(
         title = str(row.get("title", ""))
         raw_labels = row.get("labels")
         labels = [str(lb).strip().lower() for lb in raw_labels] if isinstance(raw_labels, list) else []
-        elig = row.get("eligibility") if isinstance(row.get("eligibility"), dict) else {}
+        raw_elig = row.get("eligibility")
+        elig = raw_elig if isinstance(raw_elig, dict) else {}
         raw_reasons = elig.get("reasons")
         reasons = raw_reasons if isinstance(raw_reasons, list) else []
         reason_strs = [str(r).strip().lower() for r in reasons]
@@ -1259,7 +1261,8 @@ def _collect_track_work_items(
         c_num = cl.get("number")
         c_title = str(cl.get("title", ""))
         c_state = str(cl.get("state", "live")).strip().lower()
-        cl_fields = cl.get("fields") if isinstance(cl.get("fields"), dict) else {}
+        raw_fields = cl.get("fields")
+        cl_fields = raw_fields if isinstance(raw_fields, dict) else {}
         in_flight.append(
             {
                 "repo": label,
@@ -1327,7 +1330,8 @@ def _collect_github_items(
     blocked_items: list[dict[str, Any]],
     in_flight: list[dict[str, Any]],
 ) -> None:
-    issues = tracker.get("issues") if isinstance(tracker.get("issues"), list) else []
+    raw_issues = tracker.get("issues")
+    issues = raw_issues if isinstance(raw_issues, list) else []
     for iss in issues:
         if not isinstance(iss, dict):
             continue
@@ -1347,7 +1351,8 @@ def _collect_github_items(
             decisions_needed.append({"repo": label, "issue": num, "title": title, "stale": is_stale_repo})
             attention.append({"title": f"[{label}#{num}] {title}", "severity": "high", "stale": is_stale_repo})
 
-    prs = tracker.get("prs") if isinstance(tracker.get("prs"), list) else []
+    raw_prs = tracker.get("prs")
+    prs = raw_prs if isinstance(raw_prs, list) else []
     for pr in prs:
         if not isinstance(pr, dict):
             continue
@@ -1390,8 +1395,10 @@ def _collect_repo_briefing_items(
 ) -> dict[str, Any]:
     label = repo_entry.get("repoSlug") or repo_entry.get("name") or "repo"
     is_stale_repo = repo_entry.get("stale") is True
-    git_info = repo_entry.get("git") if isinstance(repo_entry.get("git"), dict) else {}
-    tracker = repo_entry.get("tracker") if isinstance(repo_entry.get("tracker"), dict) else {}
+    raw_git = repo_entry.get("git")
+    git_info = raw_git if isinstance(raw_git, dict) else {}
+    raw_tracker = repo_entry.get("tracker")
+    tracker = raw_tracker if isinstance(raw_tracker, dict) else {}
     t_mode = tracker.get("mode", "none")
 
     if is_stale_repo:
@@ -1484,7 +1491,7 @@ def _collect_repo_briefing_items(
 
 def _run_parallel_probes(
     roots: Sequence[Path],
-    fleet_cfg: Mapping[str, Any],
+    fleet_cfg: dict[str, Any],
     jpath: Path,
     deadline: float,
     source_env: Mapping[str, str],
@@ -1492,7 +1499,8 @@ def _run_parallel_probes(
     min_stale_report_budget: float,
 ) -> tuple[dict[str, Any], dict[int, dict[str, Any]], dict[str, dict[str, Any]]]:
     """Run bounded parallel journal, repo, and native provider probes until deadline."""
-    providers_cfg = fleet_cfg.get("providers") if isinstance(fleet_cfg.get("providers"), dict) else {}
+    raw_providers_cfg = fleet_cfg.get("providers")
+    providers_cfg = raw_providers_cfg if isinstance(raw_providers_cfg, dict) else {}
     max_workers = max(4, len(roots) + len(providers_cfg) + 2)
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
     futures: dict[concurrent.futures.Future[Any], tuple[str, str]] = {}
@@ -1558,7 +1566,8 @@ def _run_parallel_probes(
             val = {"status": "timed_out", "timed_out": True}
 
         if kind == "journal":
-            journal_info = val
+            if isinstance(val, dict):
+                journal_info = {**journal_info, **val}
         elif kind == "repo":
             idx_str, repo_key = ident.split(":", 1)
             idx = int(idx_str)
@@ -1646,8 +1655,10 @@ def collect_briefing(
         fleet_error = _REDACT.scrub_secrets(str(exc))[:300]
 
     prior_cache = _load_prior_cache(cpath, env=source_env)
-    prior_repos = prior_cache.get("repos") if isinstance(prior_cache.get("repos"), dict) else {}
-    prior_providers = prior_cache.get("providers") if isinstance(prior_cache.get("providers"), dict) else {}
+    raw_prior_repos = prior_cache.get("repos")
+    prior_repos = raw_prior_repos if isinstance(raw_prior_repos, dict) else {}
+    raw_prior_providers = prior_cache.get("providers")
+    prior_providers = raw_prior_providers if isinstance(raw_prior_providers, dict) else {}
 
     t0 = time.monotonic()
     deadline = t0 + max(0.05, global_timeout)
@@ -1894,7 +1905,8 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.write(render_markdown(state))
         else:
             state = _load_json_regular(args.state_json, "--state-json") if args.state_json is not None else {}
-            assert state is not None
+            if state is None:
+                raise ValueError("Missing briefing state payload.")
             write_snapshot(args.snapshot, state)
     except (ValueError, OSError, json.JSONDecodeError) as exc:
         sys.stderr.write(f"Error: {exc}\n")

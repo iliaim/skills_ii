@@ -12,7 +12,7 @@ import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence, TypeGuard
 
 try:
     import tomllib
@@ -175,7 +175,7 @@ def default_provider_dirs(env: dict[str, str] | None = None) -> dict[str, Path]:
     }
 
 
-def build_targets(repo_root: Path, providers: list[str], dirs: dict[str, Path]) -> list[TargetSpec]:
+def build_targets(repo_root: Path, providers: Sequence[str], dirs: dict[str, Path]) -> list[TargetSpec]:
     """Build ordered target specifications for the selected providers."""
     skills = discover_skills(repo_root)
     targets: list[TargetSpec] = []
@@ -469,7 +469,7 @@ def _load_toml_safe(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _is_skills_ii_plugin_id(value: Any) -> bool:
+def _is_skills_ii_plugin_id(value: Any) -> TypeGuard[str]:
     if not isinstance(value, str):
         return False
     normalized = value.strip()
@@ -865,7 +865,7 @@ def _run_manifest_sync_check(repo_root: Path) -> tuple[str, DoctorFinding | None
 
 def _doctor_check_installed_targets(
     repo_root: Path,
-    providers: list[str],
+    providers: Sequence[str],
     dirs: dict[str, Path],
     canonical_names: list[str],
     findings: list[DoctorFinding],
@@ -943,7 +943,7 @@ def _doctor_check_installed_targets(
 
 
 def _doctor_check_duplicates_and_legacy(
-    providers: list[str],
+    providers: Sequence[str],
     dirs: dict[str, Path],
     installed_by_root: dict[str, dict[str, Path]],
     agy_standalone_dir: Path | None,
@@ -1073,7 +1073,7 @@ def _check_native_provider_hooks(
 
 def _doctor_check_guard_hooks(
     repo_root: Path,
-    providers: list[str],
+    providers: Sequence[str],
     dirs: dict[str, Path],
     installed_by_root: dict[str, dict[str, Path]],
     source_env: Mapping[str, str],
@@ -1210,7 +1210,7 @@ def _provider_inventory_label(
 
 def run_doctor(
     repo_root: Path,
-    providers: list[str],
+    providers: Sequence[str],
     dirs: dict[str, Path],
     *,
     env: dict[str, str] | None = None,

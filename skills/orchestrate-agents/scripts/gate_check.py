@@ -15,7 +15,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 PROTECTED_DIR_PREFIXES: tuple[str, ...] = (
     ".claude-plugin/",
@@ -80,7 +80,7 @@ class GateCheckError(ValueError):
     """Fail-closed validation or git error resulting in exit code 2."""
 
 
-def _is_strict_int(value: Any) -> bool:
+def _is_strict_int(value: Any) -> TypeGuard[int]:
     return type(value) is int
 
 
@@ -164,6 +164,8 @@ def _validate_repo_root(repo_root: Path) -> Path:
 
 
 _GIT_SCRUB_ENV_VARS: tuple[str, ...] = (
+    "NODE_OPTIONS", "NODE_PATH", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE",
+    "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "BASH_ENV", "ENV", "GIT_SSH_COMMAND",
     "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_EXTERNAL_DIFF",
     "GIT_EXEC_PATH", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -447,8 +449,8 @@ def check_config(
     return result
 
 
-def evaluate_convergence(payload: Any) -> dict[str, Any]:
-    """Deterministically evaluate maker-checker monotonic convergence."""
+def _parse_convergence_rounds(payload: Any) -> tuple[int, list[dict[str, int]]]:
+    """Validate convergence payload round limits and sequential integer round records."""
     if not isinstance(payload, dict):
         raise GateCheckError("Convergence input must be a JSON object")
 
@@ -456,19 +458,21 @@ def evaluate_convergence(payload: Any) -> dict[str, Any]:
     if not isinstance(rounds, list) or len(rounds) == 0:
         raise GateCheckError("'rounds' must be a non-empty list")
 
-    has_total = "maxTotalRounds" in payload
-    has_repair = "maxRepairRounds" in payload
-    if has_total:
-        max_total = payload["maxTotalRounds"]
-        if not _is_strict_int(max_total) or max_total < 1:
+    max_total: int | None = None
+    max_repair: int | None = None
+    if "maxTotalRounds" in payload:
+        raw_total = payload["maxTotalRounds"]
+        if not _is_strict_int(raw_total) or raw_total < 1:
             raise GateCheckError("'maxTotalRounds' must be an integer >= 1")
-    if has_repair:
-        max_repair = payload["maxRepairRounds"]
-        if not _is_strict_int(max_repair) or max_repair < 1:
+        max_total = raw_total
+    if "maxRepairRounds" in payload:
+        raw_repair = payload["maxRepairRounds"]
+        if not _is_strict_int(raw_repair) or raw_repair < 1:
             raise GateCheckError("'maxRepairRounds' must be an integer >= 1")
-    if has_total:
+        max_repair = raw_repair
+    if max_total is not None:
         max_total_rounds = max_total
-    elif has_repair:
+    elif max_repair is not None:
         max_total_rounds = max_repair
     else:
         max_total_rounds = 5
@@ -491,13 +495,14 @@ def evaluate_convergence(payload: Any) -> dict[str, Any]:
                 )
             rec[field] = val
         validated_rounds.append(rec)
+    return max_total_rounds, validated_rounds
 
+
+def evaluate_convergence(payload: Any) -> dict[str, Any]:
+    """Deterministically evaluate maker-checker monotonic convergence."""
+    max_total_rounds, validated_rounds = _parse_convergence_rounds(payload)
     curr = validated_rounds[-1]
     k = curr["round"]
-    b_k = curr["blockingCount"]
-    r_k = curr["regressedCount"]
-    o_k = curr["newOutOfScopeBlockingCount"]
-    f_k = curr["failingTestsCount"]
 
     if k > max_total_rounds:
         return {

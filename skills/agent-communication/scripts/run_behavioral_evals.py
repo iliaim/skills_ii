@@ -21,9 +21,10 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _default_codex() -> str:
+    which_codex = shutil.which("codex")
     candidates = [
         Path("/Applications/ChatGPT.app/Contents/Resources/codex"),
-        Path(shutil.which("codex")) if shutil.which("codex") else None,
+        Path(which_codex) if which_codex else None,
         Path("/opt/homebrew/bin/codex"),
     ]
     for candidate in candidates:
@@ -1271,9 +1272,9 @@ def main(argv: list[str] | None = None) -> int:
             "harness_errors": harness_errors,
         }
         if args.expect_failure:
-            mutated_runs = [item for item in report["runs"] if mutation and item["eval_id"] == mutation["eval_id"] and item["status"] != "HARNESS_ERROR"]
-            other_runs = [item for item in report["runs"] if (not mutation or item["eval_id"] != mutation["eval_id"]) and item["status"] != "HARNESS_ERROR"]
-            expected = bool(mutation and mutated_runs) and all(
+            mutated_runs = [item for item in report["runs"] if mutation is not None and item["eval_id"] == mutation["eval_id"] and item["status"] != "HARNESS_ERROR"]
+            other_runs = [item for item in report["runs"] if (mutation is None or item["eval_id"] != mutation["eval_id"]) and item["status"] != "HARNESS_ERROR"]
+            expected = mutation is not None and bool(mutated_runs) and all(
                 item["status"] == "BEHAVIOR_FAIL"
                 and any(mutation["expected_violation"] in failure for failure in item["failures"])
                 for item in mutated_runs

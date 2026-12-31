@@ -18,7 +18,7 @@ import stat
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO, Callable, cast
 
 DEFAULT_MAX_RECORDS = 10_000
 DEFAULT_MAX_LINE_BYTES = 1_000_000
@@ -224,7 +224,7 @@ def _load_sibling_scrubber() -> Callable[..., str] | None:
             return None
         existing = sys.modules.get("chief_of_staff_redact")
         if existing is not None and callable(getattr(existing, "scrub_secrets", None)):
-            return existing.scrub_secrets
+            return cast(Callable[..., str], existing.scrub_secrets)
         spec = importlib.util.spec_from_file_location("chief_of_staff_redact", candidate)
         if spec is None or spec.loader is None:
             return None
@@ -232,7 +232,7 @@ def _load_sibling_scrubber() -> Callable[..., str] | None:
         sys.modules["chief_of_staff_redact"] = mod
         spec.loader.exec_module(mod)
         fn = getattr(mod, "scrub_secrets", None)
-        return fn if callable(fn) else None
+        return cast(Callable[..., str], fn) if callable(fn) else None
     except Exception:
         return None
 
@@ -399,6 +399,117 @@ def _agy_turn_state(obj: dict[str, Any], current: str) -> str:
     return current
 
 
+def _validate_common_limits(max_records: int, max_line_bytes: int, max_total_bytes: int) -> None:
+    if any(type(v) is not int or v <= 0 for v in (max_records, max_line_bytes, max_total_bytes)):
+        raise ValueError("limits must be positive finite integers")
+    if max_records > MAX_ALLOWED_RECORDS or max_line_bytes > MAX_ALLOWED_LINE_BYTES or max_total_bytes > MAX_ALLOWED_TOTAL_BYTES:
+        raise ValueError("limits exceed maximum allowed caps")
+
+
+def _read_bounded_physical_line(
+    handle: BinaryIO,
+    max_line_bytes: int,
+    bytes_scanned: int,
+    budget: int,
+) -> tuple[bytes, int, bool, bool]:
+    """Read one bounded physical line and drain any oversized remainder within budget."""
+    raw = handle.readline(min(max_line_bytes + 1, budget - bytes_scanned))
+    if not raw:
+        return b"", 0, False, False
+    added = len(raw)
+    line_over = len(raw) > max_line_bytes
+    newline_seen = raw.endswith(b"\n")
+    # If the bounded read stopped before newline, drain this same
+    # physical line in small chunks, consuming the total budget.
+    if line_over and not newline_seen:
+        while not newline_seen and bytes_scanned + added < budget:
+            part = handle.readline(min(65_536, budget - bytes_scanned - added))
+            if not part:
+                break
+            added += len(part)
+            newline_seen = part.endswith(b"\n")
+    return raw, added, line_over, newline_seen
+
+
+def _build_inspect_result(
+    *,
+    backend: str,
+    detected_backend: str,
+    use_tail: bool,
+    start_offset: int,
+    file_size_bytes: int,
+    effective_budget: int,
+    max_records: int,
+    max_line_bytes: int,
+    max_total_bytes: int,
+    tail_bytes: int | None,
+    physical_lines: int,
+    bytes_scanned: int,
+    parsed: int,
+    blank: int,
+    malformed: int,
+    malformed_positions: list[dict[str, int]],
+    oversized: int,
+    oversized_positions: list[dict[str, int]],
+    stopped_reason: str,
+    reached_eof: bool,
+    stable: bool,
+    counts: dict[str, Counter[str]],
+    last_turn_state: str,
+) -> dict[str, Any]:
+    if use_tail:
+        tail_complete = reached_eof and stable
+        complete = False if start_offset > 0 else tail_complete
+    else:
+        tail_complete = False
+        complete = reached_eof and stable
+
+    byte_range = [start_offset + 1, start_offset + bytes_scanned] if bytes_scanned else [0, 0]
+    is_partial_tail = use_tail and start_offset > 0
+    window_lines = [1, physical_lines] if physical_lines else [0, 0]
+    scan_dict: dict[str, Any] = {
+        "window": "tail" if use_tail else "full",
+        "file_size_bytes": file_size_bytes,
+        "start_byte_offset": start_offset,
+        "physical_lines": physical_lines,
+        "bytes": bytes_scanned,
+        "line_range": None if is_partial_tail else window_lines,
+        "byte_range": byte_range,
+        "parsed_records": parsed,
+        "blank_lines": blank,
+        "malformed_count": malformed,
+        "malformed_positions": malformed_positions,
+        "oversized_count": oversized,
+        "oversized_positions": oversized_positions,
+        "stopped_reason": stopped_reason,
+        "complete": complete,
+        "stable": stable,
+    }
+    if use_tail:
+        scan_dict["tail_complete"] = tail_complete
+        if is_partial_tail:
+            scan_dict["window_line_range"] = window_lines
+
+    result: dict[str, Any] = {
+        "backend": detected_backend,
+        "limits": {
+            "max_records": max_records,
+            "max_line_bytes": max_line_bytes,
+            "max_total_bytes": max_total_bytes,
+            "tail_bytes": effective_budget if use_tail else (0 if tail_bytes == 0 else DEFAULT_TAIL_BYTES),
+        },
+        "scan": scan_dict,
+        "categories": {name: dict(sorted(counter.items())) for name, counter in counts.items() if counter},
+    }
+    if backend == "agy" or detected_backend == "agy":
+        if use_tail:
+            result["turn_state"] = last_turn_state if (tail_complete and stable) else "unknown"
+            result["turn_state_window"] = "tail"
+        else:
+            result["turn_state"] = last_turn_state if (complete and stable) else "unknown"
+    return result
+
+
 def inspect(
     path: str | os.PathLike[str],
     backend: str = "unknown",
@@ -410,10 +521,7 @@ def inspect(
     """Inspect one selected file and return a bounded, non-identifying summary."""
     if backend not in {"codex", "claude", "agy", "unknown"}:
         raise ValueError("backend must be codex, claude, agy, or unknown")
-    if any(type(value) is not int or value <= 0 for value in (max_records, max_line_bytes, max_total_bytes)):
-        raise ValueError("limits must be positive finite integers")
-    if max_records > MAX_ALLOWED_RECORDS or max_line_bytes > MAX_ALLOWED_LINE_BYTES or max_total_bytes > MAX_ALLOWED_TOTAL_BYTES:
-        raise ValueError("limits exceed maximum allowed caps")
+    _validate_common_limits(max_records, max_line_bytes, max_total_bytes)
     if tail_bytes is not None and (type(tail_bytes) is not int or tail_bytes < 0 or tail_bytes > MAX_ALLOWED_TAIL_BYTES):
         raise ValueError("tail_bytes must be within allowed bounds")
 
@@ -457,35 +565,21 @@ def inspect(
                 if physical_lines >= max_records:
                     stopped_reason = "max_records"
                     break
-                remaining = effective_budget - bytes_scanned
-                if remaining == 0:
-                    if bytes_scanned >= target_window_bytes:
-                        reached_eof = True
-                        stopped_reason = "eof"
-                    else:
-                        stopped_reason = "max_total_bytes"
+                if effective_budget - bytes_scanned == 0:
+                    reached_eof = bytes_scanned >= target_window_bytes
+                    stopped_reason = "eof" if reached_eof else "max_total_bytes"
                     break
 
                 line_start = start_offset + bytes_scanned + 1
-                raw = handle.readline(min(max_line_bytes + 1, remaining))
+                raw, added, line_over, newline_seen = _read_bounded_physical_line(
+                    handle, max_line_bytes, bytes_scanned, effective_budget
+                )
                 if not raw:
                     reached_eof = True
                     stopped_reason = "eof"
                     break
                 physical_lines += 1
-                bytes_scanned += len(raw)
-                line_over = len(raw) > max_line_bytes
-
-                # If the bounded read stopped before newline, drain this same
-                # physical line in small chunks, consuming the total budget.
-                newline_seen = raw.endswith(b"\n")
-                if line_over and not newline_seen:
-                    while not newline_seen and bytes_scanned < effective_budget:
-                        part = handle.readline(min(65_536, effective_budget - bytes_scanned))
-                        if not part:
-                            break
-                        bytes_scanned += len(part)
-                        newline_seen = part.endswith(b"\n")
+                bytes_scanned += added
 
                 if line_over:
                     oversized += 1
@@ -499,7 +593,6 @@ def inspect(
                 if not newline_seen and bytes_scanned >= effective_budget and bytes_scanned < target_window_bytes:
                     stopped_reason = "max_total_bytes"
                     break
-
                 if not raw.strip():
                     blank += 1
                     continue
@@ -526,7 +619,6 @@ def inspect(
                     detected_backend = "agy"
                 if detected_backend == "agy":
                     last_turn_state = _agy_turn_state(obj, last_turn_state)
-
                 if bytes_scanned >= effective_budget:
                     stopped_reason = "max_total_bytes"
                     break
@@ -551,57 +643,31 @@ def inspect(
     if not stable:
         reached_eof = False
 
-    if use_tail:
-        tail_complete = reached_eof and stable
-        complete = False if start_offset > 0 else tail_complete
-    else:
-        tail_complete = False
-        complete = reached_eof and stable
-
-    byte_range = [start_offset + 1, start_offset + bytes_scanned] if bytes_scanned else [0, 0]
-    is_partial_tail = use_tail and start_offset > 0
-    window_lines = [1, physical_lines] if physical_lines else [0, 0]
-    scan_dict: dict[str, Any] = {
-        "window": "tail" if use_tail else "full",
-        "file_size_bytes": before_fd.st_size,
-        "start_byte_offset": start_offset,
-        "physical_lines": physical_lines,
-        "bytes": bytes_scanned,
-        "line_range": None if is_partial_tail else window_lines,
-        "byte_range": byte_range,
-        "parsed_records": parsed,
-        "blank_lines": blank,
-        "malformed_count": malformed,
-        "malformed_positions": malformed_positions,
-        "oversized_count": oversized,
-        "oversized_positions": oversized_positions,
-        "stopped_reason": stopped_reason,
-        "complete": complete,
-        "stable": stable,
-    }
-    if use_tail:
-        scan_dict["tail_complete"] = tail_complete
-        if is_partial_tail:
-            scan_dict["window_line_range"] = window_lines
-
-    result: dict[str, Any] = {
-        "backend": detected_backend,
-        "limits": {
-            "max_records": max_records,
-            "max_line_bytes": max_line_bytes,
-            "max_total_bytes": max_total_bytes,
-            "tail_bytes": effective_budget if use_tail else (0 if tail_bytes == 0 else DEFAULT_TAIL_BYTES),
-        },
-        "scan": scan_dict,
-        "categories": {name: dict(sorted(counter.items())) for name, counter in counts.items() if counter},
-    }
-    if backend == "agy" or detected_backend == "agy":
-        if use_tail:
-            result["turn_state"] = last_turn_state if (tail_complete and stable) else "unknown"
-            result["turn_state_window"] = "tail"
-        else:
-            result["turn_state"] = last_turn_state if (complete and stable) else "unknown"
-    return result
+    return _build_inspect_result(
+        backend=backend,
+        detected_backend=detected_backend,
+        use_tail=use_tail,
+        start_offset=start_offset,
+        file_size_bytes=before_fd.st_size,
+        effective_budget=effective_budget,
+        max_records=max_records,
+        max_line_bytes=max_line_bytes,
+        max_total_bytes=max_total_bytes,
+        tail_bytes=tail_bytes,
+        physical_lines=physical_lines,
+        bytes_scanned=bytes_scanned,
+        parsed=parsed,
+        blank=blank,
+        malformed=malformed,
+        malformed_positions=malformed_positions,
+        oversized=oversized,
+        oversized_positions=oversized_positions,
+        stopped_reason=stopped_reason,
+        reached_eof=reached_eof,
+        stable=stable,
+        counts=counts,
+        last_turn_state=last_turn_state,
+    )
 
 
 def _fit_slice_entry_to_budget(
@@ -647,10 +713,7 @@ def inspect_slice(
         raise ValueError("slice range must satisfy 1 <= START <= END")
     if max_output_bytes < 1 or max_output_bytes > MAX_SLICE_OUTPUT_BYTES:
         raise ValueError(f"max_output_bytes must be within 1..{MAX_SLICE_OUTPUT_BYTES}")
-    if any(v <= 0 for v in (max_records, max_line_bytes, max_total_bytes)):
-        raise ValueError("limits must be positive finite integers")
-    if max_records > MAX_ALLOWED_RECORDS or max_line_bytes > MAX_ALLOWED_LINE_BYTES or max_total_bytes > MAX_ALLOWED_TOTAL_BYTES:
-        raise ValueError("limits exceed maximum allowed caps")
+    _validate_common_limits(max_records, max_line_bytes, max_total_bytes)
 
     # Always scan in "full" mode (tail_bytes=0) from byte 0 so physical line numbers are exact.
     handle, before_fd, absolute, parent_fd, basename = _open_regular(Path(path), max_total_bytes, tail_bytes=0)
@@ -669,26 +732,18 @@ def inspect_slice(
                 if physical_lines >= max_records:
                     truncated = True
                     break
-                remaining = max_total_bytes - bytes_scanned
-                if remaining <= 0:
+                if max_total_bytes - bytes_scanned <= 0:
                     truncated = True
                     break
 
                 line_start = bytes_scanned + 1
-                raw = handle.readline(min(max_line_bytes + 1, remaining))
+                raw, added, line_over, newline_seen = _read_bounded_physical_line(
+                    handle, max_line_bytes, bytes_scanned, max_total_bytes
+                )
                 if not raw:
                     break
                 physical_lines += 1
-                bytes_scanned += len(raw)
-                line_over = len(raw) > max_line_bytes
-                newline_seen = raw.endswith(b"\n")
-                if line_over and not newline_seen:
-                    while not newline_seen and bytes_scanned < max_total_bytes:
-                        part = handle.readline(min(65_536, max_total_bytes - bytes_scanned))
-                        if not part:
-                            break
-                        bytes_scanned += len(part)
-                        newline_seen = part.endswith(b"\n")
+                bytes_scanned += added
 
                 hit_total_budget = not newline_seen and bytes_scanned >= max_total_bytes and bytes_scanned < before_fd.st_size
                 if physical_lines < start_line:
