@@ -31,9 +31,16 @@ SCRUB_ENV_VARS: tuple[str, ...] = (
     "GOOGLE_APPLICATION_CREDENTIALS",
     "XAI_API_KEY",
     "NODE_OPTIONS",
+    "NODE_PATH",
     "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
     "LD_PRELOAD",
     "DYLD_INSERT_LIBRARIES",
+    "BASH_ENV",
+    "ENV",
+    "GIT_SSH_COMMAND",
     "SKILLS_II_ROLE",
 )
 _REMOTE_TRUSTED_BIN_DIRS = frozenset({
@@ -274,7 +281,7 @@ def _validate_binary(
     if "/" in binary:
         norm_bin = _norm_path(binary)
         bin_path = Path(norm_bin)
-        if _has_unsafe_symlink(bin_path):
+        if not remote and _has_unsafe_symlink(bin_path):
             raise SafeExecError(f"Refusing symlinked binary or parent dir: {binary!r}")
         untrusted = _untrusted_binary_roots()
         for raw_extra in extra_untrusted_roots:
@@ -289,11 +296,12 @@ def _validate_binary(
             except OSError:
                 pass
         candidates = [_norm_path(os.path.abspath(norm_bin))]
-        try:
-            if bin_path.exists():
-                candidates.append(_norm_path(str(bin_path.resolve())))
-        except OSError:
-            pass
+        if not remote:
+            try:
+                if bin_path.exists():
+                    candidates.append(_norm_path(str(bin_path.resolve())))
+            except OSError:
+                pass
         for cand in candidates:
             for bad in untrusted:
                 b = bad.rstrip("/")
@@ -518,7 +526,7 @@ def _run_dispatch(args: argparse.Namespace) -> int:
         raise SafeExecError("Refusing NUL byte in brief payload.")
 
     def _exec_with_cwd(run_cwd: str) -> int:
-        if ssh_target is None and args.provider == "agy" and args.role == "worker":
+        if ssh_target is None and args.provider == "agy" and args.role in ("worker", "resume"):
             hooks_raw = _read_regular_nofollow(Path(run_cwd) / ".agents" / "hooks.json", ".agents/hooks.json")
             try:
                 if not isinstance(json.loads(hooks_raw), dict):
@@ -536,7 +544,7 @@ def _run_dispatch(args: argparse.Namespace) -> int:
             quoted = " ".join(shlex.quote(tok) for tok in inner)
             hooks_guard = (
                 "[ -d .agents ] && [ ! -L .agents ] && [ -f .agents/hooks.json ] && [ ! -L .agents/hooks.json ] && "
-                if (args.provider == "agy" and args.role == "worker")
+                if (args.provider == "agy" and args.role in ("worker", "resume"))
                 else ""
             )
             settings_guard = (

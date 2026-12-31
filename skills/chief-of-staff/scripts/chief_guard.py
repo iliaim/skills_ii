@@ -98,6 +98,7 @@ _RO_SHELL = frozenset(
 _SAFE_FILE_FLAGS = frozenset({"-b", "-i", "-I", "-L", "-h", "--brief", "--mime", "--mime-type", "--mime-encoding"})
 _BAD_JQ_FLAGS = ("-f", "--from-file", "--argfile", "--slurpfile", "--rawfile")
 _JQ_ENV_RE = re.compile(r"(?<![A-Za-z0-9_])(?:env|\$ENV)(?![A-Za-z0-9_])")
+_JQ_MOD_RE = re.compile(r"\b(?:import|include)\b")
 
 _PATH_KEYS = ("file_path", "path", "Path", "TargetFile", "target_file", "notebook_path", "destination", "filename")
 _CMD_KEYS = ("command", "CommandLine", "cmd", "script")
@@ -626,12 +627,12 @@ def _check_node(args: list[str], cwd: str | None, env: Mapping[str, str] | None)
 def _check_cli_or_util(exe: str, args: list[str]) -> bool:
     if exe == "claude":
         bad = {
-            "-p", "--print", "-r", "--resume", "-c", "--continue",
+            "-p", "--print", "-r", "--resume", "-c", "--continue", "--add-dir", "--no-sandbox",
             "--dangerously-skip-permissions", "--dangerously-bypass-permissions", "--debug-file",
             "install", "uninstall", "enable", "disable", "configure", "stop", "kill", "rm", "purge",
         }
         bad_pfx = (
-            "-p", "-r", "-c", "--print=", "--resume=", "--continue=",
+            "-p", "-r", "-c", "--print=", "--resume=", "--continue=", "--add-dir=", "--no-sandbox=",
             "--permission-mode", "--plugin-dir", "--mcp-config", "--settings",
             "--debug-file=", "--dangerously-", "--allow-dangerously-",
         )
@@ -646,14 +647,14 @@ def _check_cli_or_util(exe: str, args: list[str]) -> bool:
         bad = {
             "-p", "--print", "--prompt", "-i", "--prompt-interactive", "--conversation",
             "-r", "--resume", "-c", "--continue", "--settings", "--yolo",
-            "--mcp-config", "--plugin-dir", "--workspace", "--sandbox",
+            "--mcp-config", "--plugin-dir", "--workspace", "--sandbox", "--mode", "--add-dir", "--no-sandbox",
             "install", "uninstall", "enable", "disable", "import", "link", "clean", "compact",
             "delete", "rm", "create", "remove", "stop", "kill", "reset", "set", "update",
         }
         bad_pfx = (
             "-p", "-r", "-c", "-i", "--print=", "--prompt=", "--prompt-interactive=",
-            "--conversation=", "--resume=", "--continue=", "--settings=", "--permission-mode",
-            "--dangerously-", "--yolo=", "--mcp-config=", "--plugin-dir=", "--workspace=", "--sandbox=",
+            "--conversation=", "--resume=", "--continue=", "--settings=", "--permission-mode", "--mode=",
+            "--add-dir=", "--no-sandbox=", "--dangerously-", "--yolo=", "--mcp-config=", "--plugin-dir=", "--workspace=", "--sandbox=",
         )
         if not args or any(a in bad or a.startswith(bad_pfx) for a in args):
             return False
@@ -691,7 +692,7 @@ def _check_cli_or_util(exe: str, args: list[str]) -> bool:
             for t in pre_dd
         ):
             return False
-        return all(not _JQ_ENV_RE.search(t) for t in args)
+        return all(not (_JQ_ENV_RE.search(t) or _JQ_MOD_RE.search(t)) for t in args)
     if exe == "printf":
         return all(not t.startswith("-") for t in pre_dd) and (not args or "$" not in (args[1] if args[0] == "--" and len(args) > 1 else args[0]))
     if exe == "sort":

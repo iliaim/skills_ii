@@ -1680,8 +1680,8 @@ def render_markdown(state: dict[str, Any]) -> str:
     banner_suffix = (" " + " ".join(banners)) if banners else ""
 
     lines: list[str] = [
-        f"# Executive Briefing ({scrubbed.get('mode', 'attended')}){banner_suffix}",
-        f"_Generated: {scrubbed.get('generatedAt', '')}_",
+        f"# Executive Briefing ({_flat_text(scrubbed.get('mode', 'attended'))}){banner_suffix}",
+        f"_Generated: {_flat_text(scrubbed.get('generatedAt', ''))}_",
         "",
         "## Needs Your Decision",
     ]
@@ -1689,7 +1689,7 @@ def render_markdown(state: dict[str, Any]) -> str:
     if decisions:
         for item in decisions:
             tag = " [stale]" if item.get("stale") else ""
-            ref = f"#{item['issue']} " if item.get("issue") is not None else ""
+            ref = f"#{_flat_text(item['issue'])} " if item.get("issue") is not None else ""
             repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
             lines.append(f"- {repo_pfx}{ref}{_flat_text(item.get('title', ''))}{tag}")
     else:
@@ -1705,7 +1705,7 @@ def render_markdown(state: dict[str, Any]) -> str:
                 tags += " [stale]"
             if item.get("partialCoverage") and "[partial coverage]" not in title:
                 tags += " [partial coverage]"
-            ref = f"#{item['issue']} " if item.get("issue") is not None else ""
+            ref = f"#{_flat_text(item['issue'])} " if item.get("issue") is not None else ""
             repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
             lines.append(f"- {repo_pfx}{ref}{title}{tags}")
     else:
@@ -1715,7 +1715,7 @@ def render_markdown(state: dict[str, Any]) -> str:
     shipped = scrubbed.get("shipped") or []
     if shipped:
         for item in shipped:
-            ref = f"#{item['issue']} " if item.get("issue") is not None else ""
+            ref = f"#{_flat_text(item['issue'])} " if item.get("issue") is not None else ""
             repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
             lines.append(f"- {repo_pfx}{ref}{_flat_text(item.get('title', ''))}")
     else:
@@ -1729,9 +1729,9 @@ def render_markdown(state: dict[str, Any]) -> str:
             tag = " [stale]" if item.get("stale") else ""
             repo_pfx = f"[{_flat_text(item['repo'])}] " if item.get("repo") else ""
             if item.get("pr") is not None:
-                ref = f"PR #{item['pr']} "
+                ref = f"PR #{_flat_text(item['pr'])} "
             elif item.get("issue") is not None:
-                ref = f"#{item['issue']} "
+                ref = f"#{_flat_text(item['issue'])} "
             else:
                 ref = ""
             ident = f" ({_flat_text(item['identity'])})" if item.get("identity") else ""
@@ -1748,7 +1748,7 @@ def render_markdown(state: dict[str, Any]) -> str:
             if not isinstance(info, dict):
                 continue
             tag = " [stale]" if info.get("stale") else ""
-            cap_str = f" (cap {info['cap']})" if info.get("cap") is not None else ""
+            cap_str = f" (cap {_flat_text(info['cap'])})" if info.get("cap") is not None else ""
             summary = _flat_text(info.get("summary", info.get("status", "unknown")))
             detail = _flat_text(info.get("detail", ""))
             detail_suffix = f" — {detail}" if detail else ""
