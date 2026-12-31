@@ -1596,6 +1596,9 @@ def test_v104_script_flags_non_vacuous_and_adversarial_bypasses(tmp_path: Path) 
             "claude agents --no-sandbox",
             "claude agents -dp 'evil'",
             "claude agents --setting-sources=/tmp/evil",
+            "codex doctor -Vc",
+            "codex agents list -xs",
+            "codex -hc",
         ):
             rc, reason = guard.evaluate(
                 json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"command": bad_cmd}}),
@@ -1611,6 +1614,8 @@ def test_v104_script_flags_non_vacuous_and_adversarial_bypasses(tmp_path: Path) 
             "jq '.include' config.json",
             "gh api -Xget repos/a/b",
             "git remote show -n origin",
+            "codex -V",
+            "codex agents list --json",
         ):
             assert guard.evaluate(
                 json.dumps({"cwd": str(good_repo), "tool_name": "Bash", "tool_input": {"command": ok_cmd}}),

@@ -1135,6 +1135,49 @@ def test_v104_briefing_error_surfacing_github_items_and_html_cards(
         html_out = board.render_html(state_ok)
         assert "Blocked / Red" in html_out and "In Flight" in html_out
         assert "'unsafe-inline'" not in html_out
+
+        # Journal timeout/ok/error preserve default schema keys without leaking timed_out=True.
+        import threading as _threading
+        default_keys = ("decisions", "waits", "sessionPointers", "rateLimits", "relaunches")
+        monkeypatch.setattr(board, "_probe_repo", lambda *_a, **_kw: {"repoRoot": str(repo_a), "name": "repo_a", "git": {"status": "ok"}, "tracker": {"status": "ok", "mode": "none"}})
+
+        release = _threading.Event()
+        def slow_journal(_jpath):
+            release.wait(timeout=2.0)
+            return {"status": "ok", "mode": "unattended"}
+
+        monkeypatch.setattr(board, "_probe_journal", slow_journal)
+        try:
+            j_to, _, _ = board._run_parallel_probes(
+                [repo_a], {}, tmp_path / "journal.jsonl", time.monotonic() + 0.05, env, min_stale_report_budget=0.01
+            )
+        finally:
+            release.set()
+        assert j_to["status"] == "timed_out" and j_to["timed_out"] is True
+        assert j_to["mode"] == "attended"
+        for key in default_keys:
+            assert j_to[key] == []
+
+        monkeypatch.setattr(board, "_probe_journal", lambda _jp: {"status": "ok", "mode": "unattended"})
+        j_ok, _, _ = board._run_parallel_probes(
+            [repo_a], {}, tmp_path / "journal.jsonl", time.monotonic() + 2.0, env, min_stale_report_budget=0.01
+        )
+        assert j_ok["status"] == "ok" and j_ok.get("timed_out") is not True
+        assert j_ok["mode"] == "unattended"
+        for key in default_keys:
+            assert j_ok[key] == []
+
+        def boom_journal(_jp):
+            raise RuntimeError("journal boom")
+
+        monkeypatch.setattr(board, "_probe_journal", boom_journal)
+        j_err, _, _ = board._run_parallel_probes(
+            [repo_a], {}, tmp_path / "journal.jsonl", time.monotonic() + 2.0, env, min_stale_report_budget=0.01
+        )
+        assert j_err["status"] == "error" and j_err.get("timed_out") is not True
+        assert j_err["mode"] == "attended" and "journal boom" in j_err.get("error", "")
+        for key in default_keys:
+            assert j_err[key] == []
     finally:
         import shutil as _shutil
         _shutil.rmtree(nt_base, ignore_errors=True)

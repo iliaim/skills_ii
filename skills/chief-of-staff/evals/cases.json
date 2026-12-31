@@ -1,0 +1,113 @@
+{
+  "schema_version": 1,
+  "skill": "chief-of-staff",
+  "description": "Deterministic contract eval cases for Chief guard enforcement, executive journal durability, and briefing rendering.",
+  "cases": [
+    {
+      "id": "cos-guard-deny-source-edit",
+      "kind": "guard",
+      "role": "chief",
+      "payload": {
+        "tool_name": "Edit",
+        "tool_input": {"file_path": "src/app.py"}
+      },
+      "expect_rc": 2,
+      "expect_stderr_contains": "SKILLS_II_ROLE=chief"
+    },
+    {
+      "id": "cos-guard-allow-orchestration-json-edit",
+      "kind": "guard",
+      "role": "chief",
+      "payload": {
+        "tool_name": "Edit",
+        "tool_input": {"file_path": ".agents/orchestration.json"}
+      },
+      "expect_rc": 0
+    },
+    {
+      "id": "cos-guard-allow-readonly-git-status",
+      "kind": "guard",
+      "role": "chief",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {"command": "git status --short"}
+      },
+      "expect_rc": 0
+    },
+    {
+      "id": "cos-guard-deny-codex-combined-short-flag",
+      "kind": "guard",
+      "role": "chief",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {"command": "codex doctor -Vc"}
+      },
+      "expect_rc": 2,
+      "expect_stderr_contains": "SKILLS_II_ROLE=chief"
+    },
+    {
+      "id": "cos-guard-deny-jq-module-import",
+      "kind": "guard",
+      "role": "chief",
+      "payload": {
+        "tool_name": "Bash",
+        "tool_input": {"command": "gh pr list --jq 'modulemeta'"}
+      },
+      "expect_rc": 2,
+      "expect_stderr_contains": "SKILLS_II_ROLE=chief"
+    },
+    {
+      "id": "cos-guard-deny-agy-mutation-toolcall",
+      "kind": "guard",
+      "role": "chief",
+      "payload": {
+        "toolCall": {"name": "write_file", "args": {"Path": "src/app.py"}}
+      },
+      "expect_rc": 0,
+      "expect_json_decision": "deny"
+    },
+    {
+      "id": "cos-guard-passthrough-non-chief",
+      "kind": "guard",
+      "role": "worker",
+      "payload": {
+        "tool_name": "Edit",
+        "tool_input": {"file_path": "src/app.py"}
+      },
+      "expect_rc": 0
+    },
+    {
+      "id": "cos-journal-append-read-compact",
+      "kind": "journal",
+      "entries": [
+        {"kind": "mode", "data": {"mode": "unattended"}},
+        {"kind": "mode", "data": {"mode": "attended"}},
+        {"kind": "decision", "data": {"repo": "acme/demo", "issue": 12, "title": "Decide: ship v2"}},
+        {"kind": "wait", "data": {"repo": "acme/demo", "who": "ci", "ends_when": "green"}}
+      ],
+      "expect_mode": "attended",
+      "expect_decisions": 1,
+      "expect_waits": 1,
+      "expect_compacted_count": 3
+    },
+    {
+      "id": "cos-briefing-render-markdown-and-csp",
+      "kind": "briefing_render",
+      "state": {
+        "mode": "attended",
+        "generatedAt": "2026-12-31T14:00:00Z",
+        "stale": false,
+        "partialCoverage": true,
+        "decisions": [{"repo": "acme/demo", "issue": 42, "title": "Approve release"}],
+        "blocked": [{"repo": "acme/demo", "title": "Waiting on CI"}],
+        "inFlight": [{"repo": "acme/demo", "pr": 68, "title": "Refactor"}],
+        "rateLimits": [],
+        "quotas": {"claude": {"status": "ok", "cap": 3, "summary": "healthy"}},
+        "tree": {"name": "Chief", "role": "chief", "status": "active", "children": []}
+      },
+      "expect_md_contains": ["[partial coverage]", "Approve release", "Waiting on CI"],
+      "expect_html_contains": ["<meta http-equiv=\"Content-Security-Policy\"", "'sha256-", "Approve release", "Waiting on CI"],
+      "expect_html_absent": ["'unsafe-inline'"]
+    }
+  ]
+}

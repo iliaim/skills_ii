@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "skill": "agent-session-investigation",
+  "description": "Deterministic contract eval cases for metadata-first bounded JSONL inspection and redacted slicing.",
+  "cases": [
+    {
+      "id": "asi-full-scan-metadata-only",
+      "kind": "inspect",
+      "lines": [
+        "{\"type\":\"message\",\"role\":\"user\",\"content\":\"hello world\"}",
+        "{\"type\":\"tool_call\",\"name\":\"read_file\"}"
+      ],
+      "kwargs": {"tail_bytes": 0},
+      "expect": {
+        "scan.window": "full",
+        "scan.complete": true,
+        "scan.parsed_records": 2,
+        "scan.stopped_reason": "eof"
+      },
+      "expect_absent_substrings": ["hello world"]
+    },
+    {
+      "id": "asi-tail-window-partial",
+      "kind": "inspect",
+      "lines": [
+        "{\"type\":\"message\",\"padding\":\"{PAD_120}\"}",
+        "{\"type\":\"message\",\"padding\":\"{PAD_120}\"}",
+        "{\"type\":\"message\",\"role\":\"assistant\"}"
+      ],
+      "kwargs": {"tail_bytes": 100},
+      "expect": {
+        "scan.window": "tail",
+        "scan.complete": false,
+        "scan.tail_complete": true,
+        "scan.line_range": null
+      }
+    },
+    {
+      "id": "asi-malformed-line-reports-parse-gaps",
+      "kind": "inspect",
+      "lines": [
+        "{\"type\":\"message\",\"ok\":true}",
+        "{not valid json"
+      ],
+      "kwargs": {"tail_bytes": 0},
+      "expect": {
+        "scan.complete": false,
+        "scan.parsed_records": 1,
+        "scan.malformed_count": 1,
+        "scan.stopped_reason": "parse_gaps"
+      }
+    },
+    {
+      "id": "asi-oversized-line-reports-parse-gaps",
+      "kind": "inspect",
+      "lines": [
+        "{\"type\":\"message\",\"blob\":\"{PAD_120}\"}",
+        "{\"type\":\"message\",\"ok\":true}"
+      ],
+      "kwargs": {"tail_bytes": 0, "max_line_bytes": 80},
+      "expect": {
+        "scan.complete": false,
+        "scan.parsed_records": 1,
+        "scan.oversized_count": 1,
+        "scan.stopped_reason": "parse_gaps"
+      }
+    },
+    {
+      "id": "asi-agy-backend-and-turn-state",
+      "kind": "inspect",
+      "lines": [
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"status\":\"DONE\"}",
+        "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\"}"
+      ],
+      "kwargs": {"tail_bytes": 0},
+      "expect": {
+        "backend": "agy",
+        "turn_state": "ended",
+        "scan.complete": true
+      }
+    },
+    {
+      "id": "asi-slice-redacts-secret-and-marks-untrusted",
+      "kind": "slice",
+      "lines": [
+        "{\"type\":\"message\",\"text\":\"keep secret={SYNTHETIC_API_KEY}\"}",
+        "{\"type\":\"message\",\"text\":\"second line\"}"
+      ],
+      "start_line": 1,
+      "end_line": 2,
+      "expect": {
+        "provenance.line_range": [1, 2]
+      },
+      "expect_absent_substrings": ["{SYNTHETIC_API_KEY}"],
+      "expect_present_substrings": ["keep secret=", "[REDACTED", "second line", "UNTRUSTED TRANSCRIPT CONTENT"]
+    },
+    {
+      "id": "asi-slice-rejects-reversed-range",
+      "kind": "slice_error",
+      "lines": [
+        "{\"type\":\"message\"}"
+      ],
+      "start_line": 3,
+      "end_line": 1,
+      "expect_error_contains": "1 <= START <= END"
+    }
+  ]
+}

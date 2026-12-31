@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 _REDACT_MODULE_NAME = "chief_of_staff_redact"
-_REDACT = sys.modules.get(_REDACT_MODULE_NAME)
+_REDACT: Any = sys.modules.get(_REDACT_MODULE_NAME)
 if _REDACT is None:
     _REDACT_PATH = Path(__file__).resolve().with_name("redact.py")
     _REDACT_SPEC = importlib.util.spec_from_file_location(_REDACT_MODULE_NAME, _REDACT_PATH)

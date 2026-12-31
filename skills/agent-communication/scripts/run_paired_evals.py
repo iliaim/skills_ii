@@ -22,6 +22,8 @@ from typing import Any
 SKILL_PATH = Path(__file__).absolute().parents[1]
 SKILL_ROOT = SKILL_PATH.resolve()
 _spec = importlib.util.spec_from_file_location("paired_policy_helpers", Path(__file__).with_name("run_behavioral_evals.py"))
+if _spec is None or _spec.loader is None:
+    raise ImportError("Unable to load run_behavioral_evals.py")
 _helpers = importlib.util.module_from_spec(_spec)
 _previous_bytecode_policy = sys.dont_write_bytecode
 try:
@@ -527,6 +529,8 @@ def exit_status(runs: list[dict[str, Any]], mutation: dict[str, Any] | None, exp
     if any(run["status"] == "HARNESS_ERROR" for run in runs):
         return 2
     if expect_failure:
+        if mutation is None:
+            return 1
         selected = [run for run in runs if run["case"] == mutation["case"]]
         return 0 if selected and all(run["status"] == "BEHAVIOR_FAIL" and mutation["expected_violation"] in run["failures"] for run in selected) and all(run["status"] == "PASS" for run in runs if run["case"] != mutation["case"]) else 1
     return 1 if any(run["status"] != "PASS" for run in runs) else 0

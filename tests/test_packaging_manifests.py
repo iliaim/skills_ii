@@ -1189,7 +1189,12 @@ def test_offline_validation_ci_workflow_gates() -> None:
         parsed = yaml.safe_load(text)
         assert isinstance(parsed, dict)
         assert parsed.get("permissions") == {"contents": "read"}
-        steps = parsed["jobs"]["contracts"]["steps"]
+        jobs = parsed["jobs"]
+        matrix_job = jobs["contracts-matrix"]
+        agg_job = jobs["contracts"]
+        assert agg_job.get("needs") == ["contracts-matrix"]
+        assert agg_job.get("if") == "always()"
+        steps = matrix_job["steps"]
         run_blocks = "\n".join(str(step.get("run", "")) for step in steps if isinstance(step, dict))
         for required_cmd in (
             "sync_manifests.py --check",
@@ -1197,6 +1202,9 @@ def test_offline_validation_ci_workflow_gates() -> None:
             "run_behavioral_evals.py --list",
             "run_paired_evals.py --list",
             "install.py --mode link --dry-run",
+            "ruff check",
+            "pyright ",
+            "bandit -q -ll",
         ):
             assert required_cmd in run_blocks
 

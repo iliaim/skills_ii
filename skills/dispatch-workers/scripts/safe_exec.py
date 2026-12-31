@@ -421,7 +421,8 @@ def _run_repo_cmd(args: argparse.Namespace) -> int:
     if _has_unsafe_symlink(repo_root) or not repo_root.is_dir():
         raise SafeExecError(f"Invalid or symlinked --repo-root: {args.repo_root}")
     cfg = _read_orchestration_from_git(repo_root, args.base_ref)
-    runtime = cfg.get("runtime") if isinstance(cfg.get("runtime"), dict) else {}
+    raw_runtime = cfg.get("runtime")
+    runtime = raw_runtime if isinstance(raw_runtime, dict) else {}
     raw_prefix = runtime.get("commandPrefix")
     prefix = [] if raw_prefix is None else _validate_argv_array(raw_prefix, "runtime.commandPrefix", allow_empty=True)
     section, field = args.config_key.split(".", 1)
@@ -446,7 +447,8 @@ def _resolve_ssh_target(args: argparse.Namespace, fleet: dict[str, Any]) -> str 
     if args.ssh_host:
         ssh_target = args.ssh_host
     elif args.host != "local":
-        hosts = fleet.get("hosts") if isinstance(fleet.get("hosts"), dict) else {}
+        raw_hosts = fleet.get("hosts")
+        hosts = raw_hosts if isinstance(raw_hosts, dict) else {}
         hcfg = hosts.get(args.host)
         if not isinstance(hcfg, dict):
             raise SafeExecError(f"Unknown host in fleet.json: {args.host!r}")
@@ -545,8 +547,10 @@ def _run_dispatch(args: argparse.Namespace) -> int:
     if args.profile == "R1-curated":
         raise SafeExecError("Profile R1-curated is interactive-attended-only and refused by safe_exec.py.")
     fleet = _load_fleet(args.fleet_config, required=(args.fleet_config is not None or args.host != "local"))
-    providers = fleet.get("providers") if isinstance(fleet.get("providers"), dict) else {}
-    prov_cfg = providers.get(args.provider) if isinstance(providers.get(args.provider), dict) else {}
+    raw_providers = fleet.get("providers")
+    providers = raw_providers if isinstance(raw_providers, dict) else {}
+    raw_prov_cfg = providers.get(args.provider)
+    prov_cfg = raw_prov_cfg if isinstance(raw_prov_cfg, dict) else {}
     ssh_target = _resolve_ssh_target(args, fleet)
     extra_untrusted: list[str] = []
     validated_local_cwd: str | None = None

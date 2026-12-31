@@ -414,7 +414,7 @@ def ensure_directory_no_symlinks(directory: Path, *, mode: int = 0o700, chmod_ex
         except FileNotFoundError:
             os.mkdir(current, mode)
             if current.is_symlink():
-                raise ValueError(f"Refusing symlink created at: {current}")
+                raise ValueError(f"Refusing symlink created at: {current}") from None
             os.chmod(current, mode)
             continue
         if not stat.S_ISDIR(st.st_mode):
