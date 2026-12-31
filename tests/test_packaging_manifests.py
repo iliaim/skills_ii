@@ -1554,13 +1554,16 @@ def test_v105_claude_guard_parity_versioned_cache_and_symlinked_hook_file(tmp_pa
     assert res_c_only.returncode == 0
     assert [f["code"] for f in json.loads(res_c_only.stdout)["findings"]] == ["inactive_chief_guard_hook"]
 
-    # Relative installPath '.' must NOT be accepted.
+    # Relative installPath '.' must NOT be accepted AND must NOT fall back to stale guarded cache.
     assert install._claude_enabled_install_paths(c_only / "plugins", {}) == [hookless_active]
     (c_only / "plugins" / "installed_plugins.json").write_text(
         json.dumps({"version": 2, "plugins": {"skills-ii@mp": [{"installPath": "."}]}}),
         encoding="utf-8",
     )
     assert install._claude_enabled_install_paths(c_only / "plugins", {}) == []
+    res_rel_only = _run_install(["--providers", "claude", "--claude-skills-dir", str(c_only / "skills"), "--doctor", "--json"])
+    assert res_rel_only.returncode == 0
+    assert [f["code"] for f in json.loads(res_rel_only.stdout)["findings"]] == ["inactive_chief_guard_hook"]
 
     # Hookless Codex plugin-only install emits inactive_chief_guard_hook.
     x_only = tmp_path / "codex_only_hookless"

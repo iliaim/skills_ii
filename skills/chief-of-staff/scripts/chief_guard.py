@@ -98,7 +98,7 @@ _RO_SHELL = frozenset(
 _SAFE_FILE_FLAGS = frozenset({"-b", "-i", "-I", "-L", "-h", "--brief", "--mime", "--mime-type", "--mime-encoding"})
 _BAD_JQ_FLAGS = ("-f", "--from-file", "--argfile", "--slurpfile", "--rawfile")
 _JQ_ENV_RE = re.compile(r"(?<![A-Za-z0-9_])(?:env|\$ENV)(?![A-Za-z0-9_])")
-_JQ_MOD_RE = re.compile(r'\b(?:import|include)\s*"')
+_JQ_MOD_RE = re.compile(r'\b(?:(?:import|include)\s*"|modulemeta\b)')
 
 _PATH_KEYS = ("file_path", "path", "Path", "TargetFile", "target_file", "notebook_path", "destination", "filename")
 _CMD_KEYS = ("command", "CommandLine", "cmd", "script")
@@ -405,7 +405,7 @@ def _check_git(args: list[str], cwd: str | None, env: Mapping[str, str] | None) 
         return False
     if sub == "grep":
         pre_dd = rest[: rest.index("--") if "--" in rest else len(rest)]
-        return all(not (t.startswith(("-O", "--op")) or _has_short_opt(t, "O")) for t in pre_dd)
+        return all(not (t.startswith("--op") or _has_short_opt(t, "O")) for t in pre_dd)
     if sub in _RO_GIT_SUBS:
         return True
     if sub == "branch":
@@ -458,15 +458,16 @@ def _check_gh(args: list[str]) -> bool:
     pre_dd = args[: args.index("--") if "--" in args else len(args)]
     for k, t in enumerate(pre_dd):
         if t == "--jq" or t == "-q":
-            if k + 1 >= len(pre_dd) or _JQ_ENV_RE.search(pre_dd[k + 1]):
+            if k + 1 >= len(pre_dd) or _JQ_ENV_RE.search(pre_dd[k + 1]) or _JQ_MOD_RE.search(pre_dd[k + 1]):
                 return False
         elif t.startswith("--jq="):
-            if _JQ_ENV_RE.search(t.split("=", 1)[1]):
+            expr = t.split("=", 1)[1]
+            if _JQ_ENV_RE.search(expr) or _JQ_MOD_RE.search(expr):
                 return False
         elif _has_short_opt(t, "q"):
             after_q = t[1:].split("q", 1)[1]
             expr = after_q if after_q else (pre_dd[k + 1] if k + 1 < len(pre_dd) else "")
-            if not expr or _JQ_ENV_RE.search(expr):
+            if not expr or _JQ_ENV_RE.search(expr) or _JQ_MOD_RE.search(expr):
                 return False
     if args in (["--version"], ["status"]) or args[0] == "search":
         return True
@@ -631,12 +632,12 @@ def _check_node(args: list[str], cwd: str | None, env: Mapping[str, str] | None)
 def _check_cli_or_util(exe: str, args: list[str]) -> bool:
     if exe == "claude":
         bad = {
-            "-p", "--print", "-r", "--resume", "-c", "--continue", "-w", "--worktree", "--fork-session", "--setting-sources", "--add-dir", "--no-sandbox",
+            "--print", "--resume", "--continue", "--worktree", "--fork-session", "--setting-sources", "--add-dir", "--no-sandbox",
             "--dangerously-skip-permissions", "--dangerously-bypass-permissions", "--debug-file",
             "install", "uninstall", "enable", "disable", "configure", "stop", "kill", "rm", "purge",
         }
         bad_pfx = (
-            "-p", "-r", "-c", "-w", "--print=", "--resume=", "--continue=", "--worktree=", "--setting-sources=", "--add-dir=", "--no-sandbox=",
+            "--print=", "--resume=", "--continue=", "--worktree=", "--setting-sources=", "--add-dir=", "--no-sandbox=",
             "--permission-mode", "--plugin-dir", "--mcp-config", "--settings",
             "--debug-file=", "--dangerously-", "--allow-dangerously-",
         )
@@ -649,14 +650,14 @@ def _check_cli_or_util(exe: str, args: list[str]) -> bool:
         )
     if exe == "agy":
         bad = {
-            "-p", "--print", "--prompt", "-i", "--prompt-interactive", "--conversation",
-            "-r", "--resume", "-c", "--continue", "--settings", "--yolo", "--debug-file",
+            "--print", "--prompt", "--prompt-interactive", "--conversation",
+            "--resume", "--continue", "--settings", "--yolo", "--debug-file",
             "--mcp-config", "--plugin-dir", "--workspace", "--sandbox", "--mode", "--add-dir", "--no-sandbox",
             "install", "uninstall", "enable", "disable", "import", "link", "clean", "compact",
             "delete", "rm", "create", "remove", "stop", "kill", "reset", "set", "update",
         }
         bad_pfx = (
-            "-p", "-r", "-c", "-i", "--print=", "--prompt=", "--prompt-interactive=", "--debug-file=",
+            "--print=", "--prompt=", "--prompt-interactive=", "--debug-file=",
             "--conversation=", "--resume=", "--continue=", "--settings=", "--permission-mode", "--mode=",
             "--add-dir=", "--no-sandbox=", "--dangerously-", "--yolo=", "--mcp-config=", "--plugin-dir=", "--workspace=", "--sandbox=",
         )
@@ -700,7 +701,7 @@ def _check_cli_or_util(exe: str, args: list[str]) -> bool:
     if exe == "printf":
         return all(not t.startswith("-") for t in pre_dd) and (not args or "$" not in (args[1] if args[0] == "--" and len(args) > 1 else args[0]))
     if exe == "sort":
-        return all(not (t == "-o" or t.startswith(("--o", "--co")) or _has_short_opt(t, "o")) for t in pre_dd)
+        return all(not (t.startswith(("--o", "--co")) or _has_short_opt(t, "o")) for t in pre_dd)
     if exe == "rg":
         return all(not (t in ("--pre", "--pre-glob", "--hostname-bin") or t.startswith(("--pre=", "--pre-glob=", "--hostname-bin="))) for t in pre_dd)
     if exe == "find":

@@ -747,8 +747,7 @@ def _has_claude_native_plugin(claude_home: Path) -> bool:
     installed_ids = _extract_skills_ii_plugin_ids(_load_json_safe(plugins_dir / "installed_plugins.json"))
     install_paths = _claude_enabled_install_paths(plugins_dir, enabled_map)
     if installed_ids and any(enabled_map.get(pid, True) is not False for pid in installed_ids):
-        if install_paths:
-            return any(p.is_dir() and _plugin_dir_has_guard(p, provider="claude") for p in install_paths)
+        return any(p.is_dir() and _plugin_dir_has_guard(p, provider="claude") for p in install_paths)
 
     if not skills_ii_states or any(skills_ii_states):
         if (plugins_dir / PLUGIN_NAME).is_dir() and _plugin_dir_has_guard(plugins_dir / PLUGIN_NAME, provider="claude"):
@@ -764,32 +763,31 @@ def _has_codex_hooks_json(codex_home: Path) -> bool:
     return _has_pre_tool_use_guard(codex_home / "hooks.json", provider="codex")
 
 
-def _codex_plugin_config_state(codex_home: Path) -> tuple[bool, bool, bool]:
-    """Return (saw_match, config_enabled, config_disabled) for skills-ii entries in Codex config.toml."""
+def _codex_plugin_config_state(codex_home: Path) -> tuple[bool, bool]:
+    """Return (config_enabled, config_disabled) for skills-ii entries in Codex config.toml."""
     config = _load_toml_safe(codex_home / "config.toml")
     if not isinstance(config, dict):
-        return (False, False, False)
+        return (False, False)
     plugins_cfg = config.get("plugins")
     if not isinstance(plugins_cfg, dict):
-        return (False, False, False)
-    saw_match = config_enabled = config_disabled = False
+        return (False, False)
+    config_enabled = config_disabled = False
     for key, value in plugins_cfg.items():
         if not _is_skills_ii_plugin_id(key):
             continue
-        saw_match = True
         if value is True or (isinstance(value, dict) and value.get("enabled") is True):
             config_enabled = True
         elif value is False or (isinstance(value, dict) and value.get("enabled") is False):
             config_disabled = True
-    return (saw_match, config_enabled, config_disabled)
+    return (config_enabled, config_disabled)
 
 
 def _has_codex_native_plugin_installed(codex_home: Path) -> bool:
     """Return True if a Codex skills-ii plugin installation exists (regardless of hook health)."""
-    saw_match, config_enabled, config_disabled = _codex_plugin_config_state(codex_home)
-    if saw_match and config_enabled:
+    config_enabled, config_disabled = _codex_plugin_config_state(codex_home)
+    if config_enabled:
         return True
-    if saw_match and config_disabled:
+    if config_disabled:
         return False
 
     plugins_dir = codex_home / "plugins"
@@ -809,8 +807,8 @@ def _has_codex_native_plugin_installed(codex_home: Path) -> bool:
 
 def _has_codex_native_plugin(codex_home: Path) -> bool:
     """Return True only if a Codex skills-ii native plugin is enabled AND has verified PreToolUse hook wiring."""
-    saw_match, config_enabled, config_disabled = _codex_plugin_config_state(codex_home)
-    if saw_match and config_disabled and not config_enabled:
+    config_enabled, config_disabled = _codex_plugin_config_state(codex_home)
+    if config_disabled and not config_enabled:
         return False
 
     if config_enabled:
@@ -1032,6 +1030,52 @@ def _doctor_check_duplicates_and_legacy(
                 )
 
 
+def _check_native_provider_hooks(
+    *,
+    provider: str,
+    label: str,
+    skills_dir: Path,
+    skills_present: dict[str, Path],
+    native_installed: bool,
+    native_guard_ok: bool,
+    external_hook_ok: bool,
+    skill_only_msg: str,
+    findings: list[DoctorFinding],
+) -> None:
+    """Emit duplicate_plugin_and_skills and inactive_chief_guard_hook findings for Claude or Codex."""
+    if native_installed and skills_present:
+        findings.append(
+            DoctorFinding(
+                severity="warning",
+                code="duplicate_plugin_and_skills",
+                provider=provider,
+                path=str(skills_dir),
+                message=(
+                    f"{label} has both a native {PLUGIN_NAME} plugin and bare skill entries "
+                    f"({', '.join(sorted(skills_present))}) in {skills_dir}; "
+                    f"remove the redundant bare skill symlinks (`python3 scripts/install.py --providers {provider} --uninstall`) "
+                    "to avoid duplicate skill loading."
+                ),
+            )
+        )
+    if ("chief-of-staff" in skills_present or native_installed) and not (native_guard_ok or external_hook_ok):
+        plugin_only = native_installed and "chief-of-staff" not in skills_present
+        findings.append(
+            DoctorFinding(
+                severity="warning",
+                code="inactive_chief_guard_hook",
+                provider=provider,
+                path=str(skills_dir.parent / "plugins" if plugin_only else skills_dir),
+                message=(
+                    f"{label} has a native skills-ii plugin install without verified active chief_guard hook wiring; "
+                    f"ensure .{provider}-plugin/hooks.json and regular executable chief_guard_hook.sh / chief_guard.py are present."
+                    if plugin_only
+                    else skill_only_msg
+                ),
+            )
+        )
+
+
 def _doctor_check_guard_hooks(
     repo_root: Path,
     providers: list[str],
@@ -1143,52 +1187,6 @@ def _doctor_check_guard_hooks(
                 "(see skills/chief-of-staff/references/wake-hooks.md)."
             ),
             findings=findings,
-        )
-
-
-def _check_native_provider_hooks(
-    *,
-    provider: str,
-    label: str,
-    skills_dir: Path,
-    skills_present: dict[str, Path],
-    native_installed: bool,
-    native_guard_ok: bool,
-    external_hook_ok: bool,
-    skill_only_msg: str,
-    findings: list[DoctorFinding],
-) -> None:
-    """Emit duplicate_plugin_and_skills and inactive_chief_guard_hook findings for Claude or Codex."""
-    if native_installed and skills_present:
-        findings.append(
-            DoctorFinding(
-                severity="warning",
-                code="duplicate_plugin_and_skills",
-                provider=provider,
-                path=str(skills_dir),
-                message=(
-                    f"{label} has both a native {PLUGIN_NAME} plugin and bare skill entries "
-                    f"({', '.join(sorted(skills_present))}) in {skills_dir}; "
-                    f"remove the redundant bare skill symlinks (`python3 scripts/install.py --providers {provider} --uninstall`) "
-                    "to avoid duplicate skill loading."
-                ),
-            )
-        )
-    if ("chief-of-staff" in skills_present or native_installed) and not (native_guard_ok or external_hook_ok):
-        plugin_only = native_installed and "chief-of-staff" not in skills_present
-        findings.append(
-            DoctorFinding(
-                severity="warning",
-                code="inactive_chief_guard_hook",
-                provider=provider,
-                path=str(skills_dir.parent / "plugins" if plugin_only else skills_dir),
-                message=(
-                    f"{label} has a native skills-ii plugin install without verified active chief_guard hook wiring; "
-                    f"ensure .{provider}-plugin/hooks.json and regular executable chief_guard_hook.sh / chief_guard.py are present."
-                    if plugin_only
-                    else skill_only_msg
-                ),
-            )
         )
 
 
