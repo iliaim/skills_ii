@@ -1543,9 +1543,7 @@ def _run_parallel_probes(
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
-    journal_info: dict[str, Any] = {
-        "status": "timed_out",
-        "timed_out": True,
+    journal_defaults: dict[str, Any] = {
         "mode": "attended",
         "decisions": [],
         "waits": [],
@@ -1553,6 +1551,7 @@ def _run_parallel_probes(
         "rateLimits": [],
         "relaunches": [],
     }
+    journal_info: dict[str, Any] = {**journal_defaults, "status": "timed_out", "timed_out": True}
     repos_by_idx: dict[int, dict[str, Any]] = {}
     providers_out: dict[str, dict[str, Any]] = {}
 
@@ -1567,7 +1566,7 @@ def _run_parallel_probes(
 
         if kind == "journal":
             if isinstance(val, dict):
-                journal_info = {**journal_info, **val}
+                journal_info = {**journal_defaults, **val}
         elif kind == "repo":
             idx_str, repo_key = ident.split(":", 1)
             idx = int(idx_str)

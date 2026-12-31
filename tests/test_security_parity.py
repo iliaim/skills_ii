@@ -11,7 +11,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-CANONICAL_RUNTIME_AND_GIT_SCRUB_VARS: frozenset[str] = frozenset({
+CANONICAL_RUNTIME_SCRUB_VARS: frozenset[str] = frozenset({
     "NODE_OPTIONS",
     "NODE_PATH",
     "PYTHONSTARTUP",
@@ -23,6 +23,8 @@ CANONICAL_RUNTIME_AND_GIT_SCRUB_VARS: frozenset[str] = frozenset({
     "BASH_ENV",
     "ENV",
     "GIT_SSH_COMMAND",
+})
+CANONICAL_GIT_SCRUB_VARS: frozenset[str] = frozenset({
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_GLOBAL",
@@ -38,9 +40,13 @@ CANONICAL_RUNTIME_AND_GIT_SCRUB_VARS: frozenset[str] = frozenset({
     "GIT_REPLACE_REF_BASE",
     "GIT_GRAFT_FILE",
 })
+ALL_CANONICAL_SCRUB_VARS: frozenset[str] = CANONICAL_RUNTIME_SCRUB_VARS | CANONICAL_GIT_SCRUB_VARS
 
 
 def _load_module(name: str, path: Path) -> Any:
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -54,43 +60,75 @@ def test_env_scrubbing_parity_across_scripts() -> None:
     briefing = _load_module("parity_briefing_board", REPO_ROOT / "skills/chief-of-staff/scripts/briefing_board.py")
     gate = _load_module("parity_gate_check", REPO_ROOT / "skills/orchestrate-agents/scripts/gate_check.py")
 
-    safe_exec_vars = set(safe_exec.SCRUB_ENV_VARS) | set(safe_exec._GIT_SCRUB_ENV_VARS)
-    briefing_vars = set(briefing._SCRUBBED_PROBE_ENV_VARS)
-    gate_vars = set(gate._GIT_SCRUB_ENV_VARS)
-
-    assert CANONICAL_RUNTIME_AND_GIT_SCRUB_VARS <= safe_exec_vars, (
-        f"safe_exec missing: {sorted(CANONICAL_RUNTIME_AND_GIT_SCRUB_VARS - safe_exec_vars)}"
+    # Assert runtime and git sets independently so safe_exec cannot silently drop one from SCRUB_ENV_VARS.
+    assert CANONICAL_RUNTIME_SCRUB_VARS <= set(safe_exec.SCRUB_ENV_VARS), (
+        f"safe_exec.SCRUB_ENV_VARS missing: {sorted(CANONICAL_RUNTIME_SCRUB_VARS - set(safe_exec.SCRUB_ENV_VARS))}"
     )
-    assert CANONICAL_RUNTIME_AND_GIT_SCRUB_VARS <= briefing_vars, (
-        f"briefing_board missing: {sorted(CANONICAL_RUNTIME_AND_GIT_SCRUB_VARS - briefing_vars)}"
+    assert CANONICAL_GIT_SCRUB_VARS <= set(safe_exec._GIT_SCRUB_ENV_VARS), (
+        f"safe_exec._GIT_SCRUB_ENV_VARS missing: {sorted(CANONICAL_GIT_SCRUB_VARS - set(safe_exec._GIT_SCRUB_ENV_VARS))}"
     )
-    assert CANONICAL_RUNTIME_AND_GIT_SCRUB_VARS <= gate_vars, (
-        f"gate_check missing: {sorted(CANONICAL_RUNTIME_AND_GIT_SCRUB_VARS - gate_vars)}"
+    assert ALL_CANONICAL_SCRUB_VARS <= set(briefing._SCRUBBED_PROBE_ENV_VARS), (
+        f"briefing_board missing: {sorted(ALL_CANONICAL_SCRUB_VARS - set(briefing._SCRUBBED_PROBE_ENV_VARS))}"
+    )
+    assert ALL_CANONICAL_SCRUB_VARS <= set(gate._GIT_SCRUB_ENV_VARS), (
+        f"gate_check missing: {sorted(ALL_CANONICAL_SCRUB_VARS - set(gate._GIT_SCRUB_ENV_VARS))}"
     )
 
 
-def test_gate_check_run_git_scrubs_injection_vars_and_disables_replace_objects(
+def test_dynamic_env_scrubbing_across_all_three_scripts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    gate = _load_module("parity_gate_check_run", REPO_ROOT / "skills/orchestrate-agents/scripts/gate_check.py")
-    # Avoid setting DYLD_INSERT_LIBRARIES in a live Python child process on macOS; inspect captured env instead.
-    captured: dict[str, Any] = {}
+    safe_exec = _load_module("parity_safe_exec", REPO_ROOT / "skills/dispatch-workers/scripts/safe_exec.py")
+    briefing = _load_module("parity_briefing_board", REPO_ROOT / "skills/chief-of-staff/scripts/briefing_board.py")
+    gate = _load_module("parity_gate_check", REPO_ROOT / "skills/orchestrate-agents/scripts/gate_check.py")
 
-    def fake_run(argv, **kwargs):
-        captured["argv"] = list(argv)
-        captured["env"] = dict(kwargs["env"])
+    # Never spawn a live Python child with DYLD_INSERT_LIBRARIES on macOS; capture env via mocked subprocess.run.
+    for key in ALL_CANONICAL_SCRUB_VARS:
+        monkeypatch.setenv(key, "poison")
+
+    # 1. gate_check._run_git strips all 25 vars, sets GIT_NO_REPLACE_OBJECTS=1, disables fsmonitor/hooks.
+    gate_captured: dict[str, Any] = {}
+
+    def fake_gate_run(argv, **kwargs):
+        gate_captured["argv"] = list(argv)
+        gate_captured["env"] = dict(kwargs["env"])
         return subprocess.CompletedProcess(list(argv), 0, stdout=b"", stderr=b"")
 
-    poison_keys = ("LD_PRELOAD", "BASH_ENV", "GIT_SSH_COMMAND", "GIT_DIR", "PYTHONPATH", "NODE_OPTIONS", "DYLD_INSERT_LIBRARIES")
-    for key in poison_keys:
-        monkeypatch.setenv(key, "poison")
-    monkeypatch.setattr(gate.subprocess, "run", fake_run)
-
+    monkeypatch.setattr(gate.subprocess, "run", fake_gate_run)
     gate._run_git(tmp_path, ["status"])
-    env = captured["env"]
-    for key in poison_keys:
-        assert key not in env, f"gate_check._run_git failed to scrub {key}"
-    assert env.get("GIT_NO_REPLACE_OBJECTS") == "1"
-    assert "core.fsmonitor=false" in captured["argv"]
-    assert "core.hooksPath=/dev/null" in captured["argv"]
+    for key in ALL_CANONICAL_SCRUB_VARS:
+        assert key not in gate_captured["env"], f"gate_check._run_git leaked {key}"
+    assert gate_captured["env"].get("GIT_NO_REPLACE_OBJECTS") == "1"
+    assert "core.fsmonitor=false" in gate_captured["argv"]
+    assert "core.hooksPath=/dev/null" in gate_captured["argv"]
+
+    # 2. safe_exec._scrubbed_env() strips all 11 runtime vars; _run_git_safe strips all 25 + disables replace objects.
+    se_env = safe_exec._scrubbed_env()
+    for key in CANONICAL_RUNTIME_SCRUB_VARS:
+        assert key not in se_env, f"safe_exec._scrubbed_env leaked {key}"
+
+    se_captured: dict[str, Any] = {}
+
+    def fake_se_run(argv, **kwargs):
+        se_captured["env"] = dict(kwargs["env"])
+        return subprocess.CompletedProcess(list(argv), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(safe_exec.subprocess, "run", fake_se_run)
+    safe_exec._run_git_safe(["git", "status"])
+    for key in ALL_CANONICAL_SCRUB_VARS:
+        assert key not in se_captured["env"], f"safe_exec._run_git_safe leaked {key}"
+    assert se_captured["env"].get("GIT_NO_REPLACE_OBJECTS") == "1"
+
+    # 3. briefing_board._run_readonly_cmd strips all 25 vars + disables replace objects.
+    bb_captured: dict[str, Any] = {}
+
+    def fake_bb_run(argv, **kwargs):
+        bb_captured["env"] = dict(kwargs["env"])
+        return subprocess.CompletedProcess(list(argv), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(briefing.subprocess, "run", fake_bb_run)
+    briefing._run_readonly_cmd(["git", "status"], timeout=5.0, cwd=tmp_path)
+    for key in ALL_CANONICAL_SCRUB_VARS:
+        assert key not in bb_captured["env"], f"briefing_board._run_readonly_cmd leaked {key}"
+    assert bb_captured["env"].get("GIT_NO_REPLACE_OBJECTS") == "1"

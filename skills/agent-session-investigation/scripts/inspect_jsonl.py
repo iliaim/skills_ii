@@ -413,7 +413,10 @@ def _read_bounded_physical_line(
     budget: int,
 ) -> tuple[bytes, int, bool, bool]:
     """Read one bounded physical line and drain any oversized remainder within budget."""
-    raw = handle.readline(min(max_line_bytes + 1, budget - bytes_scanned))
+    remaining = budget - bytes_scanned
+    if remaining <= 0:
+        return b"", 0, False, False
+    raw = handle.readline(min(max_line_bytes + 1, remaining))
     if not raw:
         return b"", 0, False, False
     added = len(raw)

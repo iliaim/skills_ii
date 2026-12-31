@@ -36,8 +36,12 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install test dependencies
+      - name: Install full dev dependencies (primary)
+        if: matrix.primary
         run: python -m pip install -r requirements-dev.txt
+      - name: Install test dependencies (matrix)
+        if: ${{ !matrix.primary }}
+        run: python -m pip install pytest==9.0.3 jsonschema==4.26.0
       - name: Run offline contracts
         run: python -m pytest -q tests skills
       - name: Verify manifest sync parity
@@ -56,6 +60,8 @@ jobs:
         run: pyright scripts skills/agent-communication/scripts skills/agent-session-investigation/scripts skills/chief-of-staff/scripts skills/dispatch-workers/scripts skills/orchestrate-agents/scripts
       - name: Security-scan Python scripts with bandit
         if: matrix.primary
+        # -ll focuses on Medium/High (B602 shell=True, eval/exec, unsafe yaml/pickle, etc.);
+        # B404/B603 are skipped because all subprocess calls use explicit argv lists with shell=False.
         run: bandit -q -ll -r scripts skills -x '*/tests/*' -s B404,B603
       - name: Lint chief guard hook wrapper
         if: matrix.primary

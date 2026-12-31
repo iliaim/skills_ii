@@ -15,6 +15,9 @@ SCRIPT_PATH = SKILL_ROOT / "scripts" / "inspect_jsonl.py"
 
 
 def _load_inspector() -> Any:
+    existing = sys.modules.get("asi_eval_inspector")
+    if existing is not None:
+        return existing
     spec = importlib.util.spec_from_file_location("asi_eval_inspector", SCRIPT_PATH)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -30,12 +33,12 @@ def _load_cases() -> list[dict[str, Any]]:
     return list(data["cases"])
 
 
+def _materialize_text(text: str, secret: str) -> str:
+    return text.replace("{PAD_120}", "x" * 120).replace("{SYNTHETIC_API_KEY}", secret)
+
+
 def _materialize_lines(lines: list[str], secret: str) -> str:
-    rendered = [
-        line.replace("{PAD_120}", "x" * 120).replace("{SYNTHETIC_API_KEY}", secret)
-        for line in lines
-    ]
-    return "\n".join(rendered) + "\n"
+    return "\n".join(_materialize_text(line, secret) for line in lines) + "\n"
 
 
 def _dotted(obj: dict[str, Any], path: str) -> Any:
@@ -60,16 +63,18 @@ def test_agent_session_investigation_eval_case(case: dict[str, Any], tmp_path: P
             assert _dotted(result, dotted_key) == expected, f"{dotted_key}: {result}"
         blob = json.dumps(result)
         for forbidden in case.get("expect_absent_substrings", []):
-            assert forbidden not in blob
+            assert _materialize_text(forbidden, synthetic_secret) not in blob
     elif kind == "slice":
-        result = inspector.inspect_slice(target, case["start_line"], case["end_line"])
+        result = inspector.inspect_slice(target, case["start_line"], case["end_line"], **case.get("kwargs", {}))
+        for dotted_key, expected in case.get("expect", {}).items():
+            assert _dotted(result, dotted_key) == expected, f"{dotted_key}: {result}"
         blob = json.dumps(result)
         for forbidden in case.get("expect_absent_substrings", []):
-            assert forbidden.replace("{SYNTHETIC_API_KEY}", synthetic_secret) not in blob
+            assert _materialize_text(forbidden, synthetic_secret) not in blob
         for required in case.get("expect_present_substrings", []):
-            assert required in blob
+            assert _materialize_text(required, synthetic_secret) in blob
     elif kind == "slice_error":
         with pytest.raises(ValueError, match=case["expect_error_contains"]):
-            inspector.inspect_slice(target, case["start_line"], case["end_line"])
+            inspector.inspect_slice(target, case["start_line"], case["end_line"], **case.get("kwargs", {}))
     else:
         pytest.fail(f"Unknown eval case kind: {kind!r}")

@@ -31,7 +31,8 @@
       "expect": {
         "scan.window": "tail",
         "scan.complete": false,
-        "scan.tail_complete": true
+        "scan.tail_complete": true,
+        "scan.line_range": null
       }
     },
     {
@@ -44,6 +45,7 @@
       "kwargs": {"tail_bytes": 0},
       "expect": {
         "scan.complete": false,
+        "scan.parsed_records": 1,
         "scan.malformed_count": 1,
         "scan.stopped_reason": "parse_gaps"
       }
@@ -58,6 +60,7 @@
       "kwargs": {"tail_bytes": 0, "max_line_bytes": 80},
       "expect": {
         "scan.complete": false,
+        "scan.parsed_records": 1,
         "scan.oversized_count": 1,
         "scan.stopped_reason": "parse_gaps"
       }
@@ -85,8 +88,11 @@
       ],
       "start_line": 1,
       "end_line": 2,
+      "expect": {
+        "provenance.line_range": [1, 2]
+      },
       "expect_absent_substrings": ["{SYNTHETIC_API_KEY}"],
-      "expect_present_substrings": ["second line", "untrusted_content_warning"]
+      "expect_present_substrings": ["keep secret=", "[REDACTED", "second line", "UNTRUSTED TRANSCRIPT CONTENT"]
     },
     {
       "id": "asi-slice-rejects-reversed-range",
