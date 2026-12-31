@@ -13,7 +13,8 @@ permissions:
   contents: read
 
 jobs:
-  contracts:
+  contracts-matrix:
+    name: contracts (${{ matrix.os }}, py${{ matrix.python-version }})
     strategy:
       fail-fast: false
       matrix:
@@ -76,3 +77,17 @@ jobs:
             validated_count=$((validated_count + 1))
           done
           test "$validated_count" -gt 0
+
+  contracts:
+    needs: [contracts-matrix]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require all matrix legs to succeed
+        run: |
+          if [ "${{ needs.contracts-matrix.result }}" != "success" ]; then
+            echo "contracts-matrix finished with result: ${{ needs.contracts-matrix.result }}" >&2
+            exit 1
+          fi
+          echo "All contracts-matrix legs passed."
