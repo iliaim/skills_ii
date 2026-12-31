@@ -76,6 +76,20 @@ def _filter_safe_path(raw_path: str, forbidden: Sequence[str] | None = None) -> 
     return os.pathsep.join(safe_dirs)
 
 
+def _resolve_safe_executable(path_str: str | None, forbidden: Sequence[str]) -> str | None:
+    """Return absolute executable path if non-None and neither lexical nor resolved target is forbidden."""
+    if path_str is None:
+        return None
+    abs_path = os.path.abspath(path_str)
+    try:
+        real_path = str(Path(abs_path).resolve())
+    except (OSError, RuntimeError):
+        return None
+    if _has_forbidden_root(abs_path, forbidden) or _has_forbidden_root(real_path, forbidden):
+        return None
+    return abs_path
+
+
 def detect_providers(extra_bin_dirs: Sequence[Path] | None = None) -> dict[str, dict[str, Any]]:
     """Detect installed provider CLIs across PATH + extra_bin_dirs, recording installed flag and detected binary path."""
     forbidden = _forbidden_track_work_roots()
@@ -83,18 +97,11 @@ def detect_providers(extra_bin_dirs: Sequence[Path] | None = None) -> dict[str, 
 
     detected: dict[str, dict[str, Any]] = {}
     for name in PROVIDER_NAMES:
-        found = shutil.which(name, path=search_path) if search_path else None
-        if found is not None:
-            abs_found = os.path.abspath(found)
-            try:
-                real_found = str(Path(abs_found).resolve())
-            except OSError:
-                real_found = abs_found
-            if _has_forbidden_root(abs_found, forbidden) or _has_forbidden_root(real_found, forbidden):
-                found = None
+        raw_found = shutil.which(name, path=search_path) if search_path else None
+        found = _resolve_safe_executable(raw_found, forbidden)
         detected[name] = {
             "installed": found is not None,
-            "binary": os.path.abspath(found) if found is not None else name,
+            "binary": found if found is not None else name,
         }
     return detected
 
@@ -243,16 +250,8 @@ def detect_track_work(
     """Probe local node binary and track-work skill installation for Tier-2 fleet.json."""
     forbidden = _forbidden_track_work_roots()
     search_path = _filter_safe_path(_build_search_path(extra_bin_dirs), forbidden)
-    node_path = shutil.which("node", path=search_path) if search_path else None
-    if node_path is not None:
-        abs_node = os.path.abspath(node_path)
-        try:
-            real_node = str(Path(abs_node).resolve())
-        except OSError:
-            real_node = abs_node
-        if _has_forbidden_root(abs_node, forbidden) or _has_forbidden_root(real_node, forbidden):
-            node_path = None
-    node_found = node_path is not None
+    raw_node = shutil.which("node", path=search_path) if search_path else None
+    node_found = _resolve_safe_executable(raw_node, forbidden) is not None
 
     home = _validated_home()
     repo_abs_checked: Path | None = None
@@ -604,19 +603,10 @@ def main(argv: list[str] | None = None) -> int:
             binary = configured.get("binary") if isinstance(configured, dict) else None
             if isinstance(binary, str) and binary and "\x00" not in binary:
                 if "/" in binary:
-                    found = shutil.which(binary) if os.path.isabs(binary) else None
+                    raw_found = shutil.which(binary) if os.path.isabs(binary) else None
                 else:
-                    found = shutil.which(binary, path=safe_env_path) if safe_env_path else None
-                if found is not None:
-                    abs_found = os.path.abspath(found)
-                    try:
-                        real_found = str(Path(abs_found).resolve())
-                    except (OSError, RuntimeError):
-                        found = None
-                    else:
-                        if _has_forbidden_root(abs_found, forbidden) or _has_forbidden_root(real_found, forbidden):
-                            found = None
-                found_ok = found is not None
+                    raw_found = shutil.which(binary, path=safe_env_path) if safe_env_path else None
+                found_ok = _resolve_safe_executable(raw_found, forbidden) is not None
             else:
                 found_ok = False
             public_summary["providers"][name] = {
